@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { conceptToDocument, parseConceptFile, serializeConceptFile } from "../frontmatter.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
+import { InboxService } from "./inbox-service.js";
 import { ProjectService } from "./project-service.js";
 import { TaskService } from "./task-service.js";
 
@@ -396,5 +398,481 @@ describe("agent asks a human (README scenario)", () => {
       unblocked_parent: main,
     });
     expect((await task(main)).state).toBe("open");
+  });
+});
+
+describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
+  it("rolls up an epic -> 2 stories -> 5 tasks fixture and cascades auto-completion", async () => {
+    const inbox = new InboxService({ storage: desk.storage, clock: desk.clock });
+    const { id: project } = await projects.projectCreate(HUMAN, {
+      slug: "dev",
+      title: "Dev",
+      goal: "Ship v0.1",
+      kinds: ["epic", "story", "task"],
+    });
+    const epic = await tasks.taskCreate(HUMAN, {
+      title: "Auth epic",
+      body: "",
+      project,
+      kind: "epic",
+      priority: 0,
+    });
+    // Omitting project on children inherits the parent's project.
+    const story1 = await tasks.taskCreate(HUMAN, {
+      title: "Login story",
+      body: "",
+      kind: "story",
+      parent: epic.id,
+      priority: 0,
+    });
+    const story2 = await tasks.taskCreate(HUMAN, {
+      title: "Session story",
+      body: "",
+      project,
+      kind: "story",
+      parent: epic.id,
+      priority: 0,
+    });
+    expect((await task(story1.id)).project).toBe(project);
+    expect((await task(story1.id)).parent).toBe(epic.id);
+
+    const s1t1 = await tasks.taskCreate(HUMAN, { title: "s1-t1", body: "", parent: story1.id });
+    const s1t2 = await tasks.taskCreate(HUMAN, { title: "s1-t2", body: "", parent: story1.id });
+    const s2t1 = await tasks.taskCreate(HUMAN, { title: "s2-t1", body: "", parent: story2.id });
+    const s2t2 = await tasks.taskCreate(HUMAN, { title: "s2-t2", body: "", parent: story2.id });
+    const s2t3 = await tasks.taskCreate(HUMAN, { title: "s2-t3", body: "", parent: story2.id });
+
+    // Leaf tasks have no children roll-up.
+    expect((await task(s1t1.id)).children).toBeUndefined();
+    expect((await task(s1t1.id)).kind).toBe("task");
+    expect((await task(story1.id)).children).toEqual({
+      total: 2,
+      by_state: { open: 2, claimed: 0, blocked: 0, done: 0, cancelled: 0 },
+      percent_done: 0,
+    });
+    expect((await task(story2.id)).children).toEqual({
+      total: 3,
+      by_state: { open: 3, claimed: 0, blocked: 0, done: 0, cancelled: 0 },
+      percent_done: 0,
+    });
+    expect((await task(epic.id)).children).toEqual({
+      total: 2,
+      by_state: { open: 2, claimed: 0, blocked: 0, done: 0, cancelled: 0 },
+      percent_done: 0,
+    });
+
+    // Claiming shows up in roll-up; lease expiry flips it back to open on read.
+    await tasks.taskClaim(AGENT, { id: s1t1.id });
+    expect((await task(story1.id)).children?.by_state).toEqual({
+      open: 1,
+      claimed: 1,
+      blocked: 0,
+      done: 0,
+      cancelled: 0,
+    });
+    desk.clock.advance(20 * MIN);
+    expect((await task(story1.id)).children?.by_state).toEqual({
+      open: 2,
+      claimed: 0,
+      blocked: 0,
+      done: 0,
+      cancelled: 0,
+    });
+
+    // Finish story1's tasks -> story1 auto-completes and epic rolls up to 50%.
+    await tasks.taskUpdate(AGENT, { id: s1t1.id, state: "done", result: "ok" });
+    expect((await task(story1.id)).children).toEqual({
+      total: 2,
+      by_state: { open: 1, claimed: 0, blocked: 0, done: 1, cancelled: 0 },
+      percent_done: 50,
+    });
+    expect((await task(story1.id)).state).toBe("open");
+
+    await tasks.taskUpdate(AGENT, { id: s1t2.id, state: "done", result: "ok" });
+    expect(await task(story1.id)).toMatchObject({
+      state: "done",
+      children: {
+        total: 2,
+        by_state: { open: 0, claimed: 0, blocked: 0, done: 2, cancelled: 0 },
+        percent_done: 100,
+      },
+    });
+    expect(await task(epic.id)).toMatchObject({
+      state: "open",
+      children: {
+        total: 2,
+        by_state: { open: 1, claimed: 0, blocked: 0, done: 1, cancelled: 0 },
+        percent_done: 50,
+      },
+    });
+    const halfway = await desk.changes.tag(HUMAN, "story1-done");
+
+    // Finish story2 (2 done + 1 cancelled) -> story2 and epic both auto-complete in one change.
+    await tasks.taskUpdate(AGENT, { id: s2t1.id, state: "done", result: "ok" });
+    await tasks.taskUpdate(AGENT, { id: s2t2.id, state: "done", result: "ok" });
+    expect((await task(story2.id)).children).toEqual({
+      total: 3,
+      by_state: { open: 1, claimed: 0, blocked: 0, done: 2, cancelled: 0 },
+      percent_done: 67,
+    });
+    const beforeCascade = await desk.storage.get<{ id: number }>(
+      "SELECT MAX(id) AS id FROM changes",
+    );
+    await tasks.taskUpdate(AGENT, { id: s2t3.id, state: "cancelled" });
+    const afterCascade = await desk.storage.get<{ id: number }>(
+      "SELECT MAX(id) AS id FROM changes",
+    );
+    expect(afterCascade?.id).toBe((beforeCascade?.id ?? 0) + 1);
+
+    expect(await task(story2.id)).toMatchObject({
+      state: "done",
+      children: {
+        total: 3,
+        by_state: { open: 0, claimed: 0, blocked: 0, done: 2, cancelled: 1 },
+        percent_done: 100,
+      },
+    });
+    expect(await task(epic.id)).toMatchObject({
+      state: "done",
+      children: {
+        total: 2,
+        by_state: { open: 0, claimed: 0, blocked: 0, done: 2, cancelled: 0 },
+        percent_done: 100,
+      },
+    });
+
+    // Auto-completion emits task.done with auto: true for story1, story2 and epic.
+    const autoDone = await desk.storage.all<{ concept_id: string; payload: string }>(
+      "SELECT concept_id, payload FROM events WHERE kind = 'task.done' AND json_extract(payload, '$.auto') = 1 ORDER BY seq",
+    );
+    expect(autoDone.map((e) => [e.concept_id, JSON.parse(e.payload)])).toEqual([
+      [story1.id, { title: "Login story", auto: true }],
+      [story2.id, { title: "Session story", auto: true }],
+      [epic.id, { title: "Auth epic", auto: true }],
+    ]);
+
+    // Human's inbox summarises the auto-completed epic cleanly.
+    const humanInbox = await inbox.inbox(HUMAN);
+    const epicEvent = humanInbox.events.find(
+      (e) => e.concept_id === epic.id && e.kind === "task.done",
+    );
+    expect(epicEvent?.summary).toBe('"Auth epic" is done: all its children are finished');
+
+    // Time-travel read preserves historical roll-up.
+    const [epicThen] = (await desk.changes.read({ ids: [epic.id], as_of: halfway.name })).concepts;
+    expect(epicThen?.task).toMatchObject({
+      state: "open",
+      children: {
+        total: 2,
+        by_state: { open: 1, claimed: 0, blocked: 0, done: 1, cancelled: 0 },
+        percent_done: 50,
+      },
+    });
+
+    // Reverting the cascading change restores s2t3, story2 and epic atomically.
+    const revert = await desk.changes.revert(HUMAN, `c-${afterCascade?.id}`);
+    expect(revert.reverted.map((r) => r.id).sort()).toEqual([epic.id, s2t3.id, story2.id].sort());
+    expect((await task(s2t3.id)).state).toBe("open");
+    expect((await task(story2.id)).state).toBe("open");
+    expect((await task(epic.id)).state).toBe("open");
+    expect((await task(epic.id)).children?.percent_done).toBe(50);
+  });
+
+  it("rejects wrong-order kinds, cross-project parents, missing or finished parents", async () => {
+    const { id: dev } = await projects.projectCreate(HUMAN, {
+      slug: "dev",
+      title: "Dev",
+      goal: "",
+      kinds: ["epic", "story", "task"],
+    });
+    const { id: ops } = await projects.projectCreate(HUMAN, {
+      slug: "ops",
+      title: "Ops",
+      goal: "",
+      kinds: ["epic", "task"],
+    });
+    const epic = await tasks.taskCreate(HUMAN, {
+      title: "E",
+      body: "",
+      project: dev,
+      kind: "epic",
+    });
+    const story = await tasks.taskCreate(HUMAN, {
+      title: "S",
+      body: "",
+      project: dev,
+      kind: "story",
+      parent: epic.id,
+    });
+    const leaf = await tasks.taskCreate(HUMAN, {
+      title: "T",
+      body: "",
+      project: dev,
+      kind: "task",
+      parent: story.id,
+    });
+
+    // Skipping a level (task directly under epic) is valid: task ranks lower than epic.
+    const direct = await tasks.taskCreate(HUMAN, {
+      title: "Direct",
+      body: "",
+      kind: "task",
+      parent: epic.id,
+    });
+    expect((await task(direct.id)).parent).toBe(epic.id);
+
+    // Same rank or higher rank is rejected with INVALID_KIND.
+    for (const bad of [
+      { kind: "epic", parent: epic.id },
+      { kind: "story", parent: story.id },
+      { kind: "task", parent: leaf.id },
+      { kind: "epic", parent: story.id },
+      { kind: "story", parent: leaf.id },
+      { kind: "epic", parent: leaf.id },
+      { project: ops, kind: "task", parent: epic.id },
+    ]) {
+      expect(
+        await errorCode(() => tasks.taskCreate(HUMAN, { title: "bad", body: "", ...bad })),
+      ).toBe("INVALID_KIND");
+    }
+
+    // Default project ["task"] has no kind lower than "task".
+    const standalone = await tasks.taskCreate(HUMAN, { title: "Solo", body: "" });
+    expect(
+      await errorCode(() =>
+        tasks.taskCreate(HUMAN, { title: "Sub", body: "", parent: standalone.id }),
+      ),
+    ).toBe("INVALID_KIND");
+
+    // Non-existent parent -> NOT_FOUND.
+    expect(
+      await errorCode(() =>
+        tasks.taskCreate(HUMAN, { title: "Orphan", body: "", parent: "tasks/t-aaaaaa" }),
+      ),
+    ).toBe("NOT_FOUND");
+
+    // Finished parent -> INVALID_TRANSITION.
+    await tasks.taskUpdate(HUMAN, { id: leaf.id, state: "done", result: "ok" });
+    expect((await task(story.id)).state).toBe("done");
+    expect(
+      await errorCode(() =>
+        tasks.taskCreate(HUMAN, { title: "Late", body: "", kind: "task", parent: story.id }),
+      ),
+    ).toBe("INVALID_TRANSITION");
+  });
+
+  it("filters task_claim queue by kind and project so epics are never handed out", async () => {
+    const { id: dev } = await projects.projectCreate(HUMAN, {
+      slug: "dev",
+      title: "Dev",
+      goal: "",
+      kinds: ["epic", "story", "task"],
+    });
+    const { id: other } = await projects.projectCreate(HUMAN, {
+      slug: "other",
+      title: "Other",
+      goal: "",
+      kinds: ["task"],
+    });
+    const epic = await tasks.taskCreate(HUMAN, {
+      title: "Urgent epic",
+      body: "",
+      project: dev,
+      kind: "epic",
+      priority: 0,
+    });
+    const story = await tasks.taskCreate(HUMAN, {
+      title: "Urgent story",
+      body: "",
+      project: dev,
+      kind: "story",
+      parent: epic.id,
+      priority: 0,
+    });
+    const t1 = await tasks.taskCreate(HUMAN, {
+      title: "Dev task 1",
+      body: "",
+      parent: story.id,
+      priority: 2,
+    });
+    const t2 = await tasks.taskCreate(HUMAN, {
+      title: "Dev task 2",
+      body: "",
+      parent: story.id,
+      priority: 3,
+    });
+    const otherTask = await tasks.taskCreate(HUMAN, {
+      title: "Other urgent task",
+      body: "",
+      project: other,
+      priority: 0,
+    });
+
+    const first = await tasks.taskClaim(AGENT, { project: dev, kind: "task" });
+    const second = await tasks.taskClaim(AGENT, { project: dev, kind: "task" });
+    expect([first.task.id, second.task.id]).toEqual([t1.id, t2.id]);
+    expect(await errorCode(() => tasks.taskClaim(AGENT, { project: dev, kind: "task" }))).toBe(
+      "NOTHING_TO_CLAIM",
+    );
+    // Filtering by kind alone still skips epic and story, picking up otherTask.
+    const third = await tasks.taskClaim(AGENT, { kind: "task" });
+    expect(third.task.id).toBe(otherTask.id);
+    expect(await errorCode(() => tasks.taskClaim(AGENT, { kind: "task" }))).toBe(
+      "NOTHING_TO_CLAIM",
+    );
+    // Epic and story remain untouched.
+    expect((await task(epic.id)).state).toBe("open");
+    expect((await task(story.id)).state).toBe("open");
+  });
+
+  it("supports reparenting, detaching, all-cancelled parents, and parent vs blocks", async () => {
+    const { id: dev } = await projects.projectCreate(HUMAN, {
+      slug: "dev",
+      title: "Dev",
+      goal: "",
+      kinds: ["epic", "story", "task"],
+    });
+    const s1 = await tasks.taskCreate(HUMAN, {
+      title: "S1",
+      body: "",
+      project: dev,
+      kind: "story",
+    });
+    const s2 = await tasks.taskCreate(HUMAN, {
+      title: "S2",
+      body: "",
+      project: dev,
+      kind: "story",
+    });
+    const t1 = await tasks.taskCreate(HUMAN, { title: "T1", body: "", parent: s1.id });
+    const t2 = await tasks.taskCreate(HUMAN, { title: "T2", body: "", parent: s1.id });
+
+    // Invalid reparenting rejected.
+    expect(await errorCode(() => tasks.taskUpdate(HUMAN, { id: s1.id, parent: s1.id }))).toBe(
+      "INVALID_KIND",
+    );
+    expect(await errorCode(() => tasks.taskUpdate(HUMAN, { id: s1.id, parent: t1.id }))).toBe(
+      "INVALID_KIND",
+    );
+    expect(
+      await errorCode(() => tasks.taskUpdate(HUMAN, { id: t1.id, parent: "tasks/t-aaaaaa" })),
+    ).toBe("NOT_FOUND");
+
+    // Finish t1, then move open t2 out of s1 -> s1 now has only done children and auto-completes.
+    await tasks.taskUpdate(AGENT, { id: t1.id, state: "done", result: "done" });
+    await tasks.taskUpdate(HUMAN, { id: t2.id, parent: s2.id });
+    expect((await task(s1.id)).state).toBe("done");
+    expect((await task(t2.id)).parent).toBe(s2.id);
+    expect((await task(s2.id)).children?.total).toBe(1);
+
+    // Detaching the only child leaves s2 open with no roll-up (never auto-completes when empty).
+    await tasks.taskUpdate(HUMAN, { id: t2.id, parent: null });
+    expect((await task(t2.id)).parent).toBeUndefined();
+    expect((await task(s2.id)).state).toBe("open");
+    expect((await task(s2.id)).children).toBeUndefined();
+
+    // All-cancelled children auto-complete their parent with percent_done: 100.
+    const s3 = await tasks.taskCreate(HUMAN, {
+      title: "S3",
+      body: "",
+      project: dev,
+      kind: "story",
+    });
+    const c1 = await tasks.taskCreate(HUMAN, { title: "C1", body: "", parent: s3.id });
+    const c2 = await tasks.taskCreate(HUMAN, { title: "C2", body: "", parent: s3.id });
+    await tasks.taskUpdate(HUMAN, { id: c1.id, state: "cancelled" });
+    await tasks.taskUpdate(HUMAN, { id: c2.id, state: "cancelled" });
+    expect(await task(s3.id)).toMatchObject({
+      state: "done",
+      children: {
+        total: 2,
+        by_state: { open: 0, claimed: 0, blocked: 0, done: 0, cancelled: 2 },
+        percent_done: 100,
+      },
+    });
+
+    // parent (structure) and blocks (waiting) stay separate: a blocked parent waits until unblocked.
+    const s4 = await tasks.taskCreate(HUMAN, {
+      title: "S4",
+      body: "",
+      project: dev,
+      kind: "story",
+    });
+    const child = await tasks.taskCreate(HUMAN, { title: "Child", body: "", parent: s4.id });
+    const blocker = await tasks.taskCreate(AGENT, {
+      title: "Need decision",
+      body: "",
+      project: dev,
+      blocks: s4.id,
+      assignee: HUMAN,
+    });
+    expect((await task(s4.id)).state).toBe("blocked");
+    await tasks.taskUpdate(AGENT, { id: child.id, state: "done", result: "built" });
+    // Still blocked waiting on human's answer even though all structural children are done.
+    expect((await task(s4.id)).state).toBe("blocked");
+    await tasks.taskUpdate(HUMAN, { id: blocker.id, state: "done", result: "approved" });
+    // Unblocking sees all children finished and auto-completes s4.
+    expect((await task(s4.id)).state).toBe("done");
+  });
+
+  it("exports kind and parent in task: frontmatter without derived or lease fields", async () => {
+    const { id: project } = await projects.projectCreate(HUMAN, {
+      slug: "dev",
+      title: "Dev",
+      goal: "Goal",
+      kinds: ["epic", "story", "task"],
+    });
+    const epic = await tasks.taskCreate(HUMAN, {
+      title: "Auth epic",
+      body: "Epic body",
+      project,
+      kind: "epic",
+    });
+    const story = await tasks.taskCreate(HUMAN, {
+      title: "Login story",
+      body: "Story body",
+      kind: "story",
+      parent: epic.id,
+      assignee: AGENT,
+    });
+    await tasks.taskClaim(AGENT, { id: story.id });
+
+    const [projectConcept, epicConcept, storyConcept] = (
+      await desk.changes.read({ ids: [project, epic.id, story.id] })
+    ).concepts;
+    if (!projectConcept || !epicConcept || !storyConcept) throw new Error("missing concepts");
+
+    const storyMd = serializeConceptFile(conceptToDocument(storyConcept));
+    const parsedStory = parseConceptFile(storyMd).document;
+    expect(parsedStory.task).toEqual({
+      kind: "story",
+      state: "claimed",
+      assignee: AGENT,
+      created_by: HUMAN,
+      project,
+      parent: epic.id,
+      priority: 2,
+    });
+
+    // Parent has children roll-up in read(), which must not leak into exported frontmatter.
+    expect(epicConcept.task?.children?.total).toBe(1);
+    const parsedEpic = parseConceptFile(
+      serializeConceptFile(conceptToDocument(epicConcept)),
+    ).document;
+    expect(parsedEpic.task).toEqual({
+      kind: "epic",
+      state: "open",
+      created_by: HUMAN,
+      project,
+      priority: 2,
+    });
+
+    const parsedProject = parseConceptFile(
+      serializeConceptFile(conceptToDocument(projectConcept)),
+    ).document;
+    expect(parsedProject.project).toEqual({
+      state: "active",
+      kinds: ["epic", "story", "task"],
+    });
   });
 });

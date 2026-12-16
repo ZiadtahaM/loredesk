@@ -449,7 +449,7 @@ Loredesk is an OKF v0.1 producer and consumer:
 - Broken links, missing `index.md` and unknown types never fail an import.
 - `export` generates `index.md` (table of contents by folder) and `log.md` (from `events`, newest first, grouped by `YYYY-MM-DD`).
 
-Projects and tasks export with namespaced extension fields, so other OKF tools simply ignore them:
+Projects and tasks export with namespaced extension fields (`project:` and `task:`, including `kind` and `parent`), so other OKF tools simply ignore them:
 
 ```markdown
 ---
@@ -535,6 +535,8 @@ type Concept = {
 }
 ```
 
+Tasks with children include a `task.children` roll-up: `{ total, by_state, percent_done }`.
+
 ### `write`
 
 Create or update a knowledge concept. Use `project_create` / `task_create` for those types.
@@ -589,7 +591,7 @@ Errors: `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
 | Relation | Meaning | Effect |
 |---|---|---|
-| `parent` | structure: this story belongs to that epic | progress rolls up; a parent is done when all children are done or cancelled |
+| `parent` | structure: this story belongs to that epic | progress rolls up on `read` (`task.children`); a parent auto-completes (`task.done` with `auto: true`) when all children are done or cancelled |
 | `depends_on` | order: do X before Y | Y is not `ready` and never returned by `task_claim` until X is done |
 | `blocks` | someone waits for this answer | the waiting task goes to `blocked` and returns to `open` when this one is done |
 
@@ -626,7 +628,7 @@ Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (ex
 { id: string; state: string; unblocked_parent?: string }
 ```
 
-Errors: `INVALID_TRANSITION`, `LEASE_HELD`.
+Errors: `INVALID_TRANSITION`, `LEASE_HELD`, `INVALID_KIND`, `NOT_FOUND`.
 
 ### `inbox`
 

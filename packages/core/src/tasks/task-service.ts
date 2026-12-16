@@ -4,7 +4,7 @@ import type { Concept } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
 import type { SqlValue } from "../storage/types.js";
-import { isFinished, type TaskAction, transition } from "./state.js";
+import { canTransition, isFinished, type TaskAction, transition } from "./state.js";
 import {
   canonicalTask,
   DEFAULT_KINDS,
@@ -70,6 +70,36 @@ function sameTask(a: TaskState, b: TaskState): boolean {
   return JSON.stringify(canonicalTask(a)) === JSON.stringify(canonicalTask(b));
 }
 
+async function loadProjectKinds(
+  scope: ChangeScope,
+  projectId: string | undefined,
+): Promise<readonly string[]> {
+  if (projectId === undefined) return DEFAULT_KINDS;
+  const project = await scope.load(projectId);
+  if (!project?.state.project) {
+    throw new LoredeskError("NOT_FOUND", `Project ${projectId} does not exist`, {
+      id: projectId,
+    });
+  }
+  return project.state.project.kinds;
+}
+
+function assertValidParentKind(
+  kinds: readonly string[],
+  parentKind: string,
+  childKind: string,
+): void {
+  const parentRank = kinds.indexOf(parentKind);
+  const childRank = kinds.indexOf(childKind);
+  if (parentRank === -1 || childRank === -1 || childRank <= parentRank) {
+    throw new LoredeskError(
+      "INVALID_KIND",
+      `Child kind '${childKind}' must rank lower than parent kind '${parentKind}' in ${kinds.join(", ")}`,
+      { kind: childKind, parent_kind: parentKind, kinds },
+    );
+  }
+}
+
 /**
  * task_create, task_claim and task_update. Every change goes through
  * ChangeService.transact; transitions come from tasks/state.ts only.
@@ -110,15 +140,23 @@ export class TaskService {
     if (input.assignee !== undefined) parseActorId(input.assignee);
     await this.expireLeases();
     return this.#changes.transact(actor, "task", `create task: ${input.title}`, async (scope) => {
-      let kinds: readonly string[] = DEFAULT_KINDS;
-      if (input.project !== undefined) {
-        const project = await scope.load(input.project);
-        if (!project?.state.project) {
-          throw new LoredeskError("NOT_FOUND", `Project ${input.project} does not exist`, {
-            id: input.project,
-          });
-        }
-        kinds = project.state.project.kinds;
+      let parent: LoadedTask | undefined;
+      if (input.parent !== undefined) {
+        parent = await loadTask(scope, input.parent);
+      }
+      // ASSUMPTION: omitting project on a child inherits its parent's project.
+      const projectId = input.project ?? parent?.task.project;
+      const kinds = await loadProjectKinds(scope, projectId);
+      if (parent !== undefined && projectId !== parent.task.project) {
+        throw new LoredeskError(
+          "INVALID_KIND",
+          `Parent ${input.parent} belongs to project ${parent.task.project ?? "none"}, not ${projectId ?? "none"}`,
+          {
+            parent: input.parent,
+            project: projectId ?? null,
+            parent_project: parent.task.project ?? null,
+          },
+        );
       }
       // ASSUMPTION: the default kind is the project's lowest-ranked kind (the leaf).
       const kind = input.kind ?? kinds[kinds.length - 1] ?? "task";
@@ -128,6 +166,16 @@ export class TaskService {
           `Kind '${kind}' is not one of ${kinds.join(", ")}`,
           { kind, kinds },
         );
+      }
+      if (parent !== undefined) {
+        assertValidParentKind(kinds, parent.task.kind, kind);
+        if (isFinished(parent.effective)) {
+          throw new LoredeskError(
+            "INVALID_TRANSITION",
+            `Cannot attach a child to a parent that is ${parent.effective}`,
+            { parent: input.parent, state: parent.effective },
+          );
+        }
       }
 
       let blocked: LoadedTask | undefined;
@@ -153,7 +201,8 @@ export class TaskService {
         refs: input.refs ?? [],
       };
       if (input.assignee !== undefined) task.assignee = input.assignee;
-      if (input.project !== undefined) task.project = input.project;
+      if (projectId !== undefined) task.project = projectId;
+      if (input.parent !== undefined) task.parent = input.parent;
       if (input.blocks !== undefined) task.blocks = input.blocks;
       if (input.due !== undefined) task.due = input.due;
       if (input.remind_at !== undefined) task.remind_at = input.remind_at;
@@ -307,6 +356,47 @@ export class TaskService {
         }
       }
 
+      let oldParent: string | undefined;
+      let parentChanged = false;
+      if (input.parent !== undefined) {
+        if (input.parent === null) {
+          if (loaded.task.parent !== undefined) {
+            oldParent = loaded.task.parent;
+            delete next.parent;
+            parentChanged = true;
+          }
+        } else if (input.parent !== loaded.task.parent) {
+          if (input.parent === id) {
+            throw new LoredeskError("INVALID_KIND", `${id} cannot be its own parent`, { id });
+          }
+          const newParent = await loadTask(scope, input.parent);
+          if (newParent.task.project !== loaded.task.project) {
+            throw new LoredeskError(
+              "INVALID_KIND",
+              `Parent ${input.parent} belongs to a different project`,
+              {
+                id,
+                parent: input.parent,
+                project: loaded.task.project ?? null,
+                parent_project: newParent.task.project ?? null,
+              },
+            );
+          }
+          const kinds = await loadProjectKinds(scope, loaded.task.project);
+          assertValidParentKind(kinds, newParent.task.kind, loaded.task.kind);
+          if (isFinished(newParent.effective)) {
+            throw new LoredeskError(
+              "INVALID_TRANSITION",
+              `Cannot attach a child to a parent that is ${newParent.effective}`,
+              { parent: input.parent, state: newParent.effective },
+            );
+          }
+          oldParent = loaded.task.parent;
+          next.parent = input.parent;
+          parentChanged = true;
+        }
+      }
+
       let extendedUntil: string | undefined;
       if (input.extend_lease_seconds !== undefined) {
         if (holder === undefined) {
@@ -346,9 +436,15 @@ export class TaskService {
       }
 
       result.state = next.state;
-      if (isFinished(next.state) && !isFinished(effective)) {
+      const newlyFinished = isFinished(next.state) && !isFinished(effective);
+      if (newlyFinished) {
         const unblocked = await this.#onFinished(scope, id, next);
         if (unblocked !== undefined) result.unblocked_parent = unblocked;
+      } else if (parentChanged && isFinished(next.state) && next.parent !== undefined) {
+        await this.#maybeAutoComplete(scope, next.parent);
+      }
+      if (oldParent !== undefined) {
+        await this.#maybeAutoComplete(scope, oldParent);
       }
       return result;
     });
@@ -356,8 +452,29 @@ export class TaskService {
 
   /** Cascades after a task is done or cancelled. */
   async #onFinished(scope: ChangeScope, id: string, task: TaskState): Promise<string | undefined> {
-    if (task.blocks === undefined) return undefined;
-    return this.#unblock(scope, task.blocks, id);
+    let unblocked: string | undefined;
+    if (task.blocks !== undefined) {
+      unblocked = await this.#unblock(scope, task.blocks, id);
+    }
+    if (task.parent !== undefined) {
+      await this.#maybeAutoComplete(scope, task.parent);
+    }
+    return unblocked;
+  }
+
+  /** Auto-completes a parent when it has children and all of them are finished. */
+  async #maybeAutoComplete(scope: ChangeScope, parentId: string): Promise<void> {
+    const parent = await loadTask(scope, parentId);
+    if (!canTransition(parent.effective, "done")) return;
+    const children = await scope.tx.all<{ state: TaskStateName }>(
+      "SELECT state FROM tasks WHERE parent_id = ?",
+      [parentId],
+    );
+    if (children.length === 0 || children.some((c) => !isFinished(c.state))) return;
+    const next: TaskState = { ...parent.task, state: transition(parent.effective, "done") };
+    await this.#putTask(scope, parent.current, next, null);
+    await scope.event("task.done", parentId, { title: parent.current.row.title, auto: true });
+    await this.#onFinished(scope, parentId, next);
   }
 
   /** Returns a blocked task to open once every task blocking it is finished. */
@@ -378,6 +495,7 @@ export class TaskService {
       null,
     );
     await scope.event("task.unblocked", waitingId, { title: waiting.row.title, by: byId });
+    await this.#maybeAutoComplete(scope, waitingId);
     return waitingId;
   }
 

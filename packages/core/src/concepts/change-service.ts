@@ -7,10 +7,11 @@ import { extractLinks } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
 import type { Storage } from "../storage/types.js";
 import { isFinished } from "../tasks/state.js";
-import type { TaskFields } from "../tasks/types.js";
-import { conceptAt, conceptsAt, resolveAsOf } from "./asof.js";
+import type { TaskFields, TaskStateName } from "../tasks/types.js";
+import { conceptAt, conceptsAt, type HistoricalConcept, resolveAsOf } from "./asof.js";
 import { appendRevision, decodeMeta, loadRevisionState, sameState } from "./revisions.js";
 import {
+  computeTaskRollup,
   currentTaskFields,
   ensureActor,
   type Lease,
@@ -548,11 +549,13 @@ export async function loadState(db: Storage, row: ConceptRow): Promise<ConceptSt
   return { ...stateFromRow(row), ...(await loadStructured(db, row.id)) };
 }
 
-/** Historical task fields: ready is judged against dependencies as of the same change. */
+/** Historical task fields: ready and child roll-up judged as of the same change. */
 async function historicalTaskFields(
   db: Storage,
+  id: string,
   task: NonNullable<ConceptState["task"]>,
   changeId: number,
+  allConcepts: readonly HistoricalConcept[],
 ): Promise<TaskFields> {
   let ready = true;
   for (const dep of task.depends_on) {
@@ -561,7 +564,14 @@ async function historicalTaskFields(
     if (state !== undefined && !isFinished(state)) ready = false;
   }
   // ASSUMPTION: leases are operational and not versioned, so as_of reads show none.
-  return { ...task, ready };
+  const fields: TaskFields = { ...task, ready };
+  const childStates: TaskStateName[] = [];
+  for (const c of allConcepts) {
+    if (c.state.task?.parent === id) childStates.push(c.state.task.state);
+  }
+  const rollup = computeTaskRollup(childStates);
+  if (rollup) fields.children = rollup;
+  return fields;
 }
 
 /** README read: current state, or as_of a change, tag or date. */
@@ -575,10 +585,15 @@ export async function readConcepts(
   const missing: string[] = [];
   if (input.as_of !== undefined) {
     const changeId = await resolveAsOf(db, input.as_of);
+    let snapshot: HistoricalConcept[] | undefined;
+    const allAt = async () => {
+      snapshot ??= await conceptsAt(db, changeId);
+      return snapshot;
+    };
     let backlinks: Map<string, Set<string>> | undefined;
     if (input.with_backlinks) {
       backlinks = new Map();
-      for (const c of await conceptsAt(db, changeId)) {
+      for (const c of await allAt()) {
         for (const link of extractLinks(c.state.body, c.id)) {
           let set = backlinks.get(link.dst);
           if (!set) {
@@ -601,8 +616,15 @@ export async function readConcepts(
         { author: found.author, version: found.version, updated_at: found.at },
         uniqueInOrder(extractLinks(found.state.body, id).map((l) => l.dst)),
       );
-      if (found.state.task)
-        concept.task = await historicalTaskFields(db, found.state.task, changeId);
+      if (found.state.task) {
+        concept.task = await historicalTaskFields(
+          db,
+          id,
+          found.state.task,
+          changeId,
+          await allAt(),
+        );
+      }
       if (backlinks) concept.backlinks = [...(backlinks.get(id) ?? [])].sort();
       concepts.push(concept);
     }

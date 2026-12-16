@@ -4,6 +4,7 @@ import type {
   ProjectState,
   TaskFields,
   TaskRef,
+  TaskRollup,
   TaskState,
   TaskStateName,
 } from "../tasks/types.js";
@@ -104,6 +105,24 @@ export function leaseLive(row: Pick<TaskRow, "state" | "lease_until">, now: stri
   return row.state === "claimed" && row.lease_until !== null && row.lease_until > now;
 }
 
+/** Computes child state counts and percent done; undefined when there are no children. */
+export function computeTaskRollup(states: readonly TaskStateName[]): TaskRollup | undefined {
+  if (states.length === 0) return undefined;
+  const by_state: Record<TaskStateName, number> = {
+    open: 0,
+    claimed: 0,
+    blocked: 0,
+    done: 0,
+    cancelled: 0,
+  };
+  for (const state of states) by_state[state]++;
+  const active = states.length - by_state.cancelled;
+  // ASSUMPTION: when every child is cancelled (0 non-cancelled), percent_done is 100
+  // because no work remains and the parent auto-completes.
+  const percent_done = active === 0 ? 100 : Math.round((by_state.done / active) * 100);
+  return { total: states.length, by_state, percent_done };
+}
+
 /** README TaskFields for the current state: adds ready, lease and roll-up. */
 export async function currentTaskFields(
   db: Storage,
@@ -121,6 +140,14 @@ export async function currentTaskFields(
       fields.state = "open"; // expiry check on every read path
     }
   }
+  const childRows = await db.all<Pick<TaskRow, "state" | "lease_until">>(
+    "SELECT state, lease_until FROM tasks WHERE parent_id = ?",
+    [id],
+  );
+  const rollup = computeTaskRollup(
+    childRows.map((c) => (c.state === "claimed" && !leaseLive(c, now) ? "open" : c.state)),
+  );
+  if (rollup) fields.children = rollup;
   return fields;
 }
 

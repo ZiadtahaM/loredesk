@@ -1,4 +1,6 @@
 import { parse, stringify } from "yaml";
+import type { Concept } from "./concepts/types.js";
+import type { ProjectState, TaskState } from "./tasks/types.js";
 
 export type ConceptStatus = "draft" | "published" | "archived";
 export const CONCEPT_STATUSES: readonly ConceptStatus[] = ["draft", "published", "archived"];
@@ -137,4 +139,62 @@ export function serializeConceptFile(document: ConceptDocument & { type: string 
 
 export function isConceptStatus(value: unknown): value is ConceptStatus {
   return typeof value === "string" && (CONCEPT_STATUSES as readonly string[]).includes(value);
+}
+
+/** Maps versioned task fields to the `task:` OKF frontmatter namespace (no derived/lease fields). */
+export function taskToFrontmatter(task: TaskState): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    kind: task.kind,
+    state: task.state,
+  };
+  if (task.assignee !== undefined) out.assignee = task.assignee;
+  out.created_by = task.created_by;
+  if (task.project !== undefined) out.project = task.project;
+  if (task.parent !== undefined) out.parent = task.parent;
+  if (task.blocks !== undefined) out.blocks = task.blocks;
+  if (task.depends_on.length > 0) out.depends_on = [...task.depends_on];
+  out.priority = task.priority;
+  if (task.due !== undefined) out.due = task.due;
+  if (task.remind_at !== undefined) out.remind_at = task.remind_at;
+  if (task.recur !== undefined) out.recur = task.recur;
+  if (task.refs.length > 0) {
+    out.refs = task.refs.map((r) => {
+      const ref: Record<string, unknown> = { type: r.type };
+      if (r.url !== undefined) ref.url = r.url;
+      if (r.name !== undefined) ref.name = r.name;
+      return ref;
+    });
+  }
+  if (task.result !== undefined) out.result = task.result;
+  return out;
+}
+
+/** Maps versioned project fields to the `project:` OKF frontmatter namespace. */
+export function projectToFrontmatter(project: ProjectState): Record<string, unknown> {
+  const out: Record<string, unknown> = { state: project.state };
+  if (project.owner !== undefined) out.owner = project.owner;
+  out.kinds = [...project.kinds];
+  return out;
+}
+
+/** Converts a Concept into an OKF ConceptDocument ready for serializeConceptFile. */
+export function conceptToDocument(concept: Concept): ConceptDocument & { type: string } {
+  const loredesk: Record<string, unknown> = {};
+  if (concept.author !== undefined) loredesk.author = concept.author;
+  loredesk.status = concept.status;
+  loredesk.version = concept.version;
+  const doc: ConceptDocument & { type: string } = {
+    type: concept.type,
+    tags: [...concept.tags],
+    extra: { ...concept.extra },
+    loredesk,
+    body: concept.body,
+  };
+  if (concept.title !== undefined) doc.title = concept.title;
+  if (concept.description !== undefined) doc.description = concept.description;
+  if (concept.resource !== undefined) doc.resource = concept.resource;
+  if (concept.timestamp !== undefined) doc.timestamp = concept.timestamp;
+  if (concept.task !== undefined) doc.task = taskToFrontmatter(concept.task);
+  if (concept.project !== undefined) doc.project = projectToFrontmatter(concept.project);
+  return doc;
 }

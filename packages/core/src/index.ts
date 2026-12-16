@@ -15,7 +15,7 @@ export {
   readConcepts,
 } from "./concepts/change-service.js";
 export { SNAPSHOT_EVERY } from "./concepts/revisions.js";
-export type { Lease } from "./concepts/structured.js";
+export { computeTaskRollup, type Lease } from "./concepts/structured.js";
 export type {
   Concept,
   ConceptState,
@@ -38,11 +38,14 @@ export {
   CONCEPT_STATUSES,
   type ConceptDocument,
   type ConceptStatus,
+  conceptToDocument,
   isConceptStatus,
   MAPPED_KEYS,
   type ParseResult,
   parseConceptFile,
+  projectToFrontmatter,
   serializeConceptFile,
+  taskToFrontmatter,
 } from "./frontmatter.js";
 export {
   type ActorKind,
