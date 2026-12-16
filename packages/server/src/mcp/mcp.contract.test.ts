@@ -77,7 +77,7 @@ describe("MCP contract tests", () => {
     }
   });
 
-  it("exposes all 10 tools matching the contract snapshot and validates every tool output", async () => {
+  it("exposes all 20 tools matching the contract snapshot and validates every tool output", async () => {
     const clock = createFakeClock("2026-12-16T09:00:00.000Z");
     const storage = await openDatabase({ path: ":memory:", clock });
     const desk = createDesk({ storage, clock });
@@ -820,5 +820,402 @@ describe("MCP contract tests", () => {
         transport: s5,
       }),
     ).rejects.toThrow(/requires an actor token/i);
+  });
+
+  it("supports all decision/history/listing MCP tools with exact REST parity and no token leaks", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const running = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => running.close());
+
+    // Issue a token for an actor to verify `actors` never leaks token or token_hash
+    const issued = await running.desk.actors.issueToken("human:patryk");
+    const secretToken = issued.token ?? "";
+    expect(secretToken).toMatch(/^ld_/);
+    const tokenRow = await running.desk.storage.get<{ token_hash: string | null }>(
+      "SELECT token_hash FROM actors WHERE id = ?",
+      ["human:patryk"],
+    );
+    const tokenHash = tokenRow?.token_hash ?? "";
+    expect(tokenHash.length).toBeGreaterThan(10);
+
+    const patryk = await connectInMemory(running.desk, "human:patryk");
+    cleanups.push(() => patryk.close());
+    const sales = await connectInMemory(running.desk, "agent:sales");
+    cleanups.push(() => sales.close());
+
+    // Seed concepts, draft, archived, project, hierarchy of tasks, blocking task, comments
+    await callOk(sales.client, "write", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing v1",
+      body: "Cap 10%.",
+      log: "initial pricing",
+    });
+    clock.advance(60_000);
+    await callOk(sales.client, "write", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing v2",
+      body: "Cap 12% with approval.",
+      expected_version: 1,
+      log: "raise cap",
+    });
+    await callOk(sales.client, "write", {
+      id: "company/draft-proposal",
+      type: "Proposal",
+      title: "Draft Proposal",
+      status: "draft",
+      body: "Needs review.",
+    });
+    await callOk(patryk.client, "write", {
+      id: "company/old-policy",
+      type: "Policy",
+      title: "Old Policy",
+      status: "archived",
+      body: "Retired.",
+    });
+
+    await callOk(patryk.client, "project_create", {
+      slug: "q1",
+      title: "Q1 Plan",
+      goal: "Ship Q1",
+      owner: "human:patryk",
+      kinds: ["epic", "task"],
+    });
+    const epic = await callOk(patryk.client, "task_create", {
+      title: "Q1 Epic",
+      body: "Parent epic",
+      project: "projects/q1",
+      kind: "epic",
+    });
+    const child = await callOk(sales.client, "task_create", {
+      title: "Child work",
+      body: "Do work",
+      project: "projects/q1",
+      kind: "task",
+      parent: epic.id,
+      assignee: "agent:sales",
+    });
+    const blocker = await callOk(sales.client, "task_create", {
+      title: "Approve quote",
+      body: "Approve?",
+      project: "projects/q1",
+      kind: "task",
+      assignee: "human:patryk",
+      blocks: child.id,
+    });
+    await callOk(sales.client, "task_update", {
+      id: blocker.id,
+      comment: "Customer asked for quick turnaround",
+    });
+
+    const restGet = async (path: string) => {
+      const res = await fetch(`${running.url}${path}`, {
+        headers: { [ACTOR_HEADER]: "human:patryk" },
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as unknown;
+    };
+
+    // 1. concept_list (filters: status=draft, under, type, include_archived, limit) + REST parity
+    const draftsMcp = await callOk(patryk.client, "concept_list", {
+      under: "company",
+      status: "draft",
+    });
+    expect(draftsMcp.concepts.map((c) => c.id)).toEqual(["company/draft-proposal"]);
+    expect(draftsMcp).toEqual(await restGet("/api/v1/concepts?under=company&status=draft"));
+
+    const archivedIncluded = await callOk(patryk.client, "concept_list", {
+      under: "company",
+      include_archived: true,
+    });
+    expect(archivedIncluded.concepts.map((c) => c.id)).toContain("company/old-policy");
+
+    // 2. project_list + REST parity
+    const projectsMcp = await callOk(patryk.client, "project_list", {});
+    expect(projectsMcp.projects.map((p) => p.id)).toEqual(["projects/q1"]);
+    expect(projectsMcp).toEqual(await restGet("/api/v1/projects"));
+
+    // 3. task_list filters (project, assignee, state, kind, parent, blocks, limit) + REST parity
+    const tasksByAssignee = await callOk(patryk.client, "task_list", {
+      project: "projects/q1",
+      assignee: "human:patryk",
+      state: "open",
+      kind: "task",
+      blocks: child.id,
+      limit: 10,
+    });
+    expect(tasksByAssignee.tasks.map((t) => t.id)).toEqual([blocker.id]);
+    expect(tasksByAssignee).toEqual(
+      await restGet(
+        `/api/v1/tasks?project=projects/q1&assignee=human:patryk&state=open&kind=task&blocks=${encodeURIComponent(child.id)}&limit=10`,
+      ),
+    );
+
+    const tasksByParent = await callOk(patryk.client, "task_list", { parent: epic.id });
+    expect(tasksByParent.tasks.map((t) => t.id)).toEqual([child.id]);
+
+    // 4. events (read task comments before deciding) + REST parity
+    const eventsMcp = await callOk(patryk.client, "events", {
+      concept_id: blocker.id,
+      kind: "task.commented",
+      limit: 10,
+    });
+    expect(eventsMcp.events).toHaveLength(1);
+    expect(eventsMcp.events[0]?.payload).toMatchObject({
+      comment: "Customer asked for quick turnaround",
+    });
+    expect(eventsMcp).toEqual(
+      await restGet(
+        `/api/v1/events?concept_id=${encodeURIComponent(blocker.id)}&kind=task.commented&limit=10`,
+      ),
+    );
+
+    // 5. history + REST parity
+    const historyMcp = await callOk(patryk.client, "history", { id: "company/pricing" });
+    expect(historyMcp.revisions.map((r) => r.version)).toEqual([2, 1]);
+    expect(historyMcp).toEqual(await restGet("/api/v1/concepts/company/pricing?view=history"));
+
+    // 6. diff + REST parity
+    const diffMcp = await callOk(patryk.client, "diff", {
+      id: "company/pricing",
+      from: 1,
+      to: 2,
+    });
+    expect(diffMcp.patch).toContain("Cap 12%");
+    expect(diffMcp).toEqual(
+      await restGet("/api/v1/concepts/company/pricing?view=diff&from=1&to=2"),
+    );
+
+    // 7. changes (filters + cursor pagination) + REST parity
+    const changesPage1 = await callOk(patryk.client, "changes", {
+      actor: "agent:sales",
+      kind: "write",
+      limit: 2,
+    });
+    expect(changesPage1.changes).toHaveLength(2);
+    expect(changesPage1.next_cursor).toBeDefined();
+    expect(changesPage1).toEqual(
+      await restGet("/api/v1/changes?actor=agent:sales&kind=write&limit=2"),
+    );
+    const changesPage2 = await callOk(patryk.client, "changes", {
+      actor: "agent:sales",
+      kind: "write",
+      before: changesPage1.next_cursor,
+      limit: 2,
+    });
+    expect(changesPage2.changes).toHaveLength(1);
+    expect(changesPage2).toEqual(
+      await restGet(
+        `/api/v1/changes?actor=agent:sales&kind=write&before=${encodeURIComponent(changesPage1.next_cursor ?? "")}&limit=2`,
+      ),
+    );
+
+    // 8. tag + as_of lookup
+    const tagged = await callOk(patryk.client, "tag", { name: "before-revert" });
+    expect(tagged.name).toBe("before-revert");
+    expect(tagged.change).toMatch(/^c-\d+$/);
+
+    // 9. revert (by id@version and by c-<n>, with log)
+    const rev1 = await callOk(patryk.client, "revert", {
+      target: "company/pricing@1",
+      log: "restore v1",
+    });
+    expect(rev1.reverted).toEqual([{ id: "company/pricing", version: 3, deleted: false }]);
+    const readAfterRevert = await callOk(patryk.client, "read", { ids: ["company/pricing"] });
+    expect(readAfterRevert.concepts[0]?.body).toBe("Cap 10%.");
+    const readAtTag = await callOk(patryk.client, "read", {
+      ids: ["company/pricing"],
+      as_of: "before-revert",
+    });
+    expect(readAtTag.concepts[0]?.body).toBe("Cap 12% with approval.");
+
+    // Revert the revert by change id
+    const rev2 = await callOk(patryk.client, "revert", { target: rev1.change ?? "" });
+    expect(rev2.reverted).toEqual([{ id: "company/pricing", version: 4, deleted: false }]);
+
+    // 10. actors: matches REST and NEVER leaks token or token_hash
+    const rawActorsResult = (await patryk.client.callTool({
+      name: "actors",
+      arguments: {},
+    })) as ToolCallResult;
+    const rawActorsText = rawActorsResult.content?.[0]?.text ?? "";
+    expect(rawActorsText).not.toContain(secretToken);
+    expect(rawActorsText).not.toContain(tokenHash);
+    expect(rawActorsText).not.toContain("token_hash");
+
+    const actorsMcp = await callOk(patryk.client, "actors", {});
+    expect(actorsMcp).toEqual(await restGet("/api/v1/actors"));
+    const patrykEntry = actorsMcp.actors.find((a) => a.id === "human:patryk");
+    expect(patrykEntry).toMatchObject({ id: "human:patryk", kind: "human", has_token: true });
+    expect(Object.keys(patrykEntry ?? {}).sort()).toEqual([
+      "created_at",
+      "has_token",
+      "id",
+      "kind",
+      "name",
+    ]);
+  });
+
+  it("enforces draft-only mode across write and revert over MCP (humans can still publish/revert)", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock, agentWrites: "draft" });
+    cleanups.push(() => desk.close());
+
+    const agent = await connectInMemory(desk, "agent:writer");
+    cleanups.push(() => agent.close());
+    const human = await connectInMemory(desk, "human:patryk");
+    cleanups.push(() => human.close());
+
+    // Agent writes a draft; trying to publish via write fails with FORBIDDEN
+    const draft = await callOk(agent.client, "write", {
+      id: "company/policy",
+      type: "Policy",
+      body: "Draft v1",
+    });
+    expect(draft.status).toBe("draft");
+
+    const writePubErr = await callErr(agent.client, "write", {
+      id: "company/policy",
+      type: "Policy",
+      body: "Draft v1",
+      status: "published",
+      expected_version: 1,
+    });
+    expect(writePubErr.error.code).toBe("FORBIDDEN");
+
+    // Human finds draft via concept_list and publishes via write
+    const pendingDrafts = await callOk(human.client, "concept_list", { status: "draft" });
+    expect(pendingDrafts.concepts.map((c) => c.id)).toEqual(["company/policy"]);
+
+    const published = await callOk(human.client, "write", {
+      id: "company/policy",
+      type: "Policy",
+      body: "Published v2",
+      status: "published",
+      expected_version: 1,
+    });
+    expect(published.status).toBe("published");
+
+    // Human archives it in c-3
+    await callOk(human.client, "write", {
+      id: "company/policy",
+      type: "Policy",
+      body: "Published v2",
+      status: "archived",
+      expected_version: 2,
+    });
+
+    // Agent cannot bypass draft-only mode via revert (neither id@version nor change id)
+    const revVerErr = await callErr(agent.client, "revert", { target: "company/policy@2" });
+    expect(revVerErr.error.code).toBe("FORBIDDEN");
+
+    const revChangeErr = await callErr(agent.client, "revert", { target: "c-3" });
+    expect(revChangeErr.error.code).toBe("FORBIDDEN");
+
+    // Agent CAN still revert draft-only edits that remain in draft status
+    await callOk(agent.client, "write", {
+      id: "company/scratch-doc",
+      type: "Note",
+      body: "draft 1",
+    });
+    await callOk(agent.client, "write", {
+      id: "company/scratch-doc",
+      type: "Note",
+      body: "draft 2",
+      expected_version: 1,
+    });
+    const draftRev = await callOk(agent.client, "revert", { target: "company/scratch-doc@1" });
+    expect(draftRev.reverted).toEqual([{ id: "company/scratch-doc", version: 3, deleted: false }]);
+
+    // Human can revert the published concept back to v2
+    const humanRev = await callOk(human.client, "revert", { target: "company/policy@2" });
+    expect(humanRev.reverted).toEqual([{ id: "company/policy", version: 4, deleted: false }]);
+    const restored = await callOk(human.client, "read", { ids: ["company/policy"] });
+    expect(restored.concepts[0]?.status).toBe("published");
+  });
+
+  it("attributes revert and tag to the Bearer token actor in token mode over HTTP and stdio proxy", async () => {
+    const running = await startNodeServer({
+      dbPath: ":memory:",
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => running.close());
+
+    const humanIssued = await running.desk.actors.issueToken("human:patryk");
+    const humanToken = humanIssued.token ?? "";
+
+    // Seed two versions directly
+    await running.desk.changes.write("agent:sales", {
+      id: "company/doc",
+      type: "Note",
+      body: "v1",
+    });
+    await running.desk.changes.write("agent:sales", {
+      id: "company/doc",
+      type: "Note",
+      body: "v2",
+      expected_version: 1,
+    });
+
+    // 1. Streamable HTTP /mcp with Bearer token (and spoofed X-Loredesk-Actor)
+    const httpTransport = new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${humanToken}`,
+          [ACTOR_HEADER]: "agent:spoof",
+        },
+      },
+    });
+    const httpClient = new Client({ name: "token-decision-http", version: "0.1.0" });
+    await httpClient.connect(httpTransport);
+    cleanups.push(() => httpClient.close());
+
+    const tagged = await callOk(httpClient, "tag", { name: "approved-v2" });
+    expect(tagged).toEqual({ name: "approved-v2", change: "c-2" });
+    const tagRow = await running.desk.storage.get<{ created_by: string | null }>(
+      "SELECT created_by FROM tags WHERE name = ?",
+      ["approved-v2"],
+    );
+    expect(tagRow?.created_by).toBe("human:patryk");
+
+    // 2. Stdio proxy with Bearer token exposes all 20 tools and attributes revert to token actor
+    const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+    const proxyHandle = await startStdioMcp({
+      url: running.url,
+      token: humanToken,
+      transport: sTransport,
+    });
+    cleanups.push(() => proxyHandle.close());
+
+    const proxyClient = new Client({ name: "token-decision-proxy", version: "0.1.0" });
+    await proxyClient.connect(cTransport);
+    cleanups.push(() => proxyClient.close());
+
+    const proxyTools = await proxyClient.listTools();
+    expect(proxyTools.tools).toEqual(generateMcpTools());
+
+    const rev = await callOk(proxyClient, "revert", {
+      target: "company/doc@1",
+      log: "revert via token proxy",
+    });
+    expect(rev.change).toBe("c-3");
+
+    const changes = await callOk(proxyClient, "changes", { kind: "revert", limit: 5 });
+    expect(changes.changes[0]).toMatchObject({
+      id: "c-3",
+      actor: "human:patryk",
+      kind: "revert",
+      message: "revert via token proxy",
+    });
   });
 });

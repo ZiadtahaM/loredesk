@@ -6,6 +6,7 @@ import {
   ConceptStatusSchema,
   InboxEventSchema,
   OrientSectionSchema,
+  ProjectStateNameSchema,
   RecentChangeSchema,
   ScratchKeySummarySchema,
   ScratchOpSchema,
@@ -13,6 +14,7 @@ import {
   SearchHitSchema,
   TaskFieldsSchema,
   TaskRefSchema,
+  TaskRollupSchema,
   TaskStateNameSchema,
   TaskSummarySchema,
 } from "./common.js";
@@ -101,7 +103,72 @@ export const WriteOutputSchema = z.object({
   broken_links: z.array(z.string()),
 });
 
-// --- 5. project_create ---
+// --- 5. concept_list ---
+
+export const ConceptListInputSchema = z.object({
+  under: z.string().optional().describe("Limit to concepts under a folder prefix"),
+  type: z.string().optional().describe("Filter by OKF concept type"),
+  status: ConceptStatusSchema.optional().describe(
+    "Filter by status: draft, published, or archived",
+  ),
+  include_archived: z
+    .boolean()
+    .optional()
+    .describe("Include archived concepts when status is omitted (default false)"),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(500)
+    .optional()
+    .describe("Maximum concepts to return (default 100, max 500)"),
+});
+
+export const ConceptListItemSchema = z.object({
+  id: z.string(),
+  type: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  tags: z.array(z.string()),
+  status: ConceptStatusSchema,
+  author: z.string().optional(),
+  version: z.number().int().min(1),
+  updated_at: z.string(),
+});
+
+export const ConceptListOutputSchema = z.object({
+  concepts: z.array(ConceptListItemSchema),
+});
+
+// --- 6. project_list ---
+
+export const ProjectListInputSchema = z.object({});
+
+export const ProjectTaskCountsSchema = z.object({
+  open: z.number().int().nonnegative(),
+  claimed: z.number().int().nonnegative(),
+  blocked: z.number().int().nonnegative(),
+  done: z.number().int().nonnegative(),
+  cancelled: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+});
+
+export const ProjectSummarySchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  state: ProjectStateNameSchema,
+  owner: z.string().optional(),
+  kinds: z.array(z.string()),
+  updated_at: z.string(),
+  task_counts: ProjectTaskCountsSchema,
+});
+
+export const ProjectListOutputSchema = z.object({
+  projects: z.array(ProjectSummarySchema),
+});
+
+// --- 7. project_create ---
 
 export const ProjectCreateInputSchema = z.object({
   slug: z.string().describe("Project slug; creates concept id projects/<slug>"),
@@ -120,7 +187,53 @@ export const ProjectCreateOutputSchema = z.object({
   version: z.number().int().min(1),
 });
 
-// --- 6. task_create ---
+// --- 8. task_list ---
+
+export const TaskListInputSchema = z.object({
+  project: z.string().optional().describe("Filter by project concept id (projects/<slug>)"),
+  assignee: z.string().optional().describe("Filter by assignee actor id ('agent:*' or 'human:*')"),
+  state: TaskStateNameSchema.optional().describe(
+    "Filter by task state: open, claimed, blocked, done, or cancelled",
+  ),
+  kind: z.string().optional().describe("Filter by task kind"),
+  parent: z.string().optional().describe("Filter by parent task id"),
+  blocks: z.string().optional().describe("Filter by blocked task id"),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(500)
+    .optional()
+    .describe("Maximum tasks to return (default 100, max 500)"),
+});
+
+export const TaskListItemSchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  body: z.string(),
+  state: TaskStateNameSchema,
+  kind: z.string(),
+  assignee: z.string().optional(),
+  created_by: z.string(),
+  project: z.string().optional(),
+  parent: z.string().optional(),
+  blocks: z.string().optional(),
+  depends_on: z.array(z.string()),
+  priority: z.number().int().min(0).max(3),
+  due: z.string().optional(),
+  ready: z.boolean(),
+  lease_owner: z.string().optional(),
+  lease_until: z.string().optional(),
+  result: z.string().optional(),
+  updated_at: z.string(),
+  children: TaskRollupSchema.optional(),
+});
+
+export const TaskListOutputSchema = z.object({
+  tasks: z.array(TaskListItemSchema),
+});
+
+// --- 9. task_create ---
 
 export const TaskCreateInputSchema = z.object({
   title: z.string().describe("Task title"),
@@ -161,7 +274,7 @@ export const TaskCreateOutputSchema = z.object({
   blocked_parent: z.string().optional(),
 });
 
-// --- 7. task_claim ---
+// --- 10. task_claim ---
 
 export const TaskClaimInputSchema = z.object({
   id: z.string().optional().describe("Explicit task id; omit to claim the next best ready task"),
@@ -182,7 +295,7 @@ export const TaskClaimOutputSchema = z.object({
   scratch: z.record(z.string(), z.unknown()),
 });
 
-// --- 8. task_update ---
+// --- 11. task_update ---
 
 export const TaskUpdateInputSchema = z.object({
   id: z.string().describe("Task concept id"),
@@ -218,7 +331,7 @@ export const TaskUpdateOutputSchema = z.object({
   unblocked_parent: z.string().optional(),
 });
 
-// --- 9. inbox ---
+// --- 12. inbox ---
 
 export const InboxInputSchema = z.object({
   since: z
@@ -241,7 +354,7 @@ export const InboxOutputSchema = z.object({
   next_cursor: z.number().int().nonnegative(),
 });
 
-// --- 10. scratch ---
+// --- 13. scratch ---
 
 export const ScratchInputSchema = z.object({
   op: ScratchOpSchema.describe("Operation: get, set, list, or delete"),
@@ -262,6 +375,172 @@ export const ScratchOutputSchema = z.object({
   usage: ScratchUsageSchema,
 });
 
+// --- 14. history ---
+
+export const HistoryInputSchema = z.object({
+  id: z.string().describe("Concept id to inspect revision history for"),
+});
+
+export const HistoryEntrySchema = z.object({
+  version: z.number().int().min(1),
+  change: z.string(),
+  at: z.string(),
+  actor: z.string().optional(),
+  kind: z.string(),
+  message: z.string().optional(),
+  deleted: z.boolean(),
+  status: ConceptStatusSchema.optional(),
+  title: z.string().optional(),
+});
+
+export const ConceptHistoryOutputSchema = z.object({
+  id: z.string(),
+  revisions: z.array(HistoryEntrySchema),
+});
+
+// --- 15. diff ---
+
+export const DiffInputSchema = z.object({
+  id: z.string().describe("Concept id to diff"),
+  from: z.number().int().min(1).describe("Starting revision version number"),
+  to: z.number().int().min(1).describe("Target revision version number"),
+});
+
+export const FieldChangeSchema = z.object({
+  field: z.string(),
+  from: z.unknown().optional(),
+  to: z.unknown().optional(),
+});
+
+export const DiffOutputSchema = z.object({
+  id: z.string(),
+  from: z.number().int().min(1),
+  to: z.number().int().min(1),
+  frontmatter: z.array(FieldChangeSchema),
+  patch: z.string(),
+});
+
+// --- 16. changes ---
+
+export const ChangeKindSchema = z.enum(["write", "import", "revert", "sleep", "task"]);
+
+export const ChangesInputSchema = z.object({
+  actor: z.string().optional().describe("Filter by author actor id ('agent:*' or 'human:*')"),
+  kind: ChangeKindSchema.optional().describe(
+    "Filter by change kind: write, import, revert, sleep, or task",
+  ),
+  before: z
+    .string()
+    .optional()
+    .describe("Cursor pagination: return changes older than this change id ('c-<n>' or integer)"),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe("Maximum changes to return (default 50, max 200)"),
+});
+
+export const ChangeSummarySchema = z.object({
+  id: z.string(),
+  at: z.string(),
+  actor: z.string().optional(),
+  kind: ChangeKindSchema,
+  message: z.string().optional(),
+  reverts: z.string().optional(),
+});
+
+export const ChangesOutputSchema = z.object({
+  changes: z.array(ChangeSummarySchema),
+  next_cursor: z.string().optional(),
+});
+
+// --- 17. revert ---
+
+export const RevertToolInputSchema = z.object({
+  target: z
+    .string()
+    .describe(
+      "Change id ('c-<n>') to undo, or '<concept-id>@<version>' to restore one concept version",
+    ),
+  log: z.string().optional().describe("Optional one-line change note for log.md"),
+});
+
+export const RevertOutputSchema = z.object({
+  change: z.string().optional(),
+  reverted: z.array(
+    z.object({
+      id: z.string(),
+      version: z.number().int().min(1),
+      deleted: z.boolean(),
+    }),
+  ),
+  overwritten: z.array(z.string()),
+});
+
+// --- 18. tag ---
+
+export const TagInputSchema = z.object({
+  name: z
+    .string()
+    .describe("Tag name matching [a-z0-9][a-z0-9._-]* (must not look like c-<n> or an ISO date)"),
+});
+
+export const TagOutputSchema = z.object({
+  name: z.string(),
+  change: z.string(),
+});
+
+// --- 19. events ---
+
+export const EventsInputSchema = z.object({
+  concept_id: z
+    .string()
+    .optional()
+    .describe("Filter events for a specific concept or task id (e.g. to read task comments)"),
+  kind: z
+    .string()
+    .optional()
+    .describe("Filter by event kind (e.g. 'task.commented', 'concept.written')"),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe("Maximum events to return (default 50, max 200)"),
+});
+
+export const EventItemSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  at: z.string(),
+  actor: z.string().optional(),
+  kind: z.string(),
+  concept_id: z.string().optional(),
+  payload: z.record(z.string(), z.unknown()),
+});
+
+export const EventsOutputSchema = z.object({
+  events: z.array(EventItemSchema),
+});
+
+// --- 20. actors ---
+
+export const ActorsInputSchema = z.object({});
+
+export const ActorSummarySchema = z.object({
+  id: z.string(),
+  kind: z.enum(["agent", "human"]),
+  name: z.string(),
+  has_token: z.boolean(),
+  created_at: z.string(),
+});
+
+export const ActorsOutputSchema = z.object({
+  actors: z.array(ActorSummarySchema),
+});
+
 // --- Tool registry & MCP JSON Schema generation ---
 
 export const TOOL_NAMES = [
@@ -269,12 +548,22 @@ export const TOOL_NAMES = [
   "search",
   "read",
   "write",
+  "concept_list",
+  "project_list",
   "project_create",
+  "task_list",
   "task_create",
   "task_claim",
   "task_update",
   "inbox",
   "scratch",
+  "history",
+  "diff",
+  "changes",
+  "revert",
+  "tag",
+  "events",
+  "actors",
 ] as const;
 
 export type ToolName = (typeof TOOL_NAMES)[number];
@@ -318,12 +607,32 @@ export const TOOL_CONTRACTS = {
     input: WriteInputSchema,
     output: WriteOutputSchema,
   },
+  concept_list: {
+    name: "concept_list",
+    description:
+      "List concepts with optional folder, type, and status filters (e.g. list drafts awaiting review or browse a folder).",
+    input: ConceptListInputSchema,
+    output: ConceptListOutputSchema,
+  },
+  project_list: {
+    name: "project_list",
+    description: "List all projects with live task counts by state.",
+    input: ProjectListInputSchema,
+    output: ProjectListOutputSchema,
+  },
   project_create: {
     name: "project_create",
     description:
       "Create a project concept under projects/<slug> with an optional ordered task kind hierarchy.",
     input: ProjectCreateInputSchema,
     output: ProjectCreateOutputSchema,
+  },
+  task_list: {
+    name: "task_list",
+    description:
+      "List tasks with optional project, assignee, state, kind, parent, and blocks filters (finalises expired leases).",
+    input: TaskListInputSchema,
+    output: TaskListOutputSchema,
   },
   task_create: {
     name: "task_create",
@@ -360,6 +669,53 @@ export const TOOL_CONTRACTS = {
     input: ScratchInputSchema,
     output: ScratchOutputSchema,
   },
+  history: {
+    name: "history",
+    description: "List revision history of a single concept, newest first.",
+    input: HistoryInputSchema,
+    output: ConceptHistoryOutputSchema,
+  },
+  diff: {
+    name: "diff",
+    description:
+      "Show frontmatter changes and a unified Markdown body diff between two versions of a concept.",
+    input: DiffInputSchema,
+    output: DiffOutputSchema,
+  },
+  changes: {
+    name: "changes",
+    description:
+      "List recorded desk changes newest-first with optional actor, kind, and cursor pagination filters.",
+    input: ChangesInputSchema,
+    output: ChangesOutputSchema,
+  },
+  revert: {
+    name: "revert",
+    description:
+      "Undo a whole change ('c-<n>') or restore a concept version ('<concept-id>@<version>') as a new revert change.",
+    input: RevertToolInputSchema,
+    output: RevertOutputSchema,
+  },
+  tag: {
+    name: "tag",
+    description: "Create an immutable named tag pointing at the latest change for time travel.",
+    input: TagInputSchema,
+    output: TagOutputSchema,
+  },
+  events: {
+    name: "events",
+    description:
+      "List recorded desk events newest-first (e.g. task comments and activity) with optional concept_id and kind filters.",
+    input: EventsInputSchema,
+    output: EventsOutputSchema,
+  },
+  actors: {
+    name: "actors",
+    description:
+      "List registered actors (id, kind, name, whether a token is configured, and creation time; never exposes tokens or hashes).",
+    input: ActorsInputSchema,
+    output: ActorsOutputSchema,
+  },
 } as const satisfies Record<ToolName, ToolContract>;
 
 export type ToolInput<T extends ToolName> = z.infer<(typeof TOOL_CONTRACTS)[T]["input"]>;
@@ -384,7 +740,7 @@ export function toMcpJsonSchema(schema: z.ZodType): McpJsonSchema {
   return rest as McpJsonSchema;
 }
 
-/** Generates the ordered list of all 10 MCP tool definitions and their JSON Schemas. */
+/** Generates the ordered list of all 20 MCP tool definitions and their JSON Schemas. */
 export function generateMcpTools(): McpToolDefinition[] {
   return TOOL_NAMES.map((name) => {
     const contract = TOOL_CONTRACTS[name];

@@ -84,7 +84,7 @@ An agent can ask a person and continue after the answer:
 
 1. The agent searches and reads what the desk already knows.
 2. It writes a draft, then creates a task for a human, for example `human:patryk`, that blocks its own task.
-3. The human sees that task in the web UI and answers it.
+3. The human sees that task in the web UI (or via their own agent over MCP) and answers it.
 4. The blocked task returns to `open`, and the agent picks up the answer from its `inbox`.
 
 Tasks can be assigned to `agent:*` or `human:*`. Claiming is leased, so two agents do not work the same task. Every write is a change with history, diff, and revert.

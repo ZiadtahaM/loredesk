@@ -48,9 +48,24 @@ export async function callTool(
         broken_links: result.broken_links,
       };
     }
+    case "concept_list": {
+      const input = TOOL_CONTRACTS.concept_list.input.parse(args);
+      const concepts = await desk.changes.listConcepts(stripUndefined(input));
+      return { concepts };
+    }
+    case "project_list": {
+      TOOL_CONTRACTS.project_list.input.parse(args);
+      const projects = await desk.projects.listProjects();
+      return { projects };
+    }
     case "project_create": {
       const input = TOOL_CONTRACTS.project_create.input.parse(args);
       return desk.projects.projectCreate(actor, stripUndefined(input));
+    }
+    case "task_list": {
+      const input = TOOL_CONTRACTS.task_list.input.parse(args);
+      const tasks = await desk.tasks.listTasks(stripUndefined(input));
+      return { tasks };
     }
     case "task_create": {
       const input = TOOL_CONTRACTS.task_create.input.parse(args);
@@ -79,6 +94,38 @@ export async function callTool(
     case "scratch": {
       const input = TOOL_CONTRACTS.scratch.input.parse(args);
       return desk.scratch.scratch(actor, stripUndefined(input));
+    }
+    case "history": {
+      const input = TOOL_CONTRACTS.history.input.parse(args);
+      const revisions = await desk.changes.history(input.id);
+      return { id: input.id, revisions };
+    }
+    case "diff": {
+      const input = TOOL_CONTRACTS.diff.input.parse(args);
+      return desk.changes.diff(input.id, input.from, input.to);
+    }
+    case "changes": {
+      const input = TOOL_CONTRACTS.changes.input.parse(args);
+      return desk.changes.listChangesPage(stripUndefined(input));
+    }
+    case "revert": {
+      const input = TOOL_CONTRACTS.revert.input.parse(args);
+      const { target, ...options } = input;
+      return desk.changes.revert(actor, target, stripUndefined(options));
+    }
+    case "tag": {
+      const input = TOOL_CONTRACTS.tag.input.parse(args);
+      return desk.changes.tag(actor, input.name);
+    }
+    case "events": {
+      const input = TOOL_CONTRACTS.events.input.parse(args);
+      const events = await desk.changes.listEvents(stripUndefined(input));
+      return { events };
+    }
+    case "actors": {
+      TOOL_CONTRACTS.actors.input.parse(args);
+      const actors = await desk.actors.listActors();
+      return { actors };
     }
   }
 }

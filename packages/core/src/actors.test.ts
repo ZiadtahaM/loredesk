@@ -133,23 +133,63 @@ describe("ActorService and ChangeService draft-only mode", () => {
       });
       expect(published.status).toBe("published");
 
+      // Agent cannot bypass draft-only mode via revert (id@version or change id)
+      const archived = await desk.changes.write("human:patryk", {
+        id: "company/quote",
+        type: "Concept",
+        body: "Approved quote",
+        status: "archived",
+        expected_version: 2,
+      });
+      expect(archived.status).toBe("archived");
+
+      await expect(desk.changes.revert("agent:sales", "company/quote@2")).rejects.toMatchObject({
+        code: "FORBIDDEN",
+      } satisfies Partial<LoredeskError>);
+      await expect(desk.changes.revert("agent:sales", archived.change)).rejects.toMatchObject({
+        code: "FORBIDDEN",
+      } satisfies Partial<LoredeskError>);
+
+      // Agent can still revert draft edits that stay in draft status
+      await desk.changes.write("agent:sales", {
+        id: "company/draft-note",
+        type: "Concept",
+        body: "v1 draft",
+      });
+      const draftV2 = await desk.changes.write("agent:sales", {
+        id: "company/draft-note",
+        type: "Concept",
+        body: "v2 draft",
+        expected_version: 1,
+      });
+      const agentDraftRevert = await desk.changes.revert("agent:sales", draftV2.change);
+      expect(agentDraftRevert.reverted).toEqual([
+        { id: "company/draft-note", version: 3, deleted: false },
+      ]);
+
+      // Human can revert back to the published revision
+      const humanRevert = await desk.changes.revert("human:patryk", "company/quote@2");
+      expect(humanRevert.reverted).toEqual([{ id: "company/quote", version: 4, deleted: false }]);
+      const quoteAfter = await desk.changes.read({ ids: ["company/quote"] });
+      expect(quoteAfter.concepts[0]?.status).toBe("published");
+
       // listChanges filters by actor and kind
       const allChanges = await desk.changes.listChanges();
-      expect(allChanges).toHaveLength(2);
+      expect(allChanges).toHaveLength(7);
       expect(allChanges[0]?.actor).toBe("human:patryk");
 
       const agentOnly = await desk.changes.listChanges({ actor: "agent:sales", kind: "write" });
-      expect(agentOnly).toHaveLength(1);
-      expect(agentOnly[0]?.id).toBe("c-1");
+      expect(agentOnly).toHaveLength(3);
+      expect(agentOnly.map((c) => c.id)).toEqual(["c-5", "c-4", "c-1"]);
 
       // listChangesPage cursor pagination with `before` (c-<n> and numeric)
       const page1 = await desk.changes.listChangesPage({ limit: 1 });
-      expect(page1.changes.map((c) => c.id)).toEqual(["c-2"]);
-      expect(page1.next_cursor).toBe("c-2");
+      expect(page1.changes.map((c) => c.id)).toEqual(["c-7"]);
+      expect(page1.next_cursor).toBe("c-7");
 
       const page2 = await desk.changes.listChangesPage({ limit: 1, before: page1.next_cursor });
-      expect(page2.changes.map((c) => c.id)).toEqual(["c-1"]);
-      expect(page2.next_cursor).toBeUndefined();
+      expect(page2.changes.map((c) => c.id)).toEqual(["c-6"]);
+      expect(page2.next_cursor).toBe("c-6");
 
       const numericBefore = await desk.changes.listChangesPage({ limit: 10, before: "2" });
       expect(numericBefore.changes.map((c) => c.id)).toEqual(["c-1"]);

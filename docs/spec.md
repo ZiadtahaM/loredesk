@@ -43,7 +43,7 @@ It is built for **persistent business agents** (sales, ops, support, back office
 | | Loredesk |
 |---|---|
 | 📄 **OKF-native** | Every record, including projects and tasks, is an OKF concept. `loredesk export` gives you a valid bundle: `git clone` it, open it in Obsidian, feed it to any OKF consumer. |
-| 🤝 **Agents ⇄ humans** | Tasks have an assignee that is either `agent:*` or `human:*`. Humans see their queue in the web UI; agents get theirs from `inbox`. |
+| 🤝 **Agents ⇄ humans** | Tasks have an assignee that is either `agent:*` or `human:*`. Humans see their queue in the web UI or via their own agent (`orient`, `inbox`, `task_list`); agents get theirs from `inbox`. |
 | 🪶 **Tiny** | One npm package, one SQLite file, Node's built-in `node:sqlite`. No Docker, no vector DB, no Postgres. |
 | 🔌 **Plug in anywhere** | MCP (stdio + HTTP) for Claude Code, Codex, Cursor, Claude Desktop; plain REST + webhooks for your own runtime. |
 | 🕰️ **Versioned by default, no PRs** | Every write is a change with full history, diff and one-command revert. Read any concept *as it was* at any change or tag. |
@@ -121,6 +121,8 @@ Each template is just an OKF bundle plus a small config, so you can write your o
 
 **Everything is a concept.** A pricing policy, a customer, a project and a task are all OKF concepts with a `type`. Projects and tasks simply carry extra structured fields that Loredesk indexes and enforces. That is why a task can link to the knowledge it needs, and knowledge can link to the tasks that changed it.
 
+**The web UI is optional.** Every decision can be made from an agent interface (MCP) or REST. The web UI is a convenience view, never a gate, and UI login is never required for any decision.
+
 ---
 
 ## Core ideas
@@ -133,6 +135,8 @@ Every call is made *as* someone:
 - `human:<slug>`, e.g. `human:patryk`
 
 Every write records its author, so you always know whether a fact came from a person or a model.
+
+**Acting as a human through an agent:** a human does not need the web UI to review drafts, answer tasks, or revert changes. Connect an agent as the `human:<name>` actor — locally with `loredesk mcp --as human:<name>` (or `loredesk connect human:<name>`), or over the network with a Bearer token issued on the desk host via `loredesk connect human:<name> --url <base>`. That MCP session carries the `human:<name>` identity and permissions across all tools.
 
 #### HTTP auth modes (REST and `/mcp`)
 
@@ -165,14 +169,24 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
   - Cursor (`mcp.json`): `mcpServers.loredesk` with `url` and `headers.Authorization: "Bearer ${env:LOREDESK_TOKEN}"`
   - Custom runtime: `LOREDESK_URL`, `LOREDESK_TOKEN`, REST `curl` against `/api/v1/orient`, Streamable HTTP at `<base>/mcp`, and stdio proxy `npx -y loredesk mcp --url <base> --token $LOREDESK_TOKEN`.
 - Tokens are shown only once at creation. Re-running `loredesk connect <actor> --url <base>` for an actor that already has a token does **not** rotate it; pass `--rotate` to invalidate the old token and issue a new one. Pass `--json` for machine-readable output (`actor`, `mode`, `url`, `mcpUrl`, `token`, `tokenIssued`, `snippets`). Passing an unspecified bind address (`0.0.0.0`, `::`) to `connect --url` emits a warning on stderr; likewise, binding `loredesk serve` to an unspecified host prints `http://<desk-host>:<port>` in the startup banner rather than `0.0.0.0` / `[::]`.
+- **Token issuance in OSS vs Cloud:** in OSS, issuing or rotating an actor token for a network connection (`loredesk connect <actor> --url <base> [--rotate]` or `loredesk actor add <id> --print-token`) is a desk-host CLI operation that writes the SHA-256 hash directly to the local database (no web UI involved). There is no remote token issuance endpoint in OSS, so a remote agent cannot issue or rotate tokens itself unless it has shell access on the desk host.
 - **Stdio (`loredesk mcp`):**
   - **Proxy mode** (`--url <base>` or auto-discovered running server): sends `Authorization: Bearer` from `--token` / `LOREDESK_TOKEN` (`--as` is optional when a token is provided). When targeting a `token`-mode server (or when `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` is set) without a token, it fails immediately with an actionable error instead of falling back to `X-Loredesk-Actor`.
   - **Embedded mode** (no running server found): if `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` is set, starts the embedded HTTP server in `token` mode and fails startup if no token is provided (no fallback to `--as`). Whenever `--token` / `LOREDESK_TOKEN` is provided in embedded mode, it is validated against the database: unknown/revoked tokens fail startup (closing the embedded server), valid tokens set the MCP actor, and a conflicting `--as` fails startup. Without `--require-token` and without `--token`, `loredesk mcp --as <actor>` runs directly against the local desk unchanged.
-- **OSS and Cloud share this exact contract:** Loredesk Cloud (v0.3) will issue and rotate actor tokens from its dashboard and API, while clients connect with the identical `<base>/mcp` + `Authorization: Bearer <token>` shape.
+- **OSS and Cloud share this exact contract:** OSS and Loredesk Cloud (v0.3) expose the identical MCP tool set, identical permission rules, and the identical `<base>/mcp` + `Authorization: Bearer <token>` connection shape. Cloud issues and rotates actor tokens from both its dashboard and an authenticated management API, so the authenticated API path is sufficient on its own (the dashboard is optional).
+
+#### Decisions that need the desk host CLI
+
+While every desk-level decision (reading, writing, publishing drafts, answering tasks, viewing history/diffs/events, reverting, tagging) is available over MCP, host-level operations require running the `loredesk` CLI on the desk host (never the web UI):
+
+- **Starting the server and setting desk policy** (`loredesk` / `loredesk serve`, `--host`, `--port`, `--db`, `--require-token`, `--agent-writes draft|published`): controls process lifecycle, bind address, auth mode, and write policy.
+- **Issuing or rotating actor tokens in OSS** (`loredesk connect <actor> --url <base> [--rotate]`, `loredesk actor add <id> --print-token`): writes the token hash directly to the local SQLite database so unauthenticated remote token issuance is impossible.
+- **Importing from a local directory** (`loredesk import <dir>`): reads OKF/Markdown files from the desk host filesystem.
+- **Exporting to a local directory** (`loredesk export <dir>`): writes an OKF bundle to the desk host filesystem. (Remote agents with a token can still fetch the same OKF bundle as a `.tar.gz` archive via `GET /api/v1/export`.)
 
 ### Concept status
 
-`draft` → `published` → `archived`. Agents can be configured to write drafts only (`--agent-writes draft`); humans publish from the UI. Search returns published concepts by default.
+`draft` → `published` → `archived`. Agents can be configured to write drafts only (`--agent-writes draft`); humans (or their agent acting as a `human:*` actor) find drafts with `concept_list` and publish them via the `write` tool with `status: "published"`, the web UI, or REST. In draft-only mode, `agent:*` actors cannot publish via `write` and cannot bypass the policy by restoring a `published` revision via `revert` (`FORBIDDEN`). Draft-only is a policy on the actor identity, not an authentication boundary: in `local` mode any process on the machine can pick a `human:*` actor, so use `token` mode when the gate must hold against untrusted agents (a token issued for `agent:*` cannot act as `human:*`). Search returns published concepts by default.
 
 ### Task lifecycle
 
@@ -197,7 +211,7 @@ Git-backed knowledge bases make every edit a branch and a PR. Loredesk versions 
 - **Time travel:** `read` and `search` accept `as_of` (a change id, a tag or an ISO date).
 - **Revert** a single concept or a whole change, e.g. undo last night's sleep: `loredesk revert c-0193`. A revert is itself a new change, so nothing is ever lost.
 - **Tags** mark known-good states: `loredesk tag before-q1-pricing`.
-- **Review without PRs:** if you want a gate, agents write `draft` concepts and humans publish them from the UI. That is the whole workflow.
+- **Review without PRs:** if you want a gate, agents write `draft` concepts and humans (or their agent acting as `human:*`) publish them via `write` with `status: "published"`, the web UI, or REST. That is the whole workflow.
 - Deleting is a tombstone revision, so it can be undone too.
 
 Want git anyway? `export` any change or tag to a bundle, or turn on git sync (roadmap) to mirror every change as a commit. Git becomes a backup, not a workflow.
@@ -522,7 +536,7 @@ Our [discount policy](../company/pricing.md) caps discounts at 10% without appro
 
 ## MCP tools
 
-Ten tools for every agent, three more for the sleeper. Few tools means agents pick the right one.
+Twenty tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
 
 `read` and `search` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
@@ -597,6 +611,35 @@ Create or update a knowledge concept. Use `project_create` / `task_create` for t
 
 Errors: `VERSION_CONFLICT` (returns current version), `RESERVED_ID`, `INVALID_ID`, `FORBIDDEN` (e.g. agent tried to publish in draft-only mode).
 
+### `concept_list`
+
+List concepts with optional folder, type, and status filters (for example, listing `status: "draft"` concepts awaiting review or browsing a folder).
+
+```ts
+// input
+{ under?: string; type?: string; status?: "draft" | "published" | "archived";
+  include_archived?: boolean; limit?: number /* default 100, max 500 */ }
+// output
+{ concepts: { id: string; type: string; title?: string; description?: string;
+              tags: string[]; status: "draft" | "published" | "archived";
+              author?: string; version: number; updated_at: string }[] }
+```
+
+### `project_list`
+
+List all projects with live task counts by state (finalising expired leases first).
+
+```ts
+// input
+{ }
+// output
+{ projects: { id: string; title?: string; description?: string;
+              state: "active" | "done" | "archived"; owner?: string;
+              kinds: string[]; updated_at: string;
+              task_counts: { open: number; claimed: number; blocked: number;
+                             done: number; cancelled: number; total: number } }[] }
+```
+
 ### `project_create`
 
 ```ts
@@ -607,6 +650,25 @@ Errors: `VERSION_CONFLICT` (returns current version), `RESERVED_ID`, `INVALID_ID
                           // or ["area","goal","todo"] for personal life
 // output
 { id: "projects/<slug>"; version: 1 }
+```
+
+### `task_list`
+
+List tasks with optional filters (finalising expired leases first) so a human's agent or coordinator can inspect tasks beyond its own `inbox`.
+
+```ts
+// input
+{ project?: string; assignee?: string;
+  state?: "open" | "claimed" | "blocked" | "done" | "cancelled";
+  kind?: string; parent?: string; blocks?: string;
+  limit?: number /* default 100, max 500 */ }
+// output
+{ tasks: { id: string; title?: string; body: string; state: TaskStateName;
+           kind: string; assignee?: string; created_by: string;
+           project?: string; parent?: string; blocks?: string;
+           depends_on: string[]; priority: 0 | 1 | 2 | 3; due?: string;
+           ready: boolean; lease_owner?: string; lease_until?: string;
+           result?: string; updated_at: string; children?: TaskRollup }[] }
 ```
 
 ### `task_create`
@@ -712,6 +774,107 @@ Private short-term memory. Not OKF, not versioned, invisible to other agents (th
 
 Errors: `SCRATCH_QUOTA` (default 1 MB and 500 keys per agent), `NOT_FOUND`, `INVALID_ID`, `INVALID_ARGUMENT` (invalid or overflowing `ttl`, `ttl` in task scope, missing or non-JSON-serialisable `value`).
 
+### `history`
+
+List revision history of one concept, newest first.
+
+```ts
+// input
+{ id: string }
+// output
+{ id: string;
+  revisions: { version: number; change: string; at: string; actor?: string;
+               kind: string; message?: string; deleted: boolean;
+               status?: "draft" | "published" | "archived"; title?: string }[] }
+```
+
+Errors: `NOT_FOUND`.
+
+### `diff`
+
+Frontmatter field changes and a unified Markdown body diff between two versions of a concept.
+
+```ts
+// input
+{ id: string; from: number; to: number }
+// output
+{ id: string; from: number; to: number;
+  frontmatter: { field: string; from?: unknown; to?: unknown }[];
+  patch: string }
+```
+
+Errors: `NOT_FOUND`.
+
+### `changes`
+
+List recorded desk changes newest-first with optional filters and cursor pagination.
+
+```ts
+// input
+{ actor?: string; kind?: "write" | "import" | "revert" | "sleep" | "task";
+  before?: string /* change id 'c-<n>' or positive integer */;
+  limit?: number /* default 50, max 200 */ }
+// output
+{ changes: { id: string; at: string; actor?: string;
+             kind: "write" | "import" | "revert" | "sleep" | "task";
+             message?: string; reverts?: string }[];
+  next_cursor?: string }
+```
+
+Errors: `INVALID_ID`.
+
+### `revert`
+
+Undo a whole change (`c-<n>`) or restore a single concept version (`<concept-id>@<version>`) as a new revert change. Nothing is lost from history.
+
+```ts
+// input
+{ target: string /* 'c-<n>' or '<concept-id>@<version>' */; log?: string }
+// output
+{ change?: string;
+  reverted: { id: string; version: number; deleted: boolean }[];
+  overwritten: string[] }
+```
+
+Errors: `INVALID_ID`, `NOT_FOUND`, `FORBIDDEN` (agent tried to restore a `published` concept in `--agent-writes draft` mode).
+
+### `tag`
+
+Create an immutable named tag pointing at the latest change for `as_of` time travel.
+
+```ts
+// input
+{ name: string }
+// output
+{ name: string; change: string }
+```
+
+Errors: `INVALID_ID` (invalid format or duplicate tag name), `NOT_FOUND` (no changes recorded yet).
+
+### `events`
+
+List recorded desk events newest-first (for example, reading `task.commented` events on a task before deciding).
+
+```ts
+// input
+{ concept_id?: string; kind?: string; limit?: number /* default 50, max 200 */ }
+// output
+{ events: { seq: number; at: string; actor?: string; kind: string;
+            concept_id?: string; payload: Record<string, unknown> }[] }
+```
+
+### `actors`
+
+List registered actors. Never exposes plaintext tokens or token hashes (reports only `has_token: boolean`).
+
+```ts
+// input
+{ }
+// output
+{ actors: { id: string; kind: "agent" | "human"; name: string;
+            has_token: boolean; created_at: string }[] }
+```
+
 ### Sleeper tools
 
 Exposed only to actors with the `sleeper` role (`loredesk mcp --as agent:night --role sleeper`).
@@ -794,24 +957,24 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/health` | health & auth mode discovery (public) |
 | `GET` | `/api/v1/orient` | `orient` |
 | `GET` | `/api/v1/search?q=` | `search` |
-| `GET` | `/api/v1/concepts?under=&type=&status=&include_archived=&limit=` | list concepts (UI / REST read-only) |
+| `GET` | `/api/v1/concepts?under=&type=&status=&include_archived=&limit=` | `concept_list` |
 | `GET` | `/api/v1/concepts/{id}` | `read` |
 | `PUT` | `/api/v1/concepts/{id}` | `write` (`If-Match: <version>`) |
-| `GET` | `/api/v1/projects` | list projects with task counts by state (UI / REST read-only) |
+| `GET` | `/api/v1/projects` | `project_list` (with task counts by state) |
 | `POST` | `/api/v1/projects` | `project_create` |
-| `GET` | `/api/v1/tasks?project=&assignee=&state=&kind=&parent=&blocks=&limit=` | list tasks with live lease expiry (UI / REST read-only) |
+| `GET` | `/api/v1/tasks?project=&assignee=&state=&kind=&parent=&blocks=&limit=` | `task_list` (with live lease expiry) |
 | `POST` | `/api/v1/tasks` | `task_create` |
 | `POST` | `/api/v1/tasks/claim` | `task_claim` |
 | `PATCH` | `/api/v1/tasks/{id}` | `task_update` |
 | `GET` | `/api/v1/inbox?since=` | `inbox` |
 | `POST` | `/api/v1/scratch` | `scratch` |
-| `GET` | `/api/v1/concepts/{id}/history` | revisions of one concept |
-| `GET` | `/api/v1/concepts/{id}/diff?from=&to=` | diff between two versions |
-| `GET` | `/api/v1/changes?actor=&kind=&before=&limit=` | change log newest-first (filter by actor, kind; cursor pagination via `before=c-<n>` or positive integer, `limit` 1..200 default 50; returns `{ changes, next_cursor? }`) |
-| `POST` | `/api/v1/changes/{target}/revert` | revert a whole change (`c-<n>`) or concept version (`{id}@{version}`) |
-| `GET` | `/api/v1/events?concept_id=&kind=&limit=` | recorded events (e.g. task comments and activity; UI / REST read-only) |
-| `GET` | `/api/v1/actors` | list registered actors (UI / REST read-only) |
-| `POST` | `/api/v1/tags` | tag the current state |
+| `GET` | `/api/v1/concepts/{id}/history` | `history` (revisions of one concept) |
+| `GET` | `/api/v1/concepts/{id}/diff?from=&to=` | `diff` (diff between two versions) |
+| `GET` | `/api/v1/changes?actor=&kind=&before=&limit=` | `changes` (newest-first; filter by actor, kind; cursor pagination via `before=c-<n>` or positive integer, `limit` 1..200 default 50; returns `{ changes, next_cursor? }`) |
+| `POST` | `/api/v1/changes/{target}/revert` | `revert` (undo a whole change `c-<n>` or restore a concept version `{id}@{version}`) |
+| `GET` | `/api/v1/events?concept_id=&kind=&limit=` | `events` (recorded events such as task comments and activity) |
+| `GET` | `/api/v1/actors` | `actors` (list registered actors; never exposes tokens or hashes) |
+| `POST` | `/api/v1/tags` | `tag` (tag the current state) |
 | `POST` | `/api/v1/sleeps` · `PATCH` `/api/v1/sleeps/{id}` | sleep begin / apply / end |
 | `GET` | `/api/v1/export?as_of=` | OKF bundle as `.tar.gz`, at any point in history |
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
@@ -978,7 +1141,7 @@ Design rules for the reference implementation:
 
 ## Loredesk Cloud
 
-Hosted Loredesk with the same API, the same MCP tools, the same external agent connect contract (`<base>/mcp` and `<base>/api/v1/*` with `Authorization: Bearer <token>`), and the same OKF export. Cloud (v0.3) issues and rotates actor tokens from its dashboard and API, so agents switch between self-hosted and Cloud by changing only the URL and token. Your data is never locked in.
+Hosted Loredesk with the identical REST API, identical MCP tool set, identical permission rules, identical external agent connect contract (`<base>/mcp` and `<base>/api/v1/*` with `Authorization: Bearer <token>`), and identical OKF export. Cloud (v0.3) issues and rotates actor tokens from both its dashboard and an authenticated API — the authenticated API path is sufficient on its own so the dashboard remains optional — and agents switch between self-hosted OSS and Cloud by changing only the URL and token. Your data is never locked in.
 
 Free while in beta. Paid plans later for teams, multiple desks and higher limits.
 
@@ -986,7 +1149,7 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 ## Roadmap
 
-- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 10 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), OKF import/export, templates, web UI with local graph and Explore graph with time travel
+- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 20 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), OKF import/export, templates, web UI with local graph and Explore graph with time travel
 - [ ] v0.2 graph modes – last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, usage heat
 - [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, draft-only mode, GitHub webhook recipe, web UI token login for `token` mode
 - [ ] v0.3 – Loredesk Cloud on Cloudflare (D1)

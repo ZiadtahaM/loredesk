@@ -13,7 +13,7 @@ export interface CreateMcpServerOptions {
 }
 
 /**
- * Creates a low-level MCP Server wired directly to the 10 contracts in @loredesk/core.
+ * Creates a low-level MCP Server wired directly to the contracts in @loredesk/core.
  * Tool list and JSON Schemas are generated from TOOL_CONTRACTS with zero duplication.
  */
 export function createMcpServer(options: CreateMcpServerOptions): Server {

@@ -3,22 +3,33 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ERROR_CODES, LoredeskError } from "../errors.js";
 import {
+  ActorsInputSchema,
+  ChangesInputSchema,
+  ConceptListInputSchema,
+  DiffInputSchema,
   ERROR_HTTP_STATUS,
   ErrorEnvelopeSchema,
+  EventsInputSchema,
   formatErrorEnvelope,
   generateMcpTools,
+  HistoryInputSchema,
   InboxInputSchema,
   mapError,
   OrientInputSchema,
   ProjectCreateInputSchema,
+  ProjectListInputSchema,
   ReadInputSchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
+  RevertInputSchema,
+  RevertToolInputSchema,
   ScratchInputSchema,
   SearchInputSchema,
   stripUndefined,
+  TagInputSchema,
   TaskClaimInputSchema,
   TaskCreateInputSchema,
+  TaskListInputSchema,
   TaskUpdateInputSchema,
   TOOL_CONTRACTS,
   TOOL_NAMES,
@@ -26,18 +37,28 @@ import {
 } from "./index.js";
 
 describe("MCP tool contracts", () => {
-  it("defines exactly the 10 tools from docs/spec.md in order", () => {
+  it("defines exactly the 20 tools from docs/spec.md in order", () => {
     expect(TOOL_NAMES).toEqual([
       "orient",
       "search",
       "read",
       "write",
+      "concept_list",
+      "project_list",
       "project_create",
+      "task_list",
       "task_create",
       "task_claim",
       "task_update",
       "inbox",
       "scratch",
+      "history",
+      "diff",
+      "changes",
+      "revert",
+      "tag",
+      "events",
+      "actors",
     ]);
     expect(Object.keys(TOOL_CONTRACTS)).toEqual([...TOOL_NAMES]);
   });
@@ -117,6 +138,49 @@ describe("MCP tool contracts", () => {
       ttl: "12h",
     });
     expect(() => ScratchInputSchema.parse({ op: "clear" })).toThrow(z.ZodError);
+
+    expect(ConceptListInputSchema.parse({ under: "company", status: "draft", limit: 50 })).toEqual({
+      under: "company",
+      status: "draft",
+      limit: 50,
+    });
+    expect(() => ConceptListInputSchema.parse({ limit: 501 })).toThrow(z.ZodError);
+
+    expect(ProjectListInputSchema.parse({})).toEqual({});
+
+    expect(
+      TaskListInputSchema.parse({ project: "projects/acme", state: "open", limit: 100 }),
+    ).toEqual({ project: "projects/acme", state: "open", limit: 100 });
+    expect(() => TaskListInputSchema.parse({ state: "invalid" })).toThrow(z.ZodError);
+
+    expect(HistoryInputSchema.parse({ id: "company/pricing" })).toEqual({ id: "company/pricing" });
+    expect(DiffInputSchema.parse({ id: "company/pricing", from: 1, to: 2 })).toEqual({
+      id: "company/pricing",
+      from: 1,
+      to: 2,
+    });
+    expect(() => DiffInputSchema.parse({ id: "company/pricing", from: 0, to: 2 })).toThrow(
+      z.ZodError,
+    );
+
+    expect(ChangesInputSchema.parse({ actor: "human:patryk", kind: "write", limit: 20 })).toEqual({
+      actor: "human:patryk",
+      kind: "write",
+      limit: 20,
+    });
+    expect(() => ChangesInputSchema.parse({ limit: 201 })).toThrow(z.ZodError);
+
+    expect(RevertToolInputSchema.parse({ target: "c-2", log: "undo" })).toEqual({
+      target: "c-2",
+      log: "undo",
+    });
+    expect(TagInputSchema.parse({ name: "before-q1" })).toEqual({ name: "before-q1" });
+    expect(EventsInputSchema.parse({ concept_id: "tasks/t-abcdef", limit: 10 })).toEqual({
+      concept_id: "tasks/t-abcdef",
+      limit: 10,
+    });
+    expect(() => EventsInputSchema.parse({ limit: 201 })).toThrow(z.ZodError);
+    expect(ActorsInputSchema.parse({})).toEqual({});
   });
 
   it("derives REST body schemas from the tool contracts", () => {
@@ -128,6 +192,7 @@ describe("MCP tool contracts", () => {
       state: "done",
       result: "OK",
     });
+    expect(RevertInputSchema.parse({ log: "undo" })).toEqual({ log: "undo" });
   });
 
   it("stripUndefined removes undefined keys only", () => {

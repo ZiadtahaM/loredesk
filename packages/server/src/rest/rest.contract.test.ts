@@ -383,6 +383,24 @@ describe("REST API contract tests", () => {
       "FORBIDDEN",
     );
 
+    // FORBIDDEN (403) on revert to published in draft-only mode
+    await req(app, "PUT", "/api/v1/concepts/company/policy", {
+      actor: "human:patryk",
+      body: { type: "Policy", body: "Published", status: "published" },
+    });
+    await req(app, "PUT", "/api/v1/concepts/company/policy", {
+      actor: "human:patryk",
+      headers: { "if-match": '"1"' },
+      body: { type: "Policy", body: "Archived", status: "archived" },
+    });
+    await assertErr(
+      await req(app, "POST", "/api/v1/changes/company/policy@1/revert", {
+        actor: "agent:alpha",
+        body: {},
+      }),
+      "FORBIDDEN",
+    );
+
     // VERSION_CONFLICT (409) via stale If-Match
     await req(app, "PUT", "/api/v1/concepts/company/doc", {
       actor: "human:patryk",

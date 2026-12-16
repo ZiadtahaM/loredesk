@@ -146,6 +146,48 @@
     }
   },
   {
+    "name": "concept_list",
+    "description": "List concepts with optional folder, type, and status filters (e.g. list drafts awaiting review or browse a folder).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "under": {
+          "description": "Limit to concepts under a folder prefix",
+          "type": "string"
+        },
+        "type": {
+          "description": "Filter by OKF concept type",
+          "type": "string"
+        },
+        "status": {
+          "description": "Filter by status: draft, published, or archived",
+          "type": "string",
+          "enum": ["draft", "published", "archived"]
+        },
+        "include_archived": {
+          "description": "Include archived concepts when status is omitted (default false)",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum concepts to return (default 100, max 500)",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "project_list",
+    "description": "List all projects with live task counts by state.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "project_create",
     "description": "Create a project concept under projects/<slug> with an optional ordered task kind hierarchy.",
     "inputSchema": {
@@ -183,6 +225,47 @@
         }
       },
       "required": ["slug", "title", "goal"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "task_list",
+    "description": "List tasks with optional project, assignee, state, kind, parent, and blocks filters (finalises expired leases).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "description": "Filter by project concept id (projects/<slug>)",
+          "type": "string"
+        },
+        "assignee": {
+          "description": "Filter by assignee actor id ('agent:*' or 'human:*')",
+          "type": "string"
+        },
+        "state": {
+          "description": "Filter by task state: open, claimed, blocked, done, or cancelled",
+          "type": "string",
+          "enum": ["open", "claimed", "blocked", "done", "cancelled"]
+        },
+        "kind": {
+          "description": "Filter by task kind",
+          "type": "string"
+        },
+        "parent": {
+          "description": "Filter by parent task id",
+          "type": "string"
+        },
+        "blocks": {
+          "description": "Filter by blocked task id",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Maximum tasks to return (default 100, max 500)",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        }
+      },
       "additionalProperties": false
     }
   },
@@ -439,6 +522,144 @@
         }
       },
       "required": ["op"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "history",
+    "description": "List revision history of a single concept, newest first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Concept id to inspect revision history for"
+        }
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "diff",
+    "description": "Show frontmatter changes and a unified Markdown body diff between two versions of a concept.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Concept id to diff"
+        },
+        "from": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Starting revision version number"
+        },
+        "to": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Target revision version number"
+        }
+      },
+      "required": ["id", "from", "to"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "changes",
+    "description": "List recorded desk changes newest-first with optional actor, kind, and cursor pagination filters.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "actor": {
+          "description": "Filter by author actor id ('agent:*' or 'human:*')",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Filter by change kind: write, import, revert, sleep, or task",
+          "type": "string",
+          "enum": ["write", "import", "revert", "sleep", "task"]
+        },
+        "before": {
+          "description": "Cursor pagination: return changes older than this change id ('c-<n>' or integer)",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Maximum changes to return (default 50, max 200)",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "revert",
+    "description": "Undo a whole change ('c-<n>') or restore a concept version ('<concept-id>@<version>') as a new revert change.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "Change id ('c-<n>') to undo, or '<concept-id>@<version>' to restore one concept version"
+        },
+        "log": {
+          "description": "Optional one-line change note for log.md",
+          "type": "string"
+        }
+      },
+      "required": ["target"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "tag",
+    "description": "Create an immutable named tag pointing at the latest change for time travel.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Tag name matching [a-z0-9][a-z0-9._-]* (must not look like c-<n> or an ISO date)"
+        }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "events",
+    "description": "List recorded desk events newest-first (e.g. task comments and activity) with optional concept_id and kind filters.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "concept_id": {
+          "description": "Filter events for a specific concept or task id (e.g. to read task comments)",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Filter by event kind (e.g. 'task.commented', 'concept.written')",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Maximum events to return (default 50, max 200)",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "actors",
+    "description": "List registered actors (id, kind, name, whether a token is configured, and creation time; never exposes tokens or hashes).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
       "additionalProperties": false
     }
   }

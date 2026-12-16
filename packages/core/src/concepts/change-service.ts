@@ -390,7 +390,8 @@ export class ChangeService {
     target: string,
     options: { log?: string } = {},
   ): Promise<RevertResult> {
-    parseActorId(actor);
+    const actorRef = parseActorId(actor);
+    const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
     const changeId = parseChangeId(target);
     const at = /^(.+)@(\d+)$/.exec(target);
     if (changeId === undefined && !at) {
@@ -434,6 +435,19 @@ export class ChangeService {
         if (state === undefined)
           throw new LoredeskError("NOT_FOUND", `${target} does not exist`, { target });
         wanted.push({ id, state });
+      }
+
+      if (draftOnly) {
+        // Prevent draft-only agents from publishing or restoring published states via revert.
+        for (const item of wanted) {
+          if (item.state !== null && item.state.status === "published") {
+            throw new LoredeskError(
+              "FORBIDDEN",
+              "Agents may not revert to a published concept in draft-only mode",
+              { id: item.id, status: item.state.status },
+            );
+          }
+        }
       }
 
       const reverted: RevertResult["reverted"] = [];
