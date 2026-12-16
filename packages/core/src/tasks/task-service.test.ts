@@ -278,6 +278,10 @@ describe("task_update", () => {
     expect(await errorCode(() => tasks.taskUpdate(AGENT, { id, state: "open" }))).toBe(
       "INVALID_TRANSITION",
     );
+    // Done from open is rejected: the task must be claimed first.
+    expect(await errorCode(() => tasks.taskUpdate(AGENT, { id, state: "done", result: "x" }))).toBe(
+      "INVALID_TRANSITION",
+    );
     await tasks.taskClaim(AGENT, { id });
     expect(await errorCode(() => tasks.taskUpdate(OTHER, { id, state: "done", result: "x" }))).toBe(
       "LEASE_HELD",
@@ -309,6 +313,102 @@ describe("task_update", () => {
       state: "cancelled",
     });
     expect(await eventKinds()).toContain("task.cancelled");
+  });
+
+  it("enforces assignee and lease checks on done and cancel, and requires claim for done", async () => {
+    // Assigned task: open -> done fails for assignee with INVALID_TRANSITION,
+    // and fails for another actor with NOT_ASSIGNED_TO_YOU.
+    const assigned = await tasks.taskCreate(HUMAN, {
+      title: "Assigned task",
+      body: "",
+      assignee: AGENT,
+    });
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, { id: assigned.id, state: "done", result: "x" }),
+      ),
+    ).toBe("INVALID_TRANSITION");
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(OTHER, { id: assigned.id, state: "done", result: "x" }),
+      ),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+    // Another actor cannot cancel an open assigned task.
+    expect(
+      await errorCode(() => tasks.taskUpdate(OTHER, { id: assigned.id, state: "cancelled" })),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+
+    // Once claimed by the assignee, another actor still gets NOT_ASSIGNED_TO_YOU on done/cancel.
+    await tasks.taskClaim(AGENT, { id: assigned.id });
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(OTHER, { id: assigned.id, state: "done", result: "x" }),
+      ),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+    expect(
+      await errorCode(() => tasks.taskUpdate(OTHER, { id: assigned.id, state: "cancelled" })),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+
+    // The assignee can mark their claimed task done.
+    expect(
+      await tasks.taskUpdate(AGENT, { id: assigned.id, state: "done", result: "Completed." }),
+    ).toEqual({ id: assigned.id, state: "done" });
+    expect(await task(assigned.id)).toMatchObject({ state: "done", result: "Completed." });
+
+    // The assignee can cancel their own open task or claimed task.
+    const ownOpen = await tasks.taskCreate(HUMAN, {
+      title: "Own open",
+      body: "",
+      assignee: AGENT,
+    });
+    expect(await tasks.taskUpdate(AGENT, { id: ownOpen.id, state: "cancelled" })).toEqual({
+      id: ownOpen.id,
+      state: "cancelled",
+    });
+    const ownClaimed = await tasks.taskCreate(HUMAN, {
+      title: "Own claimed",
+      body: "",
+      assignee: AGENT,
+    });
+    await tasks.taskClaim(AGENT, { id: ownClaimed.id });
+    expect(await tasks.taskUpdate(AGENT, { id: ownClaimed.id, state: "cancelled" })).toEqual({
+      id: ownClaimed.id,
+      state: "cancelled",
+    });
+
+    // An open unassigned task can still be cancelled by any actor.
+    const openUnassigned = await tasks.taskCreate(HUMAN, { title: "Cleanup me", body: "" });
+    expect(await tasks.taskUpdate(OTHER, { id: openUnassigned.id, state: "cancelled" })).toEqual({
+      id: openUnassigned.id,
+      state: "cancelled",
+    });
+
+    // Live lease held by someone else cannot be bypassed even by the assignee (e.g. after reassign).
+    const leased = await tasks.taskCreate(HUMAN, { title: "Leased then reassigned", body: "" });
+    await tasks.taskClaim(OTHER, { id: leased.id });
+    await tasks.taskUpdate(HUMAN, { id: leased.id, reassign: AGENT });
+    expect(
+      await errorCode(() => tasks.taskUpdate(AGENT, { id: leased.id, state: "done", result: "x" })),
+    ).toBe("LEASE_HELD");
+    expect(
+      await errorCode(() => tasks.taskUpdate(AGENT, { id: leased.id, state: "cancelled" })),
+    ).toBe("LEASE_HELD");
+    // Lease holder cannot finish or cancel after reassignment to another actor either.
+    expect(
+      await errorCode(() => tasks.taskUpdate(OTHER, { id: leased.id, state: "done", result: "x" })),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+    expect(
+      await errorCode(() => tasks.taskUpdate(OTHER, { id: leased.id, state: "cancelled" })),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+    // Once lease expires, done from open is still rejected until the assignee claims it.
+    desk.clock.advance(20 * MIN);
+    expect(
+      await errorCode(() => tasks.taskUpdate(AGENT, { id: leased.id, state: "done", result: "x" })),
+    ).toBe("INVALID_TRANSITION");
+    await tasks.taskClaim(AGENT, { id: leased.id });
+    expect(
+      await tasks.taskUpdate(AGENT, { id: leased.id, state: "done", result: "Done." }),
+    ).toEqual({ id: leased.id, state: "done" });
   });
 
   it("reassigns and comments", async () => {
@@ -353,6 +453,7 @@ describe("agent asks a human (README scenario)", () => {
 
     // Hours later (leases long gone) the human answers from the UI.
     desk.clock.advance(6 * 60 * MIN);
+    await tasks.taskClaim(HUMAN, { id: ask.id });
     const done = await tasks.taskUpdate(HUMAN, {
       id: ask.id,
       state: "done",
@@ -371,6 +472,7 @@ describe("agent asks a human (README scenario)", () => {
       "task.created",
       "task.assigned",
       "task.blocked",
+      "task.claimed",
       "task.done",
       "task.unblocked",
       "task.claimed",
@@ -383,10 +485,11 @@ describe("agent asks a human (README scenario)", () => {
     expect(blockedThen?.task?.state).toBe("blocked");
   });
 
-  it("waits for every blocking task", async () => {
+  it("waits for every blocking task and unblocks when a blocking task is cancelled", async () => {
     const { id: main } = await tasks.taskCreate(AGENT, { title: "main", body: "" });
     const a = await tasks.taskCreate(AGENT, { title: "a", body: "", blocks: main });
     const b = await tasks.taskCreate(AGENT, { title: "b", body: "", blocks: main });
+    await tasks.taskClaim(HUMAN, { id: a.id });
     expect(await tasks.taskUpdate(HUMAN, { id: a.id, state: "done", result: "ok" })).toEqual({
       id: a.id,
       state: "done",
@@ -398,6 +501,22 @@ describe("agent asks a human (README scenario)", () => {
       unblocked_parent: main,
     });
     expect((await task(main)).state).toBe("open");
+
+    // Cancelling the sole blocking task unblocks the waiting task directly.
+    const { id: waiting } = await tasks.taskCreate(AGENT, { title: "waiting", body: "" });
+    const soleBlocker = await tasks.taskCreate(AGENT, {
+      title: "blocker",
+      body: "",
+      assignee: HUMAN,
+      blocks: waiting,
+    });
+    expect((await task(waiting)).state).toBe("blocked");
+    expect(await tasks.taskUpdate(HUMAN, { id: soleBlocker.id, state: "cancelled" })).toEqual({
+      id: soleBlocker.id,
+      state: "cancelled",
+      unblocked_parent: waiting,
+    });
+    expect((await task(waiting)).state).toBe("open");
   });
 });
 
@@ -480,6 +599,7 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     });
 
     // Finish story1's tasks -> story1 auto-completes and epic rolls up to 50%.
+    await tasks.taskClaim(AGENT, { id: s1t1.id });
     await tasks.taskUpdate(AGENT, { id: s1t1.id, state: "done", result: "ok" });
     expect((await task(story1.id)).children).toEqual({
       total: 2,
@@ -488,6 +608,7 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     });
     expect((await task(story1.id)).state).toBe("open");
 
+    await tasks.taskClaim(AGENT, { id: s1t2.id });
     await tasks.taskUpdate(AGENT, { id: s1t2.id, state: "done", result: "ok" });
     expect(await task(story1.id)).toMatchObject({
       state: "done",
@@ -508,7 +629,9 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     const halfway = await desk.changes.tag(HUMAN, "story1-done");
 
     // Finish story2 (2 done + 1 cancelled) -> story2 and epic both auto-complete in one change.
+    await tasks.taskClaim(AGENT, { id: s2t1.id });
     await tasks.taskUpdate(AGENT, { id: s2t1.id, state: "done", result: "ok" });
+    await tasks.taskClaim(AGENT, { id: s2t2.id });
     await tasks.taskUpdate(AGENT, { id: s2t2.id, state: "done", result: "ok" });
     expect((await task(story2.id)).children).toEqual({
       total: 3,
@@ -652,6 +775,7 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     ).toBe("NOT_FOUND");
 
     // Finished parent -> INVALID_TRANSITION.
+    await tasks.taskClaim(HUMAN, { id: leaf.id });
     await tasks.taskUpdate(HUMAN, { id: leaf.id, state: "done", result: "ok" });
     expect((await task(story.id)).state).toBe("done");
     expect(
@@ -759,6 +883,7 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     ).toBe("NOT_FOUND");
 
     // Finish t1, then move open t2 out of s1 -> s1 now has only done children and auto-completes.
+    await tasks.taskClaim(AGENT, { id: t1.id });
     await tasks.taskUpdate(AGENT, { id: t1.id, state: "done", result: "done" });
     await tasks.taskUpdate(HUMAN, { id: t2.id, parent: s2.id });
     expect((await task(s1.id)).state).toBe("done");
@@ -807,9 +932,11 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
       assignee: HUMAN,
     });
     expect((await task(s4.id)).state).toBe("blocked");
+    await tasks.taskClaim(AGENT, { id: child.id });
     await tasks.taskUpdate(AGENT, { id: child.id, state: "done", result: "built" });
     // Still blocked waiting on human's answer even though all structural children are done.
     expect((await task(s4.id)).state).toBe("blocked");
+    await tasks.taskClaim(HUMAN, { id: blocker.id });
     await tasks.taskUpdate(HUMAN, { id: blocker.id, state: "done", result: "approved" });
     // Unblocking sees all children finished and auto-completes s4.
     expect((await task(s4.id)).state).toBe("done");
@@ -1154,6 +1281,7 @@ describe("dependencies and ready queue (T2.6)", () => {
       depends_on: [story1.id],
     });
     expect(story2.ready).toBe(false);
+    await tasks.taskClaim(AGENT, { id: leaf.id });
     await tasks.taskUpdate(AGENT, { id: leaf.id, state: "done", result: "shipped" });
     expect((await task(story1.id)).state).toBe("done");
     expect((await task(story2.id)).ready).toBe(true);
@@ -1173,6 +1301,7 @@ describe("dependencies and ready queue (T2.6)", () => {
       refs: [{ type: "branch", name: "feat/second" }],
     });
     const beforeDone = await desk.storage.get<{ id: number }>("SELECT MAX(id) AS id FROM changes");
+    await tasks.taskClaim(AGENT, { id: a.id });
     await tasks.taskUpdate(AGENT, { id: a.id, state: "done", result: "done" });
     const doneChange = await desk.storage.get<{ id: number }>("SELECT MAX(id) AS id FROM changes");
     expect((await task(b.id)).ready).toBe(true);
@@ -1213,6 +1342,7 @@ describe("dependencies and ready queue (T2.6)", () => {
         { type: "pr", url: "https://github.com/loredesk/loredesk/pull/42" },
       ],
     });
+    await tasks.taskClaim(AGENT, { id: dep.id });
     await tasks.taskUpdate(AGENT, {
       id: dep.id,
       state: "done",
@@ -1318,6 +1448,7 @@ describe("dependencies and ready queue (T2.6)", () => {
     );
 
     // 1. Finish prereq -> allThree becomes ready; waiting is STILL blocked; story stays open.
+    await tasks.taskClaim(OTHER, { id: prereq.id });
     await tasks.taskUpdate(OTHER, { id: prereq.id, state: "done", result: "Schema ready" });
     expect((await task(allThree.id)).ready).toBe(true);
     expect((await task(waiting.id)).state).toBe("blocked");

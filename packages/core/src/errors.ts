@@ -1,4 +1,4 @@
-/** Error codes from the README. Adding a code means updating the README. */
+/** Error codes from docs/spec.md. Adding a code means updating docs/spec.md. */
 export const ERROR_CODES = [
   "NOT_FOUND",
   "VERSION_CONFLICT",
@@ -6,6 +6,7 @@ export const ERROR_CODES = [
   "INVALID_TRANSITION",
   "RESERVED_ID",
   "INVALID_ID",
+  "INVALID_ARGUMENT",
   "FORBIDDEN",
   "NOT_ASSIGNED_TO_YOU",
   "NOTHING_TO_CLAIM",

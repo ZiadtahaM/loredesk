@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isLoredeskError } from "../errors.js";
 import { InboxService } from "../tasks/inbox-service.js";
 import { TaskService } from "../tasks/task-service.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
@@ -43,9 +44,26 @@ describe("parseTtl", () => {
     expect(parseTtl("1d12h30m")).toBe(DAY + 12 * HOUR + 30 * MIN);
   });
 
-  it("rejects empty, zero, negative and unknown units", () => {
-    for (const bad of ["", "0s", "0d", "-5m", "10", "2y", "1.5h", "12h ", "abc"]) {
-      expect(() => parseTtl(bad)).toThrow(TypeError);
+  it("rejects empty, zero, negative, overflow and unknown units with INVALID_ARGUMENT", () => {
+    for (const bad of [
+      "",
+      "0s",
+      "0d",
+      "-5m",
+      "10",
+      "2y",
+      "1.5h",
+      "12h ",
+      "abc",
+      "99999999999999999999w",
+    ]) {
+      let caught: unknown;
+      try {
+        parseTtl(bad);
+      } catch (error) {
+        caught = error;
+      }
+      expect(isLoredeskError(caught) && caught.code).toBe("INVALID_ARGUMENT");
     }
   });
 });
@@ -136,10 +154,27 @@ describe("scratch operations (agent scope)", () => {
     expect(await errorCode(() => scratch.scratch(AGENT, { op: "delete", key: "a\0b" }))).toBe(
       "INVALID_ID",
     );
-    await expect(scratch.scratch(AGENT, { op: "set", key: "x" })).rejects.toThrow(TypeError);
-    await expect(
-      scratch.scratch(AGENT, { op: "set", key: "x", value: () => undefined }),
-    ).rejects.toThrow(TypeError);
+    expect(await errorCode(() => scratch.scratch(AGENT, { op: "set", key: "x" }))).toBe(
+      "INVALID_ARGUMENT",
+    );
+    expect(
+      await errorCode(() =>
+        scratch.scratch(AGENT, { op: "set", key: "x", value: () => undefined }),
+      ),
+    ).toBe("INVALID_ARGUMENT");
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(
+      await errorCode(() => scratch.scratch(AGENT, { op: "set", key: "x", value: circular })),
+    ).toBe("INVALID_ARGUMENT");
+    expect(
+      await errorCode(() => scratch.scratch(AGENT, { op: "set", key: "x", value: 1, ttl: "bad" })),
+    ).toBe("INVALID_ARGUMENT");
+    expect(
+      await errorCode(() =>
+        scratch.scratch(AGENT, { op: "set", key: "x", value: 1, ttl: "1000000000000w" }),
+      ),
+    ).toBe("INVALID_ARGUMENT");
   });
 });
 
@@ -229,6 +264,7 @@ describe("task scope and agent asks human scenario", () => {
 
     // 10 days later (longer than the 7-day agent TTL), the human answers.
     desk.clock.advance(10 * DAY);
+    await tasks.taskClaim(HUMAN, { id: ask.id });
     await tasks.taskUpdate(HUMAN, {
       id: ask.id,
       state: "done",
@@ -267,9 +303,11 @@ describe("task scope and agent asks human scenario", () => {
     const { id: t1 } = await tasks.taskCreate(HUMAN, { title: "t1", body: "" });
     const { id: t2 } = await tasks.taskCreate(HUMAN, { title: "t2", body: "" });
 
-    await expect(
-      scratch.scratch(AGENT, { op: "set", task: t1, key: "k", value: 1, ttl: "1h" }),
-    ).rejects.toThrow(TypeError);
+    expect(
+      await errorCode(() =>
+        scratch.scratch(AGENT, { op: "set", task: t1, key: "k", value: 1, ttl: "1h" }),
+      ),
+    ).toBe("INVALID_ARGUMENT");
 
     await scratch.scratch(AGENT, { op: "set", key: "k", value: "agent" });
     await scratch.scratch(AGENT, { op: "set", task: t1, key: "k", value: "task-1" });
@@ -287,6 +325,53 @@ describe("task scope and agent asks human scenario", () => {
 
     const claim2 = await tasks.taskClaim(AGENT, { id: t2 });
     expect(claim2.scratch).toEqual({ k: "task-2" });
+  });
+
+  it("keeps task-scoped scratch after done and cancel for as long as the task exists", async () => {
+    const { id: doneTask } = await tasks.taskCreate(HUMAN, {
+      title: "Finish me",
+      body: "",
+      assignee: AGENT,
+    });
+    const { id: cancelTask } = await tasks.taskCreate(HUMAN, {
+      title: "Cancel me",
+      body: "",
+      assignee: AGENT,
+    });
+
+    await scratch.scratch(AGENT, {
+      op: "set",
+      task: doneTask,
+      key: "summary",
+      value: { step: "final" },
+    });
+    await scratch.scratch(AGENT, {
+      op: "set",
+      task: cancelTask,
+      key: "notes",
+      value: "abandoned draft",
+    });
+
+    await tasks.taskClaim(AGENT, { id: doneTask });
+    await tasks.taskUpdate(AGENT, { id: doneTask, state: "done", result: "Shipped." });
+    await tasks.taskUpdate(AGENT, { id: cancelTask, state: "cancelled" });
+
+    // Advance time well past the 7-day agent TTL and sweep; task-scoped scratch survives.
+    desk.clock.advance(30 * DAY);
+    expect(await scratch.sweep()).toBe(0);
+
+    expect(
+      (await scratch.scratch(AGENT, { op: "get", task: doneTask, key: "summary" })).value,
+    ).toEqual({ step: "final" });
+    expect(
+      (await scratch.scratch(AGENT, { op: "list", task: doneTask })).keys?.map((k) => k.key),
+    ).toEqual(["summary"]);
+    expect(
+      (await scratch.scratch(AGENT, { op: "get", task: cancelTask, key: "notes" })).value,
+    ).toBe("abandoned draft");
+    expect(
+      (await scratch.scratch(AGENT, { op: "list", task: cancelTask })).keys?.map((k) => k.key),
+    ).toEqual(["notes"]);
   });
 });
 

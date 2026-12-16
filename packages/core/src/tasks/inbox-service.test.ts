@@ -46,13 +46,15 @@ describe("inbox", () => {
     expect(quiet.events).toEqual([]);
 
     desk.clock.advance(60 * MIN);
+    await tasks.taskClaim(HUMAN, { id: ask.id });
     await tasks.taskUpdate(HUMAN, { id: ask.id, state: "done", result: "Approved." });
     const first = await inbox.inbox(AGENT, { since: quiet.next_cursor });
     expect(first.events.map((e) => [e.kind, e.concept_id, e.actor])).toEqual([
+      ["task.claimed", ask.id, HUMAN],
       ["task.done", ask.id, HUMAN],
       ["task.unblocked", quote, HUMAN],
     ]);
-    expect(first.events[0]?.summary).toBe(
+    expect(first.events[1]?.summary).toBe(
       'human:patryk finished "Approve 12% discount": Approved.',
     );
     const again = await inbox.inbox(AGENT, { since: first.next_cursor });

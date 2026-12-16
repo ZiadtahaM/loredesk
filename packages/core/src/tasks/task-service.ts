@@ -346,6 +346,20 @@ export class TaskService {
       if (input.state !== undefined) {
         const action: TaskAction =
           input.state === "open" ? "release" : input.state === "done" ? "done" : "cancel";
+        if (
+          (action === "done" || action === "cancel") &&
+          loaded.task.assignee !== undefined &&
+          loaded.task.assignee !== actor
+        ) {
+          throw new LoredeskError(
+            "NOT_ASSIGNED_TO_YOU",
+            `${id} is assigned to ${loaded.task.assignee}`,
+            {
+              id,
+              assignee: loaded.task.assignee,
+            },
+          );
+        }
         if (holder !== undefined && holder !== actor) {
           throw new LoredeskError("LEASE_HELD", `${id} is claimed by ${holder}`, {
             id,
@@ -517,13 +531,16 @@ export class TaskService {
   /** Auto-completes a parent when it has children and all of them are finished. */
   async #maybeAutoComplete(scope: ChangeScope, parentId: string): Promise<void> {
     const parent = await loadTask(scope, parentId);
-    if (!canTransition(parent.effective, "done")) return;
+    if (!canTransition(parent.effective, "auto_complete")) return;
     const children = await scope.tx.all<{ state: TaskStateName }>(
       "SELECT state FROM tasks WHERE parent_id = ?",
       [parentId],
     );
     if (children.length === 0 || children.some((c) => !isFinished(c.state))) return;
-    const next: TaskState = { ...parent.task, state: transition(parent.effective, "done") };
+    const next: TaskState = {
+      ...parent.task,
+      state: transition(parent.effective, "auto_complete"),
+    };
     await this.#putTask(scope, parent.current, next, null);
     await scope.event("task.done", parentId, { title: parent.current.row.title, auto: true });
     await this.#onFinished(scope, parentId, next);
@@ -538,7 +555,7 @@ export class TaskService {
       "SELECT state FROM tasks WHERE blocks = ?",
       [waitingId],
     );
-    // ASSUMPTION: a cancelled blocking task also releases the waiting task.
+    // A cancelled blocking task also releases the waiting task (see docs/spec.md).
     if (blockers.some((b) => !isFinished(b.state))) return undefined;
     await this.#putTask(
       scope,
