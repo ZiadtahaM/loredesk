@@ -1,6 +1,7 @@
 import { ActorService } from "./actors.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type AgentWriteMode, ChangeService } from "./concepts/change-service.js";
+import { GraphService } from "./graph/graph-service.js";
 import type { RandomBytes } from "./ids.js";
 import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
 import { SearchService } from "./search/search-service.js";
@@ -34,6 +35,7 @@ export interface Desk {
   readonly tasks: TaskService;
   readonly inbox: InboxService;
   readonly scratch: ScratchService;
+  readonly graph: GraphService;
   close(): Promise<void>;
 }
 
@@ -54,6 +56,7 @@ export function createDesk(options: DeskOptions): Desk {
     clock,
     ...options.scratch,
   });
+  const graph = new GraphService({ storage: options.storage });
 
   return {
     storage: options.storage,
@@ -66,6 +69,7 @@ export function createDesk(options: DeskOptions): Desk {
     tasks,
     inbox,
     scratch,
+    graph,
     close: () => options.storage.close(),
   };
 }

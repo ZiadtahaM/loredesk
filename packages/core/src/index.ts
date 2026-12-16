@@ -59,6 +59,20 @@ export {
   taskToFrontmatter,
 } from "./frontmatter.js";
 export {
+  DEFAULT_EDGE_WEIGHT,
+  DEFAULT_GRAPH_LIMIT,
+  DEFAULT_LOCAL_DEPTH,
+  DEFAULT_SALIENCE,
+  folderOf,
+  type GraphEdge,
+  type GraphNode,
+  type GraphQuery,
+  type GraphResult,
+  GraphService,
+  MAX_GRAPH_LIMIT,
+  MAX_LOCAL_DEPTH,
+} from "./graph/graph-service.js";
+export {
   type ActorKind,
   type ActorRef,
   cryptoRandomBytes,

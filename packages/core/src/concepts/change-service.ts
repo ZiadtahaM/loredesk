@@ -1,6 +1,13 @@
 import { createTwoFilesPatch } from "diff";
 import type { Clock } from "../clock.js";
-import type { ChangeSummary, ListChangesQuery } from "../contracts/rest.js";
+import type {
+  ChangeSummary,
+  ConceptListItem,
+  EventItem,
+  ListChangesQuery,
+  ListConceptsQuery,
+  ListEventsQuery,
+} from "../contracts/rest.js";
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId, parseActorId, parseChangeId, validateConceptId } from "../ids.js";
@@ -524,6 +531,105 @@ export class ChangeService {
       if (row.message !== null) summary.message = row.message;
       if (row.reverts !== null) summary.reverts = formatChangeId(row.reverts);
       return summary;
+    });
+  }
+
+  /** Runs a read-only query against the underlying storage and clock (used by domain services). */
+  readOnly<T>(fn: (db: Storage, now: string) => Promise<T>): Promise<T> {
+    return fn(this.#storage, this.#clock.now());
+  }
+
+  /** Lists concepts with optional folder, type, and status filters. */
+  async listConcepts(query: ListConceptsQuery = {}): Promise<ConceptListItem[]> {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (query.status !== undefined) {
+      clauses.push("status = ?");
+      params.push(query.status);
+    } else if (!query.include_archived) {
+      clauses.push("status <> 'archived'");
+    }
+    if (query.type !== undefined) {
+      clauses.push("type = ?");
+      params.push(query.type);
+    }
+    if (query.under !== undefined) {
+      const prefix = query.under.replace(/\/+$/, "");
+      if (prefix !== "") {
+        clauses.push("(id = ? OR substr(id, 1, ?) = ?)");
+        params.push(prefix, prefix.length + 1, `${prefix}/`);
+      }
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
+    params.push(limit);
+    const rows = await this.#storage.all<{
+      id: string;
+      type: string;
+      title: string | null;
+      description: string | null;
+      tags: string;
+      status: ConceptStatus;
+      author: string | null;
+      version: number;
+      updated_at: string;
+    }>(
+      `SELECT id, type, title, description, tags, status, author, version, updated_at
+       FROM concepts ${where} ORDER BY updated_at DESC, id ASC LIMIT ?`,
+      params,
+    );
+    return rows.map((row) => {
+      const item: ConceptListItem = {
+        id: row.id,
+        type: row.type,
+        tags: JSON.parse(row.tags) as string[],
+        status: row.status,
+        version: row.version,
+        updated_at: row.updated_at,
+      };
+      if (row.title !== null) item.title = row.title;
+      if (row.description !== null) item.description = row.description;
+      if (row.author !== null) item.author = row.author;
+      return item;
+    });
+  }
+
+  /** Lists recorded events (e.g. task comments and activity), newest first. */
+  async listEvents(query: ListEventsQuery = {}): Promise<EventItem[]> {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (query.concept_id !== undefined) {
+      clauses.push("concept_id = ?");
+      params.push(query.concept_id);
+    }
+    if (query.kind !== undefined) {
+      clauses.push("kind = ?");
+      params.push(query.kind);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
+    params.push(limit);
+    const rows = await this.#storage.all<{
+      seq: number;
+      at: string;
+      actor: string | null;
+      kind: string;
+      concept_id: string | null;
+      payload: string;
+    }>(
+      `SELECT seq, at, actor, kind, concept_id, payload FROM events ${where} ORDER BY seq DESC LIMIT ?`,
+      params,
+    );
+    return rows.map((row) => {
+      const item: EventItem = {
+        seq: row.seq,
+        at: row.at,
+        kind: row.kind,
+        payload: JSON.parse(row.payload) as Record<string, unknown>,
+      };
+      if (row.actor !== null) item.actor = row.actor;
+      if (row.concept_id !== null) item.concept_id = row.concept_id;
+      return item;
     });
   }
 

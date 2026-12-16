@@ -1,7 +1,15 @@
 import type { ChangeService } from "../concepts/change-service.js";
+import { leaseLive } from "../concepts/structured.js";
+import type { ProjectSummary, ProjectTaskCounts } from "../contracts/rest.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId, projectId } from "../ids.js";
-import { DEFAULT_KINDS, type ProjectCreateInput, type ProjectCreateResult } from "./types.js";
+import {
+  DEFAULT_KINDS,
+  type ProjectCreateInput,
+  type ProjectCreateResult,
+  type ProjectStateName,
+  type TaskStateName,
+} from "./types.js";
 
 const KIND = /^[a-z][a-z0-9_-]*$/;
 
@@ -64,6 +72,65 @@ export class ProjectService {
         owner: input.owner ?? null,
       });
       return { id, version };
+    });
+  }
+
+  /** Lists all projects with live task counts by state (expired leases counted as open). */
+  async listProjects(): Promise<ProjectSummary[]> {
+    return this.#changes.readOnly(async (db, now) => {
+      const rows = await db.all<{
+        concept_id: string;
+        title: string | null;
+        description: string | null;
+        state: ProjectStateName;
+        owner: string | null;
+        kinds: string;
+        updated_at: string;
+      }>(
+        `SELECT p.concept_id, c.title, c.description, p.state, p.owner, p.kinds, c.updated_at
+         FROM projects p
+         JOIN concepts c ON c.id = p.concept_id
+         ORDER BY CASE p.state WHEN 'active' THEN 0 WHEN 'done' THEN 1 ELSE 2 END, c.updated_at DESC, p.concept_id ASC`,
+      );
+      const taskRows = await db.all<{
+        project_id: string;
+        state: TaskStateName;
+        lease_until: string | null;
+      }>("SELECT project_id, state, lease_until FROM tasks WHERE project_id IS NOT NULL");
+
+      const countsByProject = new Map<string, ProjectTaskCounts>();
+      for (const t of taskRows) {
+        let counts = countsByProject.get(t.project_id);
+        if (!counts) {
+          counts = { open: 0, claimed: 0, blocked: 0, done: 0, cancelled: 0, total: 0 };
+          countsByProject.set(t.project_id, counts);
+        }
+        const effective: TaskStateName =
+          t.state === "claimed" && !leaseLive(t, now) ? "open" : t.state;
+        counts[effective]++;
+        counts.total++;
+      }
+
+      return rows.map((row) => {
+        const summary: ProjectSummary = {
+          id: row.concept_id,
+          state: row.state,
+          kinds: JSON.parse(row.kinds) as string[],
+          updated_at: row.updated_at,
+          task_counts: countsByProject.get(row.concept_id) ?? {
+            open: 0,
+            claimed: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            total: 0,
+          },
+        };
+        if (row.title !== null) summary.title = row.title;
+        if (row.description !== null) summary.description = row.description;
+        if (row.owner !== null) summary.owner = row.owner;
+        return summary;
+      });
     });
   }
 }

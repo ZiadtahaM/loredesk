@@ -1,0 +1,412 @@
+import { resolveAsOf } from "../concepts/asof.js";
+import { decodeMeta, loadRevisionState } from "../concepts/revisions.js";
+import { LoredeskError } from "../errors.js";
+import type { ConceptStatus } from "../frontmatter.js";
+import { formatChangeId } from "../ids.js";
+import { extractLinks } from "../links.js";
+import type { Storage } from "../storage/types.js";
+
+export const DEFAULT_GRAPH_LIMIT = 2000;
+export const MAX_GRAPH_LIMIT = 10_000;
+export const DEFAULT_LOCAL_DEPTH = 1;
+export const MAX_LOCAL_DEPTH = 3;
+export const DEFAULT_SALIENCE = 0.5;
+export const DEFAULT_EDGE_WEIGHT = 0.5;
+
+export interface GraphQuery {
+  center?: string;
+  depth?: number;
+  as_of?: string;
+  folders?: string[];
+  types?: string[];
+  include_archived?: boolean;
+  limit?: number;
+}
+
+export interface GraphNode {
+  id: string;
+  title?: string;
+  type: string;
+  folder: string;
+  status: ConceptStatus;
+  salience: number;
+  reads: number;
+  degree: number;
+  orphan: boolean;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  weight: number;
+  kind?: string;
+  label?: string;
+}
+
+export interface GraphResult {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  truncated: boolean;
+  total_nodes: number;
+  as_of?: string;
+  folders: string[];
+  types: string[];
+}
+
+interface RawNode {
+  id: string;
+  title?: string;
+  type: string;
+  folder: string;
+  status: ConceptStatus;
+  salience: number;
+  reads: number;
+}
+
+interface RawEdge {
+  source: string;
+  target: string;
+  weight: number;
+  kind?: string;
+  label?: string;
+}
+
+/** Returns the top-level folder segment of a concept id, or "" for root-level concepts. */
+export function folderOf(id: string): string {
+  const slash = id.indexOf("/");
+  return slash === -1 ? "" : id.slice(0, slash);
+}
+
+function addDedupedEdge(map: Map<string, RawEdge>, edge: RawEdge): void {
+  if (edge.source === edge.target) return;
+  const key = `${edge.source}\0${edge.target}`;
+  const existing = map.get(key);
+  if (!existing) {
+    map.set(key, edge);
+    return;
+  }
+  if (edge.weight > existing.weight) existing.weight = edge.weight;
+  if (existing.kind === undefined && edge.kind !== undefined) existing.kind = edge.kind;
+  if (existing.label === undefined && edge.label !== undefined) existing.label = edge.label;
+}
+
+/**
+ * Read-only graph query service backing both Local Graph (1-2 hops around a concept)
+ * and Explore Graph (whole desk with folder/type filters and as_of time travel).
+ * UI-only: never exposed as an MCP tool.
+ */
+export class GraphService {
+  readonly #storage: Storage;
+
+  constructor(options: { storage: Storage }) {
+    this.#storage = options.storage;
+  }
+
+  async getGraph(query: GraphQuery = {}): Promise<GraphResult> {
+    const includeArchived = query.include_archived ?? false;
+    const limit = Math.min(
+      Math.max(Math.trunc(query.limit ?? DEFAULT_GRAPH_LIMIT), 1),
+      MAX_GRAPH_LIMIT,
+    );
+    const depth = Math.min(
+      Math.max(Math.trunc(query.depth ?? DEFAULT_LOCAL_DEPTH), 1),
+      MAX_LOCAL_DEPTH,
+    );
+
+    const { rawNodes, rawEdges, resolvedAsOf } =
+      query.as_of !== undefined
+        ? await this.#loadAsOf(query.as_of, includeArchived)
+        : await this.#loadCurrent(includeArchived);
+
+    const nodeById = new Map<string, RawNode>();
+    const folderSet = new Set<string>();
+    const typeSet = new Set<string>();
+    for (const node of rawNodes) {
+      nodeById.set(node.id, node);
+      folderSet.add(node.folder);
+      typeSet.add(node.type);
+    }
+
+    // Keep only edges between existing nodes in the snapshot and build undirected adjacency.
+    const validEdges: RawEdge[] = [];
+    const degreeMap = new Map<string, number>();
+    const neighbors = new Map<string, Set<string>>();
+
+    for (const edge of rawEdges) {
+      if (!nodeById.has(edge.source) || !nodeById.has(edge.target)) continue;
+      validEdges.push(edge);
+      degreeMap.set(edge.source, (degreeMap.get(edge.source) ?? 0) + 1);
+      degreeMap.set(edge.target, (degreeMap.get(edge.target) ?? 0) + 1);
+      let srcSet = neighbors.get(edge.source);
+      if (!srcSet) {
+        srcSet = new Set();
+        neighbors.set(edge.source, srcSet);
+      }
+      srcSet.add(edge.target);
+      let dstSet = neighbors.get(edge.target);
+      if (!dstSet) {
+        dstSet = new Set();
+        neighbors.set(edge.target, dstSet);
+      }
+      dstSet.add(edge.source);
+    }
+
+    let hopDistance: Map<string, number> | undefined;
+    let candidateNodes: RawNode[];
+
+    if (query.center !== undefined) {
+      if (!nodeById.has(query.center)) {
+        throw new LoredeskError("NOT_FOUND", `Concept '${query.center}' does not exist`, {
+          id: query.center,
+        });
+      }
+      hopDistance = new Map<string, number>([[query.center, 0]]);
+      const queue: string[] = [query.center];
+      let head = 0;
+      while (head < queue.length) {
+        const current = queue[head++];
+        if (current === undefined) break;
+        const dist = hopDistance.get(current) ?? 0;
+        if (dist >= depth) continue;
+        const nextSet = neighbors.get(current);
+        if (!nextSet) continue;
+        for (const next of nextSet) {
+          if (!hopDistance.has(next)) {
+            hopDistance.set(next, dist + 1);
+            queue.push(next);
+          }
+        }
+      }
+      candidateNodes = [];
+      for (const id of hopDistance.keys()) {
+        const node = nodeById.get(id);
+        if (node) candidateNodes.push(node);
+      }
+    } else {
+      candidateNodes = rawNodes;
+    }
+
+    const folderFilter =
+      query.folders !== undefined && query.folders.length > 0 ? new Set(query.folders) : undefined;
+    const typeFilter =
+      query.types !== undefined && query.types.length > 0 ? new Set(query.types) : undefined;
+
+    const filteredNodes = candidateNodes.filter((node) => {
+      if (query.center !== undefined && node.id === query.center) return true;
+      if (folderFilter && !folderFilter.has(node.folder)) return false;
+      if (typeFilter && !typeFilter.has(node.type)) return false;
+      return true;
+    });
+
+    const totalNodes = filteredNodes.length;
+    const truncated = totalNodes > limit;
+
+    // Sort deterministically: closest hops first (for local graph), then highest salience & degree.
+    const sortedNodes = [...filteredNodes].sort((a, b) => {
+      if (hopDistance) {
+        const da = hopDistance.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const db = hopDistance.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        if (da !== db) return da - db;
+      }
+      if (b.salience !== a.salience) return b.salience - a.salience;
+      const degA = degreeMap.get(a.id) ?? 0;
+      const degB = degreeMap.get(b.id) ?? 0;
+      if (degB !== degA) return degB - degA;
+      return a.id.localeCompare(b.id);
+    });
+
+    const keptNodes = truncated ? sortedNodes.slice(0, limit) : sortedNodes;
+    const keptIds = new Set(keptNodes.map((n) => n.id));
+
+    const nodes: GraphNode[] = keptNodes.map((n) => {
+      const degree = degreeMap.get(n.id) ?? 0;
+      const out: GraphNode = {
+        id: n.id,
+        type: n.type,
+        folder: n.folder,
+        status: n.status,
+        salience: n.salience,
+        reads: n.reads,
+        degree,
+        orphan: degree === 0,
+      };
+      if (n.title !== undefined) out.title = n.title;
+      return out;
+    });
+
+    const edges: GraphEdge[] = [];
+    for (const e of validEdges) {
+      if (!keptIds.has(e.source) || !keptIds.has(e.target)) continue;
+      const out: GraphEdge = {
+        source: e.source,
+        target: e.target,
+        weight: e.weight,
+      };
+      if (e.kind !== undefined) out.kind = e.kind;
+      if (e.label !== undefined) out.label = e.label;
+      edges.push(out);
+    }
+
+    const result: GraphResult = {
+      nodes,
+      edges,
+      truncated,
+      total_nodes: totalNodes,
+      folders: [...folderSet].sort(),
+      types: [...typeSet].sort(),
+    };
+    if (resolvedAsOf !== undefined) result.as_of = resolvedAsOf;
+    return result;
+  }
+
+  async #loadCurrent(includeArchived: boolean): Promise<{
+    rawNodes: RawNode[];
+    rawEdges: RawEdge[];
+    resolvedAsOf?: string;
+  }> {
+    // ASSUMPTION: concept_stats (salience, reads) arrives in v0.2; v0.1 defaults to salience=0.5, reads=0.
+    const where = includeArchived ? "" : "WHERE status <> 'archived'";
+    const conceptRows = await this.#storage.all<{
+      id: string;
+      title: string | null;
+      type: string;
+      status: ConceptStatus;
+    }>(`SELECT id, title, type, status FROM concepts ${where} ORDER BY id`);
+
+    const rawNodes: RawNode[] = conceptRows.map((row) => {
+      const node: RawNode = {
+        id: row.id,
+        type: row.type,
+        folder: folderOf(row.id),
+        status: row.status,
+        salience: DEFAULT_SALIENCE,
+        reads: 0,
+      };
+      if (row.title !== null) node.title = row.title;
+      return node;
+    });
+
+    const linkRows = await this.#storage.all<{
+      src: string;
+      dst: string;
+      label: string | null;
+      weight: number;
+      kind: string | null;
+    }>("SELECT src, dst, label, weight, kind FROM links ORDER BY rowid");
+
+    const edgeMap = new Map<string, RawEdge>();
+    for (const row of linkRows) {
+      const edge: RawEdge = {
+        source: row.src,
+        target: row.dst,
+        weight: row.weight,
+      };
+      if (row.kind !== null && row.kind !== "") edge.kind = row.kind;
+      if (row.label !== null && row.label !== "") edge.label = row.label;
+      addDedupedEdge(edgeMap, edge);
+    }
+
+    return { rawNodes, rawEdges: [...edgeMap.values()] };
+  }
+
+  async #loadAsOf(
+    asOf: string,
+    includeArchived: boolean,
+  ): Promise<{
+    rawNodes: RawNode[];
+    rawEdges: RawEdge[];
+    resolvedAsOf: string;
+  }> {
+    const changeId = await resolveAsOf(this.#storage, asOf);
+    const resolvedAsOf = formatChangeId(changeId);
+    if (changeId === 0) {
+      return { rawNodes: [], rawEdges: [], resolvedAsOf };
+    }
+
+    const revRows = await this.#storage.all<{
+      concept_id: string;
+      version: number;
+      snapshot: string;
+      current_version: number | null;
+    }>(
+      `SELECT r.concept_id, r.version, r.snapshot, c.version AS current_version
+       FROM concept_revisions r
+       INNER JOIN (
+         SELECT concept_id, MAX(version) AS max_v
+         FROM concept_revisions
+         WHERE change_id <= ?
+         GROUP BY concept_id
+       ) latest ON r.concept_id = latest.concept_id AND r.version = latest.max_v
+       LEFT JOIN concepts c ON c.id = r.concept_id
+       WHERE r.snapshot IS NOT NULL
+       ORDER BY r.concept_id`,
+      [changeId],
+    );
+
+    const rawNodes: RawNode[] = [];
+    const unchangedIds = new Set<string>();
+    const changedRevisions: { id: string; version: number }[] = [];
+
+    for (const row of revRows) {
+      const meta = decodeMeta(row.snapshot);
+      if (!includeArchived && meta.status === "archived") continue;
+      const node: RawNode = {
+        id: row.concept_id,
+        type: meta.type,
+        folder: folderOf(row.concept_id),
+        status: meta.status,
+        salience: DEFAULT_SALIENCE,
+        reads: 0,
+      };
+      if (meta.title !== undefined) node.title = meta.title;
+      rawNodes.push(node);
+
+      if (row.current_version !== null && row.current_version === row.version) {
+        unchangedIds.add(row.concept_id);
+      } else {
+        changedRevisions.push({ id: row.concept_id, version: row.version });
+      }
+    }
+
+    const edgeMap = new Map<string, RawEdge>();
+
+    // Reuse indexed links (including weight & kind) for concepts unchanged since as_of.
+    if (unchangedIds.size > 0) {
+      const linkRows = await this.#storage.all<{
+        src: string;
+        dst: string;
+        label: string | null;
+        weight: number;
+        kind: string | null;
+      }>("SELECT src, dst, label, weight, kind FROM links ORDER BY rowid");
+      for (const row of linkRows) {
+        if (!unchangedIds.has(row.src)) continue;
+        const edge: RawEdge = {
+          source: row.src,
+          target: row.dst,
+          weight: row.weight,
+        };
+        if (row.kind !== null && row.kind !== "") edge.kind = row.kind;
+        if (row.label !== null && row.label !== "") edge.label = row.label;
+        addDedupedEdge(edgeMap, edge);
+      }
+    }
+
+    // Reconstruct links from historical bodies only for concepts modified or deleted after as_of.
+    for (const rev of changedRevisions) {
+      const state = await loadRevisionState(this.#storage, rev.id, rev.version);
+      if (!state) continue;
+      for (const link of extractLinks(state.body, rev.id)) {
+        const edge: RawEdge = {
+          source: rev.id,
+          target: link.dst,
+          weight: DEFAULT_EDGE_WEIGHT,
+        };
+        if (link.label !== "") edge.label = link.label;
+        addDedupedEdge(edgeMap, edge);
+      }
+    }
+
+    return { rawNodes, rawEdges: [...edgeMap.values()], resolvedAsOf };
+  }
+}

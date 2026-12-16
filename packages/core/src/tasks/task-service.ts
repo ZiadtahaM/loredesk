@@ -1,6 +1,7 @@
 import type { ChangeScope, ChangeService, CurrentConcept } from "../concepts/change-service.js";
-import { leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
+import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
 import type { Concept } from "../concepts/types.js";
+import type { ListTasksQuery, TaskListItem } from "../contracts/rest.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
 import { loadTaskScratch } from "../scratch/scratch-service.js";
@@ -513,6 +514,127 @@ export class TaskService {
         await this.#maybeAutoComplete(scope, oldParent);
       }
       return result;
+    });
+  }
+
+  /** Lists tasks with optional filters, evaluating live lease expiry on read. */
+  async listTasks(query: ListTasksQuery = {}): Promise<TaskListItem[]> {
+    return this.#changes.readOnly(async (db, now) => {
+      const clauses: string[] = [];
+      const params: SqlValue[] = [];
+      if (query.project !== undefined) {
+        clauses.push("t.project_id = ?");
+        params.push(query.project);
+      }
+      if (query.assignee !== undefined) {
+        clauses.push("t.assignee = ?");
+        params.push(query.assignee);
+      }
+      if (query.kind !== undefined) {
+        clauses.push("t.kind = ?");
+        params.push(query.kind);
+      }
+      if (query.parent !== undefined) {
+        clauses.push("t.parent_id = ?");
+        params.push(query.parent);
+      }
+      if (query.blocks !== undefined) {
+        clauses.push("t.blocks = ?");
+        params.push(query.blocks);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
+
+      const rows = await db.all<
+        TaskRow & {
+          title: string | null;
+          body: string;
+          updated_at: string;
+        }
+      >(
+        `SELECT t.*, c.title, c.body, c.updated_at
+         FROM tasks t
+         JOIN concepts c ON c.id = t.concept_id
+         ${where}
+         ORDER BY t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
+        params,
+      );
+
+      const effectiveRows = rows
+        .map((row) => {
+          const live = leaseLive(row, now);
+          const effectiveState: TaskStateName =
+            row.state === "claimed" && !live ? "open" : row.state;
+          return { row, live, effectiveState };
+        })
+        .filter((item) => query.state === undefined || item.effectiveState === query.state)
+        .slice(0, limit);
+
+      if (effectiveRows.length === 0) return [];
+
+      const ids = effectiveRows.map((item) => item.row.concept_id);
+      const placeholders = ids.map(() => "?").join(", ");
+
+      const depRows = await db.all<{ task_id: string; depends_on: string }>(
+        `SELECT task_id, depends_on FROM task_deps WHERE task_id IN (${placeholders}) ORDER BY depends_on`,
+        ids,
+      );
+      const depsByTask = new Map<string, string[]>();
+      for (const d of depRows) {
+        let list = depsByTask.get(d.task_id);
+        if (!list) {
+          list = [];
+          depsByTask.set(d.task_id, list);
+        }
+        list.push(d.depends_on);
+      }
+
+      const childRows = await db.all<{
+        parent_id: string;
+        state: TaskStateName;
+        lease_until: string | null;
+      }>(
+        `SELECT parent_id, state, lease_until FROM tasks WHERE parent_id IN (${placeholders})`,
+        ids,
+      );
+      const childStatesByParent = new Map<string, TaskStateName[]>();
+      for (const c of childRows) {
+        let list = childStatesByParent.get(c.parent_id);
+        if (!list) {
+          list = [];
+          childStatesByParent.set(c.parent_id, list);
+        }
+        list.push(c.state === "claimed" && !leaseLive(c, now) ? "open" : c.state);
+      }
+
+      return effectiveRows.map(({ row, live, effectiveState }) => {
+        const item: TaskListItem = {
+          id: row.concept_id,
+          body: row.body,
+          state: effectiveState,
+          kind: row.kind,
+          created_by: row.created_by,
+          depends_on: depsByTask.get(row.concept_id) ?? [],
+          priority: row.priority,
+          ready: row.ready === 1,
+          updated_at: row.updated_at,
+        };
+        if (row.title !== null) item.title = row.title;
+        if (row.assignee !== null) item.assignee = row.assignee;
+        if (row.project_id !== null) item.project = row.project_id;
+        if (row.parent_id !== null) item.parent = row.parent_id;
+        if (row.blocks !== null) item.blocks = row.blocks;
+        if (row.due_at !== null) item.due = row.due_at;
+        if (live && row.lease_owner !== null) item.lease_owner = row.lease_owner;
+        if (live && row.lease_until !== null) item.lease_until = row.lease_until;
+        if (row.result !== null) item.result = row.result;
+        const childStates = childStatesByParent.get(row.concept_id);
+        if (childStates) {
+          const rollup = computeTaskRollup(childStates);
+          if (rollup) item.children = rollup;
+        }
+        return item;
+      });
     });
   }
 
