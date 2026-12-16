@@ -12,6 +12,7 @@ import {
   type TaskCreateInput,
   type TaskCreateResult,
   type TaskFields,
+  type TaskRef,
   type TaskState,
   type TaskStateName,
   type TaskUpdateInput,
@@ -68,6 +69,27 @@ async function loadTask(scope: ChangeScope, id: string): Promise<LoadedTask> {
 
 function sameTask(a: TaskState, b: TaskState): boolean {
   return JSON.stringify(canonicalTask(a)) === JSON.stringify(canonicalTask(b));
+}
+
+function normalizeRef(ref: TaskRef): TaskRef {
+  const out: TaskRef = { type: ref.type };
+  if (ref.url !== undefined) out.url = ref.url;
+  if (ref.name !== undefined) out.name = ref.name;
+  return out;
+}
+
+function mergeRefs(existing: readonly TaskRef[], added: readonly TaskRef[]): TaskRef[] {
+  const out = existing.map(normalizeRef);
+  const seen = new Set(out.map((r) => JSON.stringify(r)));
+  for (const raw of added) {
+    const ref = normalizeRef(raw);
+    const key = JSON.stringify(ref);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(ref);
+    }
+  }
+  return out;
 }
 
 async function loadProjectKinds(
@@ -191,14 +213,19 @@ export class TaskService {
         transition(blocked.effective, "block");
       }
 
+      const dependsOn = input.depends_on ? [...new Set(input.depends_on)].sort() : [];
+      for (const depId of dependsOn) {
+        await loadTask(scope, depId);
+      }
+
       const id = await this.#newTaskId(scope);
       const task: TaskState = {
         kind,
         state: "open",
         created_by: actor,
-        depends_on: [],
+        depends_on: dependsOn,
         priority: input.priority ?? 2,
-        refs: input.refs ?? [],
+        refs: mergeRefs([], input.refs ?? []),
       };
       if (input.assignee !== undefined) task.assignee = input.assignee;
       if (projectId !== undefined) task.project = projectId;
@@ -395,6 +422,29 @@ export class TaskService {
           next.parent = input.parent;
           parentChanged = true;
         }
+      }
+
+      if (input.depends_on_remove !== undefined || input.depends_on_add !== undefined) {
+        // ASSUMPTION: when both are provided in one update, removals apply before additions.
+        const deps = new Set(loaded.task.depends_on);
+        for (const depId of input.depends_on_remove ?? []) {
+          deps.delete(depId);
+        }
+        for (const depId of input.depends_on_add ?? []) {
+          if (depId === id) {
+            throw new LoredeskError("CYCLE_DETECTED", `Task ${id} cannot depend on itself`, {
+              id,
+              depends_on: depId,
+            });
+          }
+          await loadTask(scope, depId);
+          deps.add(depId);
+        }
+        next.depends_on = [...deps].sort();
+      }
+
+      if (input.refs_add !== undefined && input.refs_add.length > 0) {
+        next.refs = mergeRefs(loaded.task.refs, input.refs_add);
       }
 
       let extendedUntil: string | undefined;

@@ -876,3 +876,488 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     });
   });
 });
+
+describe("dependencies and ready queue (T2.6)", () => {
+  const W1 = "agent:worker-1";
+  const W2 = "agent:worker-2";
+  const W3 = "agent:worker-3";
+
+  async function raceClaim(actors: readonly string[]) {
+    const settled = await Promise.allSettled(actors.map((a) => tasks.taskClaim(a)));
+    const won: { actor: string; id: string }[] = [];
+    const failed: { actor: string; code: string | undefined }[] = [];
+    for (const [i, res] of settled.entries()) {
+      const actor = actors[i] ?? "";
+      if (res.status === "fulfilled") won.push({ actor, id: res.value.task.id });
+      else {
+        const code = (res.reason as { code?: string })?.code;
+        failed.push({ actor, code });
+      }
+    }
+    return { won, failed };
+  }
+
+  it("releases a diamond DAG (A -> B, A -> C, B+C -> D) in order to three racing claimers", async () => {
+    const a = await tasks.taskCreate(HUMAN, { title: "A", body: "" });
+    const b = await tasks.taskCreate(HUMAN, { title: "B", body: "", depends_on: [a.id] });
+    const c = await tasks.taskCreate(HUMAN, { title: "C", body: "", depends_on: [a.id] });
+    const d = await tasks.taskCreate(HUMAN, { title: "D", body: "", depends_on: [c.id, b.id] });
+
+    expect(a.ready).toBe(true);
+    expect(b.ready).toBe(false);
+    expect(c.ready).toBe(false);
+    expect(d.ready).toBe(false);
+    expect((await task(d.id)).depends_on).toEqual([b.id, c.id].sort());
+
+    // Explicit claim on unready tasks fails with NOT_READY.
+    expect(await errorCode(() => tasks.taskClaim(W1, { id: b.id }))).toBe("NOT_READY");
+    expect(await errorCode(() => tasks.taskClaim(W1, { id: c.id }))).toBe("NOT_READY");
+    expect(await errorCode(() => tasks.taskClaim(W1, { id: d.id }))).toBe("NOT_READY");
+
+    // Round 1: only A is ready.
+    const r1 = await raceClaim([W1, W2, W3]);
+    expect(r1.won).toHaveLength(1);
+    expect(r1.won[0]?.id).toBe(a.id);
+    expect(r1.failed.map((f) => f.code)).toEqual(["NOTHING_TO_CLAIM", "NOTHING_TO_CLAIM"]);
+
+    // Complete A -> B and C become ready in the same transaction; D stays unready.
+    const beforeDoneA =
+      (await desk.storage.get<{ seq: number }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
+    await tasks.taskUpdate(r1.won[0]?.actor ?? W1, {
+      id: a.id,
+      state: "done",
+      result: "A done",
+    });
+    expect((await task(b.id)).ready).toBe(true);
+    expect((await task(c.id)).ready).toBe(true);
+    expect((await task(d.id)).ready).toBe(false);
+
+    const afterDoneA = await desk.storage.all<{ kind: string; concept_id: string }>(
+      "SELECT kind, concept_id FROM events WHERE seq > ? AND kind <> 'concept.written' ORDER BY seq",
+      [beforeDoneA],
+    );
+    expect(afterDoneA[0]).toEqual({ kind: "task.done", concept_id: a.id });
+    expect(
+      afterDoneA
+        .slice(1)
+        .map((e) => [e.kind, e.concept_id])
+        .sort(),
+    ).toEqual(
+      [
+        ["task.ready", b.id],
+        ["task.ready", c.id],
+      ].sort(),
+    );
+
+    // Round 2: B and C are claimed by two of the three racers; the third gets nothing.
+    const r2 = await raceClaim([W1, W2, W3]);
+    expect(r2.won).toHaveLength(2);
+    expect(r2.won.map((w) => w.id).sort()).toEqual([b.id, c.id].sort());
+    expect(r2.failed.map((f) => f.code)).toEqual(["NOTHING_TO_CLAIM"]);
+
+    const claimB = r2.won.find((w) => w.id === b.id);
+    const claimC = r2.won.find((w) => w.id === c.id);
+    if (!claimB || !claimC) throw new Error("expected B and C to be claimed");
+
+    // Finishing only B leaves D unready.
+    await tasks.taskUpdate(claimB.actor, { id: b.id, state: "done", result: "B done" });
+    expect((await task(d.id)).ready).toBe(false);
+    expect(await errorCode(() => tasks.taskClaim(W3, { id: d.id }))).toBe("NOT_READY");
+    expect(await errorCode(() => tasks.taskClaim(W3))).toBe("NOTHING_TO_CLAIM");
+
+    // Finishing C releases D.
+    const beforeDoneC =
+      (await desk.storage.get<{ seq: number }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
+    await tasks.taskUpdate(claimC.actor, { id: c.id, state: "done", result: "C done" });
+    expect((await task(d.id)).ready).toBe(true);
+    const afterDoneC = await desk.storage.all<{ kind: string; concept_id: string }>(
+      "SELECT kind, concept_id FROM events WHERE seq > ? AND kind <> 'concept.written' ORDER BY seq",
+      [beforeDoneC],
+    );
+    expect(afterDoneC).toEqual([
+      { kind: "task.done", concept_id: c.id },
+      { kind: "task.ready", concept_id: d.id },
+    ]);
+
+    // Round 3: exactly one racer claims D.
+    const r3 = await raceClaim([W1, W2, W3]);
+    expect(r3.won).toHaveLength(1);
+    expect(r3.won[0]?.id).toBe(d.id);
+    expect(r3.failed.map((f) => f.code)).toEqual(["NOTHING_TO_CLAIM", "NOTHING_TO_CLAIM"]);
+
+    await tasks.taskUpdate(r3.won[0]?.actor ?? W1, { id: d.id, state: "done", result: "D done" });
+    const r4 = await raceClaim([W1, W2, W3]);
+    expect(r4.won).toHaveLength(0);
+    expect(r4.failed.map((f) => f.code)).toEqual([
+      "NOTHING_TO_CLAIM",
+      "NOTHING_TO_CLAIM",
+      "NOTHING_TO_CLAIM",
+    ]);
+  });
+
+  it("rejects dependency cycles without partial writes", async () => {
+    const a = await tasks.taskCreate(HUMAN, { title: "A", body: "" });
+    const b = await tasks.taskCreate(HUMAN, { title: "B", body: "", depends_on: [a.id] });
+    const c = await tasks.taskCreate(HUMAN, { title: "C", body: "", depends_on: [b.id] });
+    const x = await tasks.taskCreate(HUMAN, { title: "X", body: "" });
+
+    const snapshot = async () => ({
+      changes: (await desk.storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM changes"))?.n,
+      events: (await desk.storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM events"))?.n,
+      deps: await desk.storage.all<{ task_id: string; depends_on: string }>(
+        "SELECT task_id, depends_on FROM task_deps ORDER BY task_id, depends_on",
+      ),
+      aConcept: (await desk.changes.read({ ids: [a.id] })).concepts[0],
+    });
+    const before = await snapshot();
+
+    // Self-dependency
+    expect(
+      await errorCode(() => tasks.taskUpdate(HUMAN, { id: a.id, depends_on_add: [a.id] })),
+    ).toBe("CYCLE_DETECTED");
+
+    // Direct 2-cycle (A -> B while B -> A)
+    expect(
+      await errorCode(() => tasks.taskUpdate(HUMAN, { id: a.id, depends_on_add: [b.id] })),
+    ).toBe("CYCLE_DETECTED");
+
+    // 3-cycle combined with a valid dep, a ref, and a comment: must roll back everything.
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(HUMAN, {
+          id: a.id,
+          depends_on_add: [x.id, c.id],
+          refs_add: [{ type: "pr", url: "https://example.com/pr/99" }],
+          comment: "should roll back",
+        }),
+      ),
+    ).toBe("CYCLE_DETECTED");
+
+    expect(await snapshot()).toEqual(before);
+
+    // Non-existent or non-task dependency fails with NOT_FOUND and no partial writes.
+    await desk.changes.write(HUMAN, { id: "company/note", type: "Note", body: "hi" });
+    expect(
+      await errorCode(() =>
+        tasks.taskCreate(HUMAN, { title: "Bad", body: "", depends_on: ["tasks/t-aaaaaa"] }),
+      ),
+    ).toBe("NOT_FOUND");
+    expect(
+      await errorCode(() =>
+        tasks.taskCreate(HUMAN, { title: "Bad2", body: "", depends_on: ["company/note"] }),
+      ),
+    ).toBe("NOT_FOUND");
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(HUMAN, { id: a.id, depends_on_add: ["tasks/t-aaaaaa"] }),
+      ),
+    ).toBe("NOT_FOUND");
+  });
+
+  it("maintains ready and emits task.ready on cancel, depends_on_remove, depends_on_add and auto-complete", async () => {
+    const inbox = new InboxService({ storage: desk.storage, clock: desk.clock });
+    const dep1 = await tasks.taskCreate(HUMAN, { title: "Dep 1", body: "" });
+    const dep2 = await tasks.taskCreate(HUMAN, { title: "Dep 2", body: "" });
+    const wait = await tasks.taskCreate(HUMAN, {
+      title: "Waiting task",
+      body: "",
+      assignee: AGENT,
+      depends_on: [dep1.id, dep2.id],
+    });
+    expect(wait.ready).toBe(false);
+    expect((await inbox.orient(AGENT)).my_open_tasks[0]?.ready).toBe(false);
+
+    const cursor = (await inbox.orient(AGENT)).inbox_cursor;
+
+    // Removing one of two unfinished deps keeps ready = false and emits no task.ready.
+    await tasks.taskUpdate(HUMAN, { id: wait.id, depends_on_remove: [dep1.id] });
+    expect((await task(wait.id)).depends_on).toEqual([dep2.id]);
+    expect((await task(wait.id)).ready).toBe(false);
+    expect((await inbox.inbox(AGENT, { since: cursor })).events).toEqual([]);
+
+    // Cancelling the remaining dependency makes wait ready and delivers task.ready to inbox.
+    await tasks.taskUpdate(HUMAN, { id: dep2.id, state: "cancelled" });
+    expect((await task(wait.id)).ready).toBe(true);
+    expect((await inbox.orient(AGENT)).my_open_tasks[0]?.ready).toBe(true);
+    const readyInbox = await inbox.inbox(AGENT, { since: cursor });
+    expect(readyInbox.events.map((e) => [e.kind, e.concept_id])).toEqual([["task.ready", wait.id]]);
+    expect(readyInbox.events[0]?.summary).toBe(
+      '"Waiting task" is ready: its dependencies are finished',
+    );
+
+    // Adding a new unfinished dependency flips ready back to false.
+    const dep3 = await tasks.taskCreate(HUMAN, { title: "Dep 3", body: "" });
+    await tasks.taskUpdate(HUMAN, { id: wait.id, depends_on_add: [dep3.id] });
+    expect((await task(wait.id)).ready).toBe(false);
+    expect(await errorCode(() => tasks.taskClaim(AGENT, { id: wait.id }))).toBe("NOT_READY");
+
+    // Removing dep3 flips wait back to ready and emits task.ready.
+    const cursor2 = readyInbox.next_cursor;
+    await tasks.taskUpdate(HUMAN, { id: wait.id, depends_on_remove: [dep3.id] });
+    expect((await task(wait.id)).ready).toBe(true);
+    expect((await inbox.inbox(AGENT, { since: cursor2 })).events.map((e) => e.kind)).toEqual([
+      "task.ready",
+    ]);
+
+    // Creating a task whose dependency is already finished starts ready without emitting task.ready.
+    const already = await tasks.taskCreate(HUMAN, {
+      title: "Already satisfied",
+      body: "",
+      assignee: AGENT,
+      depends_on: [dep2.id],
+    });
+    expect(already.ready).toBe(true);
+    const createdEvents = await desk.storage.all<{ kind: string }>(
+      "SELECT kind FROM events WHERE concept_id = ? AND kind = 'task.ready'",
+      [already.id],
+    );
+    expect(createdEvents).toEqual([]);
+
+    // Swapping an unfinished dep for a finished dep in one update makes it ready.
+    const swap = await tasks.taskCreate(HUMAN, {
+      title: "Swap",
+      body: "",
+      depends_on: [dep1.id],
+    });
+    expect(swap.ready).toBe(false);
+    await tasks.taskUpdate(HUMAN, {
+      id: swap.id,
+      depends_on_remove: [dep1.id],
+      depends_on_add: [dep2.id],
+    });
+    expect((await task(swap.id)).depends_on).toEqual([dep2.id]);
+    expect((await task(swap.id)).ready).toBe(true);
+
+    // Parent auto-completion also flips tasks depending on the parent to ready.
+    const { id: project } = await projects.projectCreate(HUMAN, {
+      slug: "dag-proj",
+      title: "DAG",
+      goal: "",
+      kinds: ["story", "task"],
+    });
+    const story1 = await tasks.taskCreate(HUMAN, {
+      title: "Story 1",
+      body: "",
+      project,
+      kind: "story",
+    });
+    const leaf = await tasks.taskCreate(HUMAN, {
+      title: "Leaf",
+      body: "",
+      parent: story1.id,
+    });
+    const story2 = await tasks.taskCreate(HUMAN, {
+      title: "Story 2",
+      body: "",
+      project,
+      kind: "story",
+      depends_on: [story1.id],
+    });
+    expect(story2.ready).toBe(false);
+    await tasks.taskUpdate(AGENT, { id: leaf.id, state: "done", result: "shipped" });
+    expect((await task(story1.id)).state).toBe("done");
+    expect((await task(story2.id)).ready).toBe(true);
+    const story2ReadyEvents = await desk.storage.all<{ kind: string }>(
+      "SELECT kind FROM events WHERE concept_id = ? AND kind = 'task.ready'",
+      [story2.id],
+    );
+    expect(story2ReadyEvents).toEqual([{ kind: "task.ready" }]);
+  });
+
+  it("keeps ready consistent across revert, delete and as_of reads", async () => {
+    const a = await tasks.taskCreate(HUMAN, { title: "First", body: "" });
+    const b = await tasks.taskCreate(HUMAN, {
+      title: "Second",
+      body: "",
+      depends_on: [a.id],
+      refs: [{ type: "branch", name: "feat/second" }],
+    });
+    const beforeDone = await desk.storage.get<{ id: number }>("SELECT MAX(id) AS id FROM changes");
+    await tasks.taskUpdate(AGENT, { id: a.id, state: "done", result: "done" });
+    const doneChange = await desk.storage.get<{ id: number }>("SELECT MAX(id) AS id FROM changes");
+    expect((await task(b.id)).ready).toBe(true);
+
+    // Historical read before A was done shows B as not ready.
+    const [bThen] = (await desk.changes.read({ ids: [b.id], as_of: `c-${beforeDone?.id}` }))
+      .concepts;
+    expect(bThen?.task?.ready).toBe(false);
+    expect(bThen?.task?.depends_on).toEqual([a.id]);
+    expect(bThen?.task?.refs).toEqual([{ type: "branch", name: "feat/second" }]);
+
+    // Reverting A's completion flips B back to unready.
+    await desk.changes.revert(HUMAN, `c-${doneChange?.id}`);
+    expect((await task(a.id)).state).toBe("open");
+    expect((await task(b.id)).ready).toBe(false);
+    expect(await errorCode(() => tasks.taskClaim(AGENT, { id: b.id }))).toBe("NOT_READY");
+
+    // Deleting A cascades task_deps and flips B to ready.
+    await desk.changes.delete(HUMAN, { id: a.id });
+    expect((await task(b.id)).depends_on).toEqual([]);
+    expect((await task(b.id)).ready).toBe(true);
+  });
+
+  it("stores and exports refs and depends_on in task: frontmatter", async () => {
+    const dep = await tasks.taskCreate(HUMAN, { title: "Prerequisite", body: "" });
+    const created = await tasks.taskCreate(HUMAN, {
+      title: "Implement DAG",
+      body: "Wire task_deps",
+      depends_on: [dep.id],
+      refs: [{ type: "branch", name: "feat/task-deps" }],
+    });
+
+    // refs_add appends new refs and deduplicates identical ones; works alongside state = done.
+    await tasks.taskUpdate(AGENT, {
+      id: created.id,
+      refs_add: [
+        { type: "branch", name: "feat/task-deps" },
+        { type: "pr", url: "https://github.com/loredesk/loredesk/pull/42" },
+      ],
+    });
+    await tasks.taskUpdate(AGENT, {
+      id: dep.id,
+      state: "done",
+      result: "ok",
+    });
+    await tasks.taskClaim(AGENT, { id: created.id });
+    await tasks.taskUpdate(AGENT, {
+      id: created.id,
+      state: "done",
+      result: "Merged",
+      refs_add: [{ type: "commit", name: "abc1234" }],
+    });
+
+    const [concept] = (await desk.changes.read({ ids: [created.id] })).concepts;
+    if (!concept) throw new Error("missing concept");
+    expect(concept.task?.refs).toEqual([
+      { type: "branch", name: "feat/task-deps" },
+      { type: "pr", url: "https://github.com/loredesk/loredesk/pull/42" },
+      { type: "commit", name: "abc1234" },
+    ]);
+
+    const md = serializeConceptFile(conceptToDocument(concept));
+    const parsed = parseConceptFile(md).document;
+    expect(parsed.task).toEqual({
+      kind: "task",
+      state: "done",
+      created_by: HUMAN,
+      depends_on: [dep.id],
+      priority: 2,
+      refs: [
+        { type: "branch", name: "feat/task-deps" },
+        { type: "pr", url: "https://github.com/loredesk/loredesk/pull/42" },
+        { type: "commit", name: "abc1234" },
+      ],
+      result: "Merged",
+    });
+  });
+
+  it("keeps parent (structure), depends_on (order) and blocks (waiting) separate on one task", async () => {
+    const { id: project } = await projects.projectCreate(HUMAN, {
+      slug: "dev",
+      title: "Dev",
+      goal: "Ship v0.1",
+      kinds: ["epic", "story", "task"],
+    });
+    const epic = await tasks.taskCreate(HUMAN, {
+      title: "Payments",
+      body: "",
+      project,
+      kind: "epic",
+    });
+    const story = await tasks.taskCreate(HUMAN, {
+      title: "Checkout",
+      body: "",
+      kind: "story",
+      parent: epic.id,
+    });
+    const prereq = await tasks.taskCreate(HUMAN, {
+      title: "Design schema",
+      body: "",
+      parent: story.id,
+      assignee: OTHER,
+    });
+    const waiting = await tasks.taskCreate(HUMAN, {
+      title: "Wire UI",
+      body: "",
+      parent: story.id,
+    });
+    await tasks.taskClaim(AGENT, { id: waiting.id });
+
+    // One task carries all three relations:
+    // - parent: story (rolls up progress into story/epic)
+    // - depends_on: [prereq] (cannot be claimed until prereq is done)
+    // - blocks: waiting (parks waiting in blocked until this task is done)
+    const allThree = await tasks.taskCreate(AGENT, {
+      title: "Approve migration",
+      body: "Needs schema first, blocks UI wiring.",
+      parent: story.id,
+      depends_on: [prereq.id],
+      blocks: waiting.id,
+      assignee: HUMAN,
+      refs: [{ type: "branch", name: "feat/checkout-migration" }],
+    });
+
+    expect(allThree).toEqual({
+      id: allThree.id,
+      state: "open",
+      ready: false,
+      blocked_parent: waiting.id,
+    });
+    // blocks parked `waiting`, NOT `story` (parent != blocks).
+    expect((await task(waiting.id)).state).toBe("blocked");
+    expect((await task(story.id)).state).toBe("open");
+    expect((await task(story.id)).children).toEqual({
+      total: 3,
+      by_state: { open: 2, claimed: 0, blocked: 1, done: 0, cancelled: 0 },
+      percent_done: 0,
+    });
+    // allThree cannot be claimed yet because prereq is not finished (depends_on).
+    expect(await errorCode(() => tasks.taskClaim(HUMAN, { id: allThree.id }))).toBe("NOT_READY");
+    expect(await errorCode(() => tasks.taskClaim(HUMAN, { kind: "task" }))).toBe(
+      "NOTHING_TO_CLAIM",
+    );
+
+    // 1. Finish prereq -> allThree becomes ready; waiting is STILL blocked; story stays open.
+    await tasks.taskUpdate(OTHER, { id: prereq.id, state: "done", result: "Schema ready" });
+    expect((await task(allThree.id)).ready).toBe(true);
+    expect((await task(waiting.id)).state).toBe("blocked");
+    expect((await task(story.id)).state).toBe("open");
+
+    // 2. Human claims and finishes allThree -> waiting unblocks; story STILL open (waiting not done).
+    const claimed = await tasks.taskClaim(HUMAN, { kind: "task" });
+    expect(claimed.task.id).toBe(allThree.id);
+    const finished = await tasks.taskUpdate(HUMAN, {
+      id: allThree.id,
+      state: "done",
+      result: "Approved",
+    });
+    expect(finished.unblocked_parent).toBe(waiting.id);
+    expect((await task(waiting.id)).state).toBe("open");
+    expect((await task(story.id)).state).toBe("open");
+    expect((await task(story.id)).children?.percent_done).toBe(67);
+
+    // 3. Agent claims and finishes waiting -> story and epic auto-complete.
+    await tasks.taskClaim(AGENT, { id: waiting.id });
+    await tasks.taskUpdate(AGENT, { id: waiting.id, state: "done", result: "UI wired" });
+    expect((await task(story.id)).state).toBe("done");
+    expect((await task(epic.id)).state).toBe("done");
+
+    // Export preserves all three relations separately.
+    const [concept] = (await desk.changes.read({ ids: [allThree.id] })).concepts;
+    if (!concept) throw new Error("missing concept");
+    const parsed = parseConceptFile(serializeConceptFile(conceptToDocument(concept))).document;
+    expect(parsed.task).toEqual({
+      kind: "task",
+      state: "done",
+      assignee: HUMAN,
+      created_by: AGENT,
+      project,
+      parent: story.id,
+      blocks: waiting.id,
+      depends_on: [prereq.id],
+      priority: 2,
+      refs: [{ type: "branch", name: "feat/checkout-migration" }],
+      result: "Approved",
+    });
+  });
+});

@@ -15,7 +15,10 @@ import {
   currentTaskFields,
   ensureActor,
   type Lease,
+  loadDependents,
   loadStructured,
+  type ReadyTransition,
+  refreshTaskReady,
   setLease,
   syncProject,
   syncTask,
@@ -194,9 +197,11 @@ export class ChangeService {
       if (changed.length > 0) {
         const message = options.log ?? (inputs.length === 1 ? inputs[0]?.log : undefined) ?? null;
         change = await openChange(tx, this.#clock, actor, options.kind ?? "write", message, null);
+        const readyQueue: ReadyTransition[] = [];
         for (const plan of changed) {
-          await putConcept(tx, change, plan.input.id, plan.next, plan.current);
+          await putConcept(tx, change, plan.input.id, plan.next, plan.current, {}, readyQueue);
         }
+        if (readyQueue.length > 0) await emitReadyEvents(tx, change, readyQueue);
       }
       const results: WriteResult[] = [];
       for (const plan of plans) {
@@ -267,6 +272,7 @@ export class ChangeService {
       const now = this.#clock.now();
       if (actor !== null) await ensureActor(tx, actor, now);
       let change: ChangeContext | undefined;
+      const readyQueue: ReadyTransition[] = [];
       const scope: ChangeScope = {
         tx,
         actor,
@@ -278,7 +284,7 @@ export class ChangeService {
         put: async (id, next, options = {}) => {
           validateConceptId(id);
           change ??= await openChange(tx, this.#clock, actor, kind, message, null);
-          return putConcept(tx, change, id, next, await getRow(tx, id), options);
+          return putConcept(tx, change, id, next, await getRow(tx, id), options, readyQueue);
         },
         setLease: (id, lease) => setLease(tx, id, lease, now),
         event: (eventKind, conceptId, payload) =>
@@ -286,7 +292,11 @@ export class ChangeService {
         read: (input) => readConcepts(tx, input, now),
         change: () => (change ? formatChangeId(change.id) : undefined),
       };
-      return fn(scope);
+      const result = await fn(scope);
+      if (change && readyQueue.length > 0) {
+        await emitReadyEvents(tx, change, readyQueue);
+      }
+      return result;
     });
   }
 
@@ -407,6 +417,7 @@ export class ChangeService {
 
       const reverted: RevertResult["reverted"] = [];
       let change: ChangeContext | undefined;
+      const readyQueue: ReadyTransition[] = [];
       for (const item of wanted) {
         const current = await getRow(tx, item.id);
         const currentState = current ? await loadState(tx, current) : undefined;
@@ -421,12 +432,13 @@ export class ChangeService {
           options.log ?? `revert ${target}`,
           reverts,
         );
-        const version = await putConcept(tx, change, item.id, item.state, current);
+        const version = await putConcept(tx, change, item.id, item.state, current, {}, readyQueue);
         reverted.push({ id: item.id, version, deleted: item.state === null });
       }
       const result: RevertResult = { reverted, overwritten };
       if (change) {
         result.change = formatChangeId(change.id);
+        if (readyQueue.length > 0) await emitReadyEvents(tx, change, readyQueue);
         await appendEvent(tx, change, "change.reverted", null, {
           change: result.change,
           target,
@@ -688,6 +700,26 @@ async function appendEvent(
   ]);
 }
 
+async function emitReadyEvents(
+  tx: Storage,
+  change: ChangeContext,
+  transitions: readonly ReadyTransition[],
+): Promise<void> {
+  const seen = new Set<string>();
+  for (const t of transitions) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    const row = await tx.get<{ ready: number; state: TaskStateName }>(
+      "SELECT ready, state FROM tasks WHERE concept_id = ?",
+      [t.id],
+    );
+    if (row?.ready !== 1 || isFinished(row.state)) continue;
+    const payload: Record<string, unknown> = { title: t.title };
+    if (t.by !== undefined) payload.by = t.by;
+    await appendEvent(tx, change, "task.ready", t.id, payload);
+  }
+}
+
 /**
  * Writes one concept state (or a tombstone) inside an open change: revision,
  * concepts row, links, FTS and events. Returns the new version.
@@ -699,6 +731,7 @@ export async function putConcept(
   next: ConceptState | null,
   current: ConceptRow | undefined,
   options: PutOptions = {},
+  readyQueue?: ReadyTransition[],
 ): Promise<number> {
   let version: number;
   if (current) version = current.version + 1;
@@ -712,14 +745,18 @@ export async function putConcept(
   await appendRevision(tx, id, version, change.id, next, current?.body);
 
   if (next === null) {
-    await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links cascade
+    const dependents = await loadDependents(tx, id);
+    await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links, tasks, task_deps cascade
     await indexConcept(tx, id, null);
+    const becameReady = await refreshTaskReady(tx, dependents, id);
     // ASSUMPTION: README has no concept.deleted event; a delete is concept.written with deleted: true.
     await appendEvent(tx, change, "concept.written", id, {
       change: formatChangeId(change.id),
       version,
       deleted: true,
     });
+    if (readyQueue) readyQueue.push(...becameReady);
+    else if (becameReady.length > 0) await emitReadyEvents(tx, change, becameReady);
     return version;
   }
 
@@ -760,7 +797,7 @@ export async function putConcept(
   }
   await indexConcept(tx, id, next);
   await syncProject(tx, id, next.project, change.at);
-  await syncTask(tx, id, next.task, options.lease, change.at);
+  const becameReady = await syncTask(tx, id, next.task, options.lease, change.at);
 
   await appendEvent(tx, change, "concept.written", id, {
     change: formatChangeId(change.id),
@@ -774,6 +811,8 @@ export async function putConcept(
       to: next.status,
     });
   }
+  if (readyQueue) readyQueue.push(...becameReady);
+  else if (becameReady.length > 0) await emitReadyEvents(tx, change, becameReady);
   return version;
 }
 

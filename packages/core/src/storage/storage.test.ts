@@ -107,6 +107,7 @@ describe("migrations", () => {
       "concepts_fts",
       "projects",
       "tasks",
+      "task_deps",
       "events",
     ]) {
       expect(tables).toContain(t);
@@ -171,7 +172,13 @@ describe("migrations", () => {
       ["company/pricing", "Policy", "Pricing", '["sales"]', "Discounts", "t", "t"],
     );
     await s.run("INSERT INTO concept_search (concept_id) VALUES ('company/pricing')");
-    expect(await migrate(s, all, now)).toEqual(["003_search_trigram"]);
+    expect(
+      await migrate(
+        s,
+        all.filter((m) => m.id < "004"),
+        now,
+      ),
+    ).toEqual(["003_search_trigram"]);
     const hits = await s.all<{ concept_id: string }>(
       `SELECT cs.concept_id FROM concepts_fts_tri f JOIN concept_search cs ON cs.rid = f.rowid
        WHERE concepts_fts_tri MATCH 'scount'`,

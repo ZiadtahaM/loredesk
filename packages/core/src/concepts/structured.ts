@@ -1,5 +1,7 @@
+import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
 import type { Storage } from "../storage/types.js";
+import { isFinished } from "../tasks/state.js";
 import type {
   ProjectState,
   TaskFields,
@@ -45,6 +47,13 @@ export interface Lease {
   until: string;
 }
 
+export interface ReadyTransition {
+  id: string;
+  title: string | null;
+  /** Dependency whose change made this task ready; omitted when its own deps changed. */
+  by?: string;
+}
+
 export async function ensureActor(tx: Storage, actor: string, at: string): Promise<void> {
   const ref = parseActorId(actor);
   // Local single-user mode: actors are created on first use.
@@ -60,9 +69,75 @@ export async function loadTaskRow(db: Storage, id: string): Promise<TaskRow | un
   return db.get<TaskRow>("SELECT * FROM tasks WHERE concept_id = ?", [id]);
 }
 
-export async function loadDependencies(_db: Storage, _id: string): Promise<string[]> {
-  // task_deps arrives with dependencies (T2.6).
-  return [];
+export async function loadDependencies(db: Storage, id: string): Promise<string[]> {
+  const rows = await db.all<{ depends_on: string }>(
+    "SELECT depends_on FROM task_deps WHERE task_id = ? ORDER BY depends_on",
+    [id],
+  );
+  return rows.map((r) => r.depends_on);
+}
+
+export async function loadDependents(db: Storage, id: string): Promise<string[]> {
+  const rows = await db.all<{ task_id: string }>(
+    "SELECT task_id FROM task_deps WHERE depends_on = ? ORDER BY task_id",
+    [id],
+  );
+  return rows.map((r) => r.task_id);
+}
+
+/** True when following task_deps edges from `fromId` reaches `toId`. */
+async function hasDependencyPath(db: Storage, fromId: string, toId: string): Promise<boolean> {
+  if (fromId === toId) return true;
+  const hit = await db.get<{ hit: number }>(
+    `WITH RECURSIVE deps(id) AS (
+       SELECT ?
+       UNION
+       SELECT d.depends_on FROM task_deps d JOIN deps ON d.task_id = deps.id
+     )
+     SELECT 1 AS hit FROM deps WHERE id = ? LIMIT 1`,
+    [fromId, toId],
+  );
+  return hit !== undefined;
+}
+
+async function computeReady(tx: Storage, taskId: string): Promise<number> {
+  const deps = await tx.all<{ state: TaskStateName }>(
+    `SELECT t.state FROM task_deps d JOIN tasks t ON t.concept_id = d.depends_on
+     WHERE d.task_id = ?`,
+    [taskId],
+  );
+  return deps.every((d) => isFinished(d.state)) ? 1 : 0;
+}
+
+/**
+ * Recomputes tasks.ready for each listed task and returns those that flipped
+ * from unready (0) to ready (1) while not finished.
+ */
+export async function refreshTaskReady(
+  tx: Storage,
+  taskIds: readonly string[],
+  byId?: string,
+): Promise<ReadyTransition[]> {
+  const becameReady: ReadyTransition[] = [];
+  for (const taskId of taskIds) {
+    const row = await tx.get<{ ready: number; state: TaskStateName; title: string | null }>(
+      `SELECT t.ready, t.state, c.title
+       FROM tasks t LEFT JOIN concepts c ON c.id = t.concept_id
+       WHERE t.concept_id = ?`,
+      [taskId],
+    );
+    if (!row) continue;
+    const nextReady = await computeReady(tx, taskId);
+    if (nextReady !== row.ready) {
+      await tx.run("UPDATE tasks SET ready = ? WHERE concept_id = ?", [nextReady, taskId]);
+      if (row.ready === 0 && nextReady === 1 && !isFinished(row.state)) {
+        const entry: ReadyTransition = { id: taskId, title: row.title };
+        if (byId !== undefined && byId !== taskId) entry.by = byId;
+        becameReady.push(entry);
+      }
+    }
+  }
+  return becameReady;
 }
 
 export function taskStateFromRow(row: TaskRow, dependsOn: string[]): TaskState {
@@ -180,10 +255,11 @@ export async function syncTask(
   task: TaskState | undefined,
   lease: Lease | null | undefined,
   at: string,
-): Promise<void> {
+): Promise<ReadyTransition[]> {
   if (!task) {
+    const dependents = await loadDependents(tx, id);
     await tx.run("DELETE FROM tasks WHERE concept_id = ?", [id]);
-    return;
+    return refreshTaskReady(tx, dependents, id);
   }
   await ensureActor(tx, task.created_by, at);
   if (task.assignee !== undefined) await ensureActor(tx, task.assignee, at);
@@ -229,6 +305,38 @@ export async function syncTask(
       task.result ?? null,
     ],
   );
+
+  // Sync task_deps and reject cycles on insert.
+  await tx.run("DELETE FROM task_deps WHERE task_id = ?", [id]);
+  for (const depId of [...new Set(task.depends_on)].sort()) {
+    if (!(await loadTaskRow(tx, depId))) {
+      throw new LoredeskError("NOT_FOUND", `Task ${depId} does not exist`, { id: depId });
+    }
+    if (await hasDependencyPath(tx, depId, id)) {
+      throw new LoredeskError(
+        "CYCLE_DETECTED",
+        `Dependency cycle detected: ${id} cannot depend on ${depId}`,
+        { id, depends_on: depId },
+      );
+    }
+    await tx.run("INSERT INTO task_deps (task_id, depends_on) VALUES (?, ?)", [id, depId]);
+  }
+
+  const becameReady: ReadyTransition[] = [];
+  if (!existing) {
+    // New tasks set their initial ready flag without emitting a task.ready event.
+    const selfReady = await computeReady(tx, id);
+    if (selfReady !== 1) {
+      await tx.run("UPDATE tasks SET ready = ? WHERE concept_id = ?", [selfReady, id]);
+    }
+  } else {
+    becameReady.push(...(await refreshTaskReady(tx, [id])));
+    if (existing.state !== task.state) {
+      const dependents = await loadDependents(tx, id);
+      becameReady.push(...(await refreshTaskReady(tx, dependents, id)));
+    }
+  }
+  return becameReady;
 }
 
 /** Lease changes are operational: they do not create a revision. */

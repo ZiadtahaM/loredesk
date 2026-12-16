@@ -64,7 +64,7 @@ export function canonicalTask(task: TaskState): TaskState {
     kind: task.kind,
     state: task.state,
     created_by: task.created_by,
-    depends_on: [...task.depends_on],
+    depends_on: [...new Set(task.depends_on)].sort(),
     priority: task.priority,
     refs: task.refs.map((r) => {
       const ref: TaskRef = { type: r.type };

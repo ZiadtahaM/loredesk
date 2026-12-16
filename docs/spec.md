@@ -383,7 +383,7 @@ CREATE TABLE tasks (
   remind_at   TEXT,                             -- v0.2: emits task.due / task.remind
   recur       TEXT,                             -- v0.2: RRULE, e.g. FREQ=MONTHLY;BYMONTHDAY=10
   refs        TEXT NOT NULL DEFAULT '[]',       -- JSON: [{type:'pr',url}, {type:'branch',name}, …]
-  ready       INTEGER NOT NULL DEFAULT 1,       -- 1 when every dependency is done (maintained)
+  ready       INTEGER NOT NULL DEFAULT 1,       -- 1 when every dependency is done or cancelled (maintained)
   lease_owner TEXT REFERENCES actors(id),
   lease_until TEXT,
   result      TEXT                              -- Markdown outcome / answer
@@ -453,7 +453,7 @@ Loredesk is an OKF v0.1 producer and consumer:
 - Broken links, missing `index.md` and unknown types never fail an import.
 - `export` generates `index.md` (table of contents by folder) and `log.md` (from `events`, newest first, grouped by `YYYY-MM-DD`).
 
-Projects and tasks export with namespaced extension fields (`project:` and `task:`, including `kind` and `parent`), so other OKF tools simply ignore them:
+Projects and tasks export with namespaced extension fields (`project:` and `task:`, including `kind`, `parent`, `depends_on` and `refs`), so other OKF tools simply ignore them:
 
 ```markdown
 ---
@@ -596,7 +596,7 @@ Errors: `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 | Relation | Meaning | Effect |
 |---|---|---|
 | `parent` | structure: this story belongs to that epic | progress rolls up on `read` (`task.children`); a parent auto-completes (`task.done` with `auto: true`) when all children are done or cancelled |
-| `depends_on` | order: do X before Y | Y is not `ready` and never returned by `task_claim` until X is done |
+| `depends_on` | order: do X before Y | Y is not `ready` and never returned by `task_claim` until X is done, cancelled or removed (emits `task.ready`) |
 | `blocks` | someone waits for this answer | the waiting task goes to `blocked` and returns to `open` when this one is done |
 
 ### `task_claim`
@@ -632,7 +632,7 @@ Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (ex
 { id: string; state: string; unblocked_parent?: string }
 ```
 
-Errors: `INVALID_TRANSITION`, `LEASE_HELD`, `INVALID_KIND`, `NOT_FOUND`.
+Errors: `INVALID_TRANSITION`, `LEASE_HELD`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
 ### `inbox`
 
