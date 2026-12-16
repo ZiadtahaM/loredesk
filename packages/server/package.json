@@ -1,0 +1,17 @@
+{
+  "name": "@loredesk/server",
+  "version": "0.0.0",
+  "description": "Hono app: REST, MCP over HTTP, static UI",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

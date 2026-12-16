@@ -1,0 +1,17 @@
+{
+  "name": "@loredesk/core",
+  "version": "0.0.0",
+  "description": "Domain logic, services, storage interface and contracts",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

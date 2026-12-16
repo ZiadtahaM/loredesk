@@ -1,0 +1,19 @@
+{
+  "name": "loredesk",
+  "version": "0.0.0",
+  "description": "The shared brain and task desk for your AI agents and your team.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}
