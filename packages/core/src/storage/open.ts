@@ -19,7 +19,7 @@ export async function openDatabase(options: OpenDatabaseOptions = {}): Promise<S
     // Node 22.13–22.15 ship node:sqlite without FTS5; say so instead of a bare SQL error.
     if (error instanceof Error && /no such module: fts5/.test(error.message)) {
       throw new Error(
-        `This Node.js build (${process.version}) has node:sqlite without FTS5. Use Node 22.16+ or 24+.`,
+        `This Node.js build (${process.version}) has node:sqlite without FTS5. Loredesk needs Node 22.16+ (or 24+).`,
         { cause: error },
       );
     }

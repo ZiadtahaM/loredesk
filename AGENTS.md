@@ -22,7 +22,7 @@ A tiny system of record for AI agents and humans: OKF knowledge concepts, projec
 
 ## Stack
 
-- TypeScript (strict), ESM only, Node **≥ 22.13**.
+- TypeScript (strict), ESM only, Node **≥ 22.16**.
 - Database: `node:sqlite` (`DatabaseSync`), FTS5 with BM25, trigram tokenizer available. Suppress Node's `ExperimentalWarning` for sqlite in the CLI entry point only.
 - HTTP: Hono (same app runs on Node and Cloudflare Workers).
 - MCP: `@modelcontextprotocol/sdk`, stdio and Streamable HTTP at `/mcp`.

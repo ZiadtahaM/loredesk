@@ -224,9 +224,15 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 
 ## Data model
 
-SQLite schema (also runs unchanged on Cloudflare D1).
+SQLite schema (also runs unchanged on Cloudflare D1). It is built by numbered SQL migrations in `packages/core/src/storage/migrations`; tables for sleep, access control and webhooks arrive with those features.
 
 ```sql
+-- Applied migrations ('001_init', '002_revision_storage', …), recorded on open
+CREATE TABLE schema_migrations (
+  id          TEXT PRIMARY KEY,
+  applied_at  TEXT NOT NULL
+);
+
 -- Who acts
 CREATE TABLE actors (
   id          TEXT PRIMARY KEY,                 -- 'agent:sales' | 'human:patryk'
@@ -271,10 +277,18 @@ CREATE TABLE concept_revisions (
   concept_id  TEXT NOT NULL,
   version     INTEGER NOT NULL,
   change_id   INTEGER NOT NULL REFERENCES changes(id),
-  snapshot    TEXT,                             -- JSON: frontmatter + body; NULL = tombstone
+  snapshot    TEXT,                             -- JSON frontmatter, incl. project/task fields; NULL = tombstone
+  body_hash   TEXT REFERENCES blobs(hash),      -- full body: version 1, every 10th version, repeated content
+  body_delta  BLOB,                             -- otherwise: compressed edit script against the previous version
   PRIMARY KEY (concept_id, version)
 );
 CREATE INDEX revisions_change ON concept_revisions(change_id);
+
+-- Content-addressed bodies: each distinct text is stored once, so history stays small
+CREATE TABLE blobs (
+  hash        TEXT PRIMARY KEY,                 -- sha256 of the uncompressed body
+  data        BLOB NOT NULL                     -- gzip
+);
 
 -- Named points in history
 CREATE TABLE tags (
@@ -320,13 +334,28 @@ CREATE TABLE sleeps (
   ended_at    TEXT
 );
 
--- Full-text search (BM25)
-CREATE VIRTUAL TABLE concepts_fts USING fts5(
-  id, title, description, tags, body,
-  content='concepts', content_rowid='rowid'
+-- Full-text search (BM25). Self-managed: ChangeService indexes text folded to ASCII
+-- ('ł' → 'l'), so both indexes are contentless and keyed by a stable search rowid
+CREATE TABLE concept_search (
+  rid         INTEGER PRIMARY KEY AUTOINCREMENT, -- rowid in both FTS tables
+  concept_id  TEXT NOT NULL UNIQUE
 );
 
--- Structured side of type: Project
+-- Whole words
+CREATE VIRTUAL TABLE concepts_fts USING fts5(
+  id, title, description, tags, body,
+  content='', contentless_delete=1,
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+-- Trigrams: partial words, inflections, typos. Fused with concepts_fts by RRF
+CREATE VIRTUAL TABLE concepts_fts_tri USING fts5(
+  id, title, description, tags, body,
+  content='', contentless_delete=1,
+  tokenize='trigram remove_diacritics 1'
+);
+
+-- Structured side of type: Project. Like tasks, derived from the latest revision
 CREATE TABLE projects (
   concept_id  TEXT PRIMARY KEY REFERENCES concepts(id) ON DELETE CASCADE,
   state       TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','done','archived')),
