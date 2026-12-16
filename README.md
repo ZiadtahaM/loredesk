@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="docs/logo.png" width="64" height="64" alt="Loredesk">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/loredesk-icon-indigo.svg">
+  <img src="docs/loredesk-icon-animated.svg" width="64" height="64" alt="Loredesk">
+</picture>
 
 # Loredesk
 

@@ -1,24 +1,73 @@
-export function LoredeskLogo({ size = 28 }: { size?: number }) {
+export function LoredeskLogo({
+  size = 28,
+  variant = "ink",
+}: {
+  size?: number;
+  variant?: "ink" | "indigo";
+}) {
+  const tileFill = variant === "indigo" ? "#5B5BD6" : "#16161D";
+  const trailStroke = variant === "indigo" ? "#FFFFFF" : "#A9A8FF";
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 64 64"
+      viewBox="0 0 48 48"
       width={size}
       height={size}
       role="img"
       aria-label="Loredesk"
       style={{ flexShrink: 0, display: "block" }}
     >
-      <rect x="2" y="2" width="60" height="60" rx="14" fill="#4338ca" />
+      <rect width="48" height="48" rx="12" fill={tileFill} />
       <path
-        d="M22 16 V42 Q22 48 28 48 H40"
+        d="M19.0 35.0 Q30 34 38 24"
         fill="none"
-        stroke="#ffffff"
-        stroke-width="7"
-        stroke-linecap="round"
-        stroke-linejoin="round"
+        stroke={trailStroke}
+        strokeOpacity="0.45"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        transform="rotate(0.0 19.0 35.0)"
       />
-      <circle cx="43" cy="19" r="6" fill="#f2b36b" />
+      <path
+        d="M19.0 35.0 Q29.5 31.5 38 20"
+        fill="none"
+        stroke={trailStroke}
+        strokeOpacity="0.65"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        transform="rotate(0.0 19.0 35.0)"
+      />
+      <path
+        d="M19.0 35.0 Q29 29 37.5 16"
+        fill="none"
+        stroke={trailStroke}
+        strokeOpacity="0.85"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+        transform="rotate(0.0 19.0 35.0)"
+      />
+      <path
+        d="M19.0 35.0 Q14.5 29.5 11.5 23.5"
+        fill="none"
+        stroke={trailStroke}
+        strokeOpacity="0.7"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        transform="rotate(0.0 19.0 35.0)"
+      />
+      <path
+        d="M19.0 35.0 Q12.5 31 10 25.5"
+        fill="none"
+        stroke="#FFFFFF"
+        strokeWidth="3.6"
+        strokeLinecap="round"
+      />
+      <path
+        d="M19.0 35.0 Q28 26.5 36.5 12.5"
+        fill="none"
+        stroke="#FFFFFF"
+        strokeWidth="3.6"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
