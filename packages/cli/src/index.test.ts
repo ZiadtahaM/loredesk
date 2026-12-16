@@ -88,7 +88,7 @@ describe("loredesk CLI", () => {
     expect(overridden.config.agentWrites).toBe("published");
   });
 
-  it("formats startup banner with auth mode and non-loopback warning", () => {
+  it("formats startup banner with auth mode, local proxy warning, and unspecified bind host guidance", () => {
     const localBanner = formatStartupBanner({
       url: "http://127.0.0.1:4747",
       host: "127.0.0.1",
@@ -99,23 +99,58 @@ describe("loredesk CLI", () => {
     });
     expect(localBanner).toContain("/tmp/lore.db (created)");
     expect(localBanner).toContain("Auth:     local");
+    expect(localBanner).toContain("Warning:");
+    expect(localBanner).toContain("reverse proxy or tunnel");
+    expect(localBanner).toContain("--require-token");
     expect(localBanner).toContain(
       "claude mcp add loredesk -- npx -y loredesk mcp --as agent:assistant",
     );
-    expect(localBanner).not.toContain("Warning:");
 
-    const remoteBanner = formatStartupBanner({
+    const anyIpv4Banner = formatStartupBanner({
       url: "http://0.0.0.0:4747",
       host: "0.0.0.0",
       dbPath: "/tmp/lore.db",
       firstRun: false,
       agentWrites: "published",
       authMode: "token",
+      lanAddresses: ["192.168.1.50"],
     });
-    expect(remoteBanner).toContain("Auth:     token");
-    expect(remoteBanner).toContain("Warning:");
-    expect(remoteBanner).toContain("non-loopback");
-    expect(remoteBanner).toContain("loredesk connect agent:assistant --url http://0.0.0.0:4747");
+    expect(anyIpv4Banner).toContain("Auth:     token");
+    expect(anyIpv4Banner).toContain("Warning:");
+    expect(anyIpv4Banner).toContain("non-loopback");
+    expect(anyIpv4Banner).not.toContain("--url http://0.0.0.0");
+    expect(anyIpv4Banner).toContain(
+      "loredesk connect agent:assistant --url http://<desk-host>:4747",
+    );
+    expect(anyIpv4Banner).toContain("Substitute <desk-host>");
+    expect(anyIpv4Banner).toContain("192.168.1.50");
+
+    const anyIpv6Banner = formatStartupBanner({
+      url: "http://[::]:4747",
+      host: "::",
+      dbPath: "/tmp/lore.db",
+      firstRun: false,
+      agentWrites: "published",
+      authMode: "token",
+      lanAddresses: [],
+    });
+    expect(anyIpv6Banner).not.toContain("--url http://[::]");
+    expect(anyIpv6Banner).toContain(
+      "loredesk connect agent:assistant --url http://<desk-host>:4747",
+    );
+    expect(anyIpv6Banner).toContain("Substitute <desk-host>");
+
+    const concreteRemoteBanner = formatStartupBanner({
+      url: "http://192.168.1.50:4747",
+      host: "192.168.1.50",
+      dbPath: "/tmp/lore.db",
+      firstRun: false,
+      agentWrites: "published",
+      authMode: "token",
+    });
+    expect(concreteRemoteBanner).toContain(
+      "loredesk connect agent:assistant --url http://192.168.1.50:4747",
+    );
   });
 
   it("runs import, actor add, tasks --mine, history, diff, tag, revert, and export", async () => {
@@ -263,10 +298,21 @@ describe("loredesk CLI", () => {
     expect(stdout).toContain("claude mcp add loredesk -- npx -y loredesk mcp --as agent:assistant");
   });
 
-  it("fails cleanly when mcp is missing --as", async () => {
+  it("fails cleanly when mcp is missing --as or --require-token has no token", async () => {
     const res = await captureCli(["mcp"], { env: {} });
     expect(res.code).toBe(1);
     expect(res.stderr).toContain("--as");
+
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-mcp-req-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    const reqTokenRes = await captureCli(
+      ["mcp", "--require-token", "--as", "agent:x", "--db", dbPath],
+      { env: {} },
+    );
+    expect(reqTokenRes.code).toBe(1);
+    expect(reqTokenRes.stderr).toContain("requires an actor token");
   });
 
   it("includes connect and --require-token in CLI help", () => {
@@ -492,5 +538,22 @@ describe("loredesk CLI", () => {
     });
     expect(newRes.status).toBe(200);
     expect((await newRes.json()) as { actor: string }).toMatchObject({ actor: "agent:sales" });
+
+    // 4. connect --url with unspecified bind host (0.0.0.0 or ::) warns on stderr
+    const warnIpv4 = await captureCli(
+      ["connect", "agent:sales", "--url", "http://0.0.0.0:4747", "--db", dbPath],
+      { env: {} },
+    );
+    expect(warnIpv4.code).toBe(0);
+    expect(warnIpv4.stderr).toContain("0.0.0.0");
+    expect(warnIpv4.stderr).toMatch(/warning:/i);
+
+    const warnIpv6 = await captureCli(
+      ["connect", "agent:sales", "--url", "http://[::]:4747", "--db", dbPath],
+      { env: {} },
+    );
+    expect(warnIpv6.code).toBe(0);
+    expect(warnIpv6.stderr).toContain("::");
+    expect(warnIpv6.stderr).toMatch(/warning:/i);
   });
 });

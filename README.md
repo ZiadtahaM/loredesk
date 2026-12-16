@@ -53,6 +53,8 @@ npx loredesk connect agent:assistant                              # local stdio
 npx loredesk connect agent:assistant --url https://desk.example.com  # network / token auth
 ```
 
+Local loopback mode requires no login for tools on your machine. If you expose Loredesk through a reverse proxy, tunnel, or non-loopback host, start it with `--require-token` (or `--host`) and connect agents with `loredesk connect <actor> --url <public url>`.
+
 Then just talk to your agent:
 
 > "Read what we know about our pricing, draft a quote for ACME, and ask Patryk to approve the discount."

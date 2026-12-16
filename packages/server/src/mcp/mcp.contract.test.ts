@@ -7,6 +7,7 @@ import {
   ErrorEnvelopeSchema,
   generateMcpTools,
   openDatabase,
+  openDesk,
   TOOL_CONTRACTS,
   type ToolName,
   type ToolOutput,
@@ -16,6 +17,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { ACTOR_HEADER } from "../actor.js";
+import { discoveryFilePath } from "../discovery.js";
 import { startNodeServer } from "../node-server.js";
 import { createMcpServer } from "./server.js";
 import { startStdioMcp } from "./stdio.js";
@@ -632,5 +634,191 @@ describe("MCP contract tests", () => {
     });
     const read1 = await callOk(c1, "read", { ids: ["shared/from-proxy"] });
     expect(read1.concepts[0]?.author).toBe("agent:second");
+  });
+
+  it("blocks cross-origin, cross-site, and proxy-header POST requests on /mcp in local mode", async () => {
+    const running = await startNodeServer({ dbPath: ":memory:", port: 0, writeDiscovery: false });
+    cleanups.push(() => running.close());
+
+    const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+
+    // Foreign Origin -> 403 FORBIDDEN
+    const foreignOrigin = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://evil.example",
+      },
+      body: payload,
+    });
+    expect(foreignOrigin.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await foreignOrigin.json()).error.code).toBe("FORBIDDEN");
+    expect(foreignOrigin.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Origin: null -> 403 FORBIDDEN
+    const nullOrigin = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "null",
+      },
+      body: payload,
+    });
+    expect(nullOrigin.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await nullOrigin.json()).error.code).toBe("FORBIDDEN");
+
+    // Sec-Fetch-Site: cross-site -> 403 FORBIDDEN
+    const crossSite = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "sec-fetch-site": "cross-site",
+      },
+      body: payload,
+    });
+    expect(crossSite.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await crossSite.json()).error.code).toBe("FORBIDDEN");
+
+    // X-Forwarded-For -> 403 FORBIDDEN mentioning --require-token
+    const proxied = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.10",
+      },
+      body: payload,
+    });
+    expect(proxied.status).toBe(403);
+    const proxiedErr = ErrorEnvelopeSchema.parse(await proxied.json());
+    expect(proxiedErr.error.code).toBe("FORBIDDEN");
+    expect(proxiedErr.error.message).toContain("--require-token");
+  });
+
+  it("enforces requireToken and resolves --token in embedded and proxy stdio modes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-stdio-token-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    // Pre-create an actor with a token in the DB
+    const setupDesk = await openDesk({ path: dbPath });
+    let goodToken: string;
+    try {
+      const issued = await setupDesk.actors.issueToken("agent:token-owner");
+      goodToken = issued.token ?? "";
+      expect(goodToken).toMatch(/^ld_/);
+    } finally {
+      await setupDesk.close();
+    }
+
+    // 1. Embedded stdio with requireToken and no token fails (no fallback to --as)
+    const [, s1] = InMemoryTransport.createLinkedPair();
+    await expect(
+      startStdioMcp({
+        dbPath,
+        actor: "agent:token-owner",
+        requireToken: true,
+        transport: s1,
+      }),
+    ).rejects.toThrow(/requires an actor token/i);
+
+    // 2. Embedded stdio with bad token fails cleanly, does not leak token, and closes embedded server
+    const [, s2] = InMemoryTransport.createLinkedPair();
+    const badToken = "ld_bad_embedded_secret_999";
+    let badErr: Error | undefined;
+    try {
+      await startStdioMcp({
+        dbPath,
+        token: badToken,
+        requireToken: true,
+        transport: s2,
+      });
+    } catch (error) {
+      badErr = error as Error;
+    }
+    expect(badErr).toBeInstanceOf(Error);
+    expect(badErr?.message).toMatch(/401|Unauthorized/i);
+    expect(badErr?.message).not.toContain(badToken);
+
+    // Discovery file must have been cleaned up when embedded server closed on failure
+    const sidecar = discoveryFilePath(dbPath);
+    if (sidecar) {
+      const { existsSync } = await import("node:fs");
+      expect(existsSync(sidecar)).toBe(false);
+    }
+
+    // 3. Embedded stdio with good token and mismatching --as fails and closes embedded server
+    const [, s3] = InMemoryTransport.createLinkedPair();
+    await expect(
+      startStdioMcp({
+        dbPath,
+        actor: "agent:someone-else",
+        token: goodToken,
+        requireToken: true,
+        transport: s3,
+      }),
+    ).rejects.toThrow(/does not match|mismatch/i);
+
+    // 4. Embedded stdio with good token and requireToken succeeds as token's actor and exposes token auth in health
+    const [c4, s4] = InMemoryTransport.createLinkedPair();
+    const handle = await startStdioMcp({
+      dbPath,
+      token: goodToken,
+      requireToken: true,
+      transport: s4,
+    });
+    cleanups.push(() => handle.close());
+    expect(handle.mode).toBe("embedded");
+
+    const client = new Client({ name: "embedded-token-client", version: "0.1.0" });
+    await client.connect(c4);
+    cleanups.push(() => client.close());
+    const orient = await callOk(client, "orient", {});
+    expect(orient.actor).toBe("agent:token-owner");
+
+    // Embedded HTTP server reports auth: "token" in /api/v1/health and rejects unauthenticated requests
+    const healthRes = await fetch(`${handle.serverUrl}/api/v1/health`);
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toMatchObject({ ok: true, auth: "token" });
+
+    const unauthRes = await fetch(`${handle.serverUrl}/api/v1/orient`);
+    expect(unauthRes.status).toBe(401);
+
+    await client.close();
+    await handle.close();
+
+    // 4b. Embedded stdio with good token (without requireToken) + matching --as succeeds as token's actor
+    const [c4b, s4b] = InMemoryTransport.createLinkedPair();
+    const handle4b = await startStdioMcp({
+      dbPath,
+      actor: "agent:token-owner",
+      token: goodToken,
+      transport: s4b,
+    });
+    cleanups.push(() => handle4b.close());
+    expect(handle4b.mode).toBe("embedded");
+    const client4b = new Client({ name: "embedded-token-local-client", version: "0.1.0" });
+    await client4b.connect(c4b);
+    cleanups.push(() => client4b.close());
+    expect((await callOk(client4b, "orient", {})).actor).toBe("agent:token-owner");
+    await client4b.close();
+    await handle4b.close();
+
+    // 5. Proxy mode with requireToken against a local-mode server without token also fails
+    const localServer = await startNodeServer({
+      dbPath: ":memory:",
+      host: "127.0.0.1",
+      port: 0,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => localServer.close());
+    const [, s5] = InMemoryTransport.createLinkedPair();
+    await expect(
+      startStdioMcp({
+        url: localServer.url,
+        actor: "agent:local",
+        requireToken: true,
+        transport: s5,
+      }),
+    ).rejects.toThrow(/requires an actor token/i);
   });
 });

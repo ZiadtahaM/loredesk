@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { type AuthMode, DEFAULT_LOCAL_ACTOR } from "./actor.js";
 import { handleMcpHttpRequest } from "./mcp/http.js";
 import { registerRestRoutes } from "./rest/routes.js";
+import { registerSecurityMiddleware } from "./security.js";
 import { registerStaticUi } from "./static-ui.js";
 
 export interface CreateAppOptions {
@@ -25,6 +26,8 @@ export function createApp(options: CreateAppOptions): Hono {
   const dbLabel = options.dbPath ?? ":memory:";
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
+
+  registerSecurityMiddleware(app, authMode);
 
   app.get("/api/v1/health", (c) =>
     c.json({

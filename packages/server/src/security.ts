@@ -1,0 +1,183 @@
+import type { Context, Hono, Next } from "hono";
+import { type AuthMode, isLoopbackHost } from "./actor.js";
+
+/** Reverse-proxy / tunnel forwarding headers rejected in local (tokenless) mode. */
+export const PROXY_HEADERS = [
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-real-ip",
+  "cf-connecting-ip",
+] as const;
+
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const JSON_SUFFIX_RE = /^[a-z0-9!#$&^_.-]+\/[a-z0-9!#$&^_.-]+\+json$/;
+
+function forbiddenResponse(c: Context, message: string): Response {
+  return c.json(
+    {
+      error: {
+        code: "FORBIDDEN",
+        message,
+      },
+    },
+    403,
+  );
+}
+
+/**
+ * Extracts and validates the hostname from an HTTP `Host` header value.
+ * Returns `null` for empty, malformed, or multi-value headers.
+ */
+export function parseHostHeaderHostname(rawHost: string): string | null {
+  const trimmed = rawHost.trim();
+  if (trimmed === "" || /[\s@/?#\\,]/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username !== "" || parsed.password !== "" || parsed.pathname !== "/") {
+      return null;
+    }
+    return parsed.hostname;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns true only when `rawOrigin` is a well-formed `http://` or `https://`
+ * origin whose hostname is a loopback address (`localhost`, `127.0.0.0/8`, `[::1]`).
+ * `Origin: null` and malformed origins return false.
+ */
+export function isLoopbackOrigin(rawOrigin: string): boolean {
+  const trimmed = rawOrigin.trim();
+  if (trimmed === "" || trimmed.toLowerCase() === "null") {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  return isLoopbackHost(parsed.hostname);
+}
+
+/** Returns true for `application/json` and `+json` structured media types. */
+export function isJsonContentType(rawContentType: string | null): boolean {
+  if (rawContentType === null) return false;
+  const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "application/json" || JSON_SUFFIX_RE.test(mediaType);
+}
+
+async function requestCarriesBody(request: Request): Promise<boolean> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const trimmed = contentLength.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return Number(trimmed) > 0;
+    }
+    return true;
+  }
+  const transferEncoding = request.headers.get("transfer-encoding");
+  if (transferEncoding !== null && transferEncoding.trim() !== "") {
+    return true;
+  }
+  if (request.body === null) {
+    return false;
+  }
+  const bytes = await request.clone().arrayBuffer();
+  return bytes.byteLength > 0;
+}
+
+/**
+ * Registers HTTP hardening middleware:
+ * - In `local` mode (all routes): rejects non-loopback `Host` headers (DNS rebinding)
+ *   and reverse-proxy / tunnel forwarding headers.
+ * - In `local` mode (`/api/v1/*`, `/mcp`): rejects cross-origin / cross-site unsafe
+ *   methods (CSRF via `Origin` and `Sec-Fetch-Site`).
+ * - In both modes (`/api/v1/*`): requires JSON `Content-Type` (`application/json` or
+ *   `+json`) on unsafe methods carrying a body (HTTP 415).
+ */
+export function registerSecurityMiddleware(app: Hono, authMode: AuthMode): void {
+  if (authMode === "local") {
+    app.use("*", async (c, next) => {
+      // 1. Host header check (DNS rebinding protection).
+      // Use explicit Host header when present; fall back to request URL host for in-process Hono tests.
+      const rawHost = c.req.raw.headers.get("host");
+      let hostname: string | null;
+      if (rawHost !== null) {
+        hostname = parseHostHeaderHostname(rawHost);
+      } else {
+        try {
+          hostname = new URL(c.req.raw.url).hostname;
+        } catch {
+          hostname = null;
+        }
+      }
+      if (hostname === null || !isLoopbackHost(hostname)) {
+        return forbiddenResponse(
+          c,
+          "Rejected non-loopback Host header in local mode. Local mode only accepts loopback Host headers (localhost, 127.0.0.0/8, [::1]).",
+        );
+      }
+
+      // 2. Reverse proxy / tunnel header check.
+      for (const header of PROXY_HEADERS) {
+        if (c.req.raw.headers.has(header)) {
+          return forbiddenResponse(
+            c,
+            `Proxy header '${header}' is not allowed in local mode. Restart Loredesk with --require-token (or LOREDESK_REQUIRE_TOKEN=1) and connect agents with 'loredesk connect <actor> --url <public url>'.`,
+          );
+        }
+      }
+
+      await next();
+    });
+
+    // 3. CSRF guard for unsafe methods on REST and MCP endpoints.
+    const csrfGuard = async (c: Context, next: Next) => {
+      if (UNSAFE_METHODS.has(c.req.method.toUpperCase())) {
+        const origin = c.req.raw.headers.get("origin");
+        if (origin !== null && !isLoopbackOrigin(origin)) {
+          return forbiddenResponse(c, "Cross-origin unsafe request rejected in local mode.");
+        }
+        const secFetchSite = c.req.raw.headers.get("sec-fetch-site");
+        if (secFetchSite !== null && secFetchSite.trim().toLowerCase() === "cross-site") {
+          return forbiddenResponse(c, "Cross-site unsafe request rejected in local mode.");
+        }
+      }
+      await next();
+    };
+    app.use("/api/v1/*", csrfGuard);
+    app.use("/mcp", csrfGuard);
+  }
+
+  // 4. Require JSON Content-Type on REST writes carrying a body (runs after CSRF guard so
+  //    foreign Origin + text/plain returns 403 rather than 415).
+  app.use("/api/v1/*", async (c, next) => {
+    if (UNSAFE_METHODS.has(c.req.method.toUpperCase())) {
+      const contentType = c.req.raw.headers.get("content-type");
+      if (!isJsonContentType(contentType)) {
+        const hasExplicitContentType = contentType !== null && contentType.trim() !== "";
+        if (hasExplicitContentType || (await requestCarriesBody(c.req.raw))) {
+          return c.json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message:
+                  "Unsupported Media Type: REST write requests with a body must use Content-Type: application/json",
+              },
+            },
+            415,
+          );
+        }
+      }
+    }
+    await next();
+  });
+}

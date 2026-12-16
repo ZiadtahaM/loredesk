@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { networkInterfaces } from "node:os";
 import { resolve } from "node:path";
 import {
   exportBundle,
@@ -11,6 +12,7 @@ import {
   type AuthMode,
   DEFAULT_LOCAL_ACTOR,
   isLoopbackHost,
+  isUnspecifiedHost,
   startNodeServer,
   startStdioMcp,
 } from "@loredesk/server";
@@ -64,13 +66,35 @@ export function formatHelp(): string {
     "  --as <actor>                  Actor id, e.g. agent:assistant or human:patryk (LOREDESK_AS)",
     "  --agent-writes <mode>         draft | published (LOREDESK_AGENT_WRITES, default published)",
     "  --url <url>                   Base server URL for `connect` or `mcp` proxy (LOREDESK_URL)",
-    "  --token <token>               Bearer token for `mcp` proxy (LOREDESK_TOKEN)",
+    "  --token <token>               Bearer token for `mcp` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
     "  --json                        Output machine-readable JSON",
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
     "",
   ].join("\n");
+}
+
+function tryParseUrl(rawUrl: string): URL | undefined {
+  try {
+    return new URL(rawUrl);
+  } catch {
+    return undefined;
+  }
+}
+
+function listNonInternalIpv4Addresses(): string[] {
+  const interfaces = networkInterfaces();
+  const addresses: string[] = [];
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.family === "IPv4" && !entry.internal && !addresses.includes(entry.address)) {
+        addresses.push(entry.address);
+      }
+    }
+  }
+  return addresses;
 }
 
 export function formatStartupBanner(options: {
@@ -80,9 +104,13 @@ export function formatStartupBanner(options: {
   firstRun: boolean;
   agentWrites: string;
   authMode?: AuthMode;
+  /** Optional override for non-internal IPv4 example addresses shown for unspecified bind hosts. */
+  lanAddresses?: readonly string[];
 }): string {
   const dbStatus = options.firstRun ? "created" : "opened";
   const authMode: AuthMode = options.authMode ?? "local";
+  const parsedUrl = tryParseUrl(options.url);
+  const effectiveHost = options.host ?? parsedUrl?.hostname;
   const authLine =
     authMode === "token"
       ? "  Auth:     token (Bearer token required)"
@@ -98,20 +126,41 @@ export function formatStartupBanner(options: {
   if (options.agentWrites === "draft") {
     lines.push("  Policy:   agents write drafts only (--agent-writes draft)");
   }
-  if (options.host !== undefined && !isLoopbackHost(options.host)) {
+  if (authMode === "local") {
+    lines.push(
+      "  Warning:  local mode trusts every process on this machine; if you expose this port through a reverse proxy or tunnel, restart with --require-token.",
+    );
+  } else if (options.host !== undefined && !isLoopbackHost(options.host)) {
     lines.push(
       `  Warning:  binding to non-loopback host (${options.host}); token auth is enforced. Put TLS in front before exposing to untrusted networks.`,
     );
   }
   if (authMode === "token") {
-    lines.push(
-      "",
-      "Connect an agent:",
-      `  loredesk connect agent:assistant --url ${options.url}`,
-      "",
-      "Press Ctrl+C to stop.",
-      "",
-    );
+    if (effectiveHost !== undefined && isUnspecifiedHost(effectiveHost)) {
+      const protocol = parsedUrl?.protocol ?? "http:";
+      const portSuffix = parsedUrl?.port ? `:${parsedUrl.port}` : "";
+      const placeholderUrl = `${protocol}//<desk-host>${portSuffix}`;
+      const examples = (options.lanAddresses ?? listNonInternalIpv4Addresses()).slice(0, 3);
+      const exampleSuffix = examples.length > 0 ? ` (e.g. ${examples.join(", ")})` : "";
+      lines.push(
+        "",
+        "Connect an agent:",
+        `  loredesk connect agent:assistant --url ${placeholderUrl}`,
+        `  Substitute <desk-host> with the hostname or IP address clients reach${exampleSuffix}.`,
+        "",
+        "Press Ctrl+C to stop.",
+        "",
+      );
+    } else {
+      lines.push(
+        "",
+        "Connect an agent:",
+        `  loredesk connect agent:assistant --url ${options.url}`,
+        "",
+        "Press Ctrl+C to stop.",
+        "",
+      );
+    }
   } else {
     lines.push(
       "",
@@ -203,7 +252,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
 }
 
 async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
-  if (!config.actor && config.url === undefined) {
+  if (!config.actor && !config.token && !config.requireToken && config.url === undefined) {
     throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
   }
   const handle = await startStdioMcp({
@@ -213,6 +262,7 @@ async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
     agentWrites: config.agentWrites,
     ...(config.url !== undefined ? { url: config.url } : {}),
     ...(config.token !== undefined ? { token: config.token } : {}),
+    ...(config.requireToken ? { requireToken: true } : {}),
   });
 
   try {
@@ -297,6 +347,12 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         }
 
         const baseUrl = normalizeBaseUrl(config.url);
+        const parsedBaseUrl = new URL(baseUrl);
+        if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
+          io.stderr(
+            `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
+          );
+        }
         await runWithDesk(config, async (desk) => {
           const issued = await desk.actors.issueToken(actorId, {
             rotate: flags.rotate,

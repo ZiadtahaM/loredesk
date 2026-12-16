@@ -125,7 +125,7 @@ export async function createMcpProxyServer(options: McpProxyOptions): Promise<Mc
 }
 
 export interface StartStdioMcpOptions {
-  /** Actor id (required in local mode without a bearer token; optional when proxying with `--token`). */
+  /** Actor id (required in local mode without a bearer token; optional when using `--token`). */
   actor?: string;
   dbPath?: string;
   /** Explicit server URL; when set, always proxies and never opens SQLite. */
@@ -133,6 +133,8 @@ export interface StartStdioMcpOptions {
   /** Default HTTP port to probe for an already-running server (default 4747). */
   port?: number;
   token?: string;
+  /** Require Bearer token auth (fails without a token; embedded HTTP server runs in token mode). */
+  requireToken?: boolean;
   agentWrites?: AgentWriteMode;
   clock?: Clock;
   /** Override transport (for in-memory tests). Defaults to StdioServerTransport. */
@@ -149,10 +151,11 @@ export interface StdioMcpHandle {
  * Starts Loredesk MCP over stdio using single-writer discovery:
  * - If a server is already running for this database (or `--url` is given),
  *   proxies to it over HTTP without opening SQLite.
- * - If the target server requires token auth and no token was given, fails immediately
- *   with an actionable message instead of relying on `X-Loredesk-Actor`.
+ * - If the target server requires token auth (or `requireToken` is set) and no token was given,
+ *   fails immediately with an actionable message instead of relying on `X-Loredesk-Actor`.
  * - Otherwise starts an embedded local HTTP server on 127.0.0.1:0 so subsequent
  *   `loredesk mcp` processes proxy to it instead of contending on the SQLite lock.
+ *   When a token is provided, resolves the actor from the token (and fails if `--as` disagrees).
  */
 export async function startStdioMcp(options: StartStdioMcpOptions): Promise<StdioMcpHandle> {
   const token = options.token?.trim() || undefined;
@@ -160,6 +163,7 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
     options.actor !== undefined && options.actor.trim() !== ""
       ? parseActorId(options.actor).id
       : undefined;
+  const requireToken = options.requireToken ?? false;
   const dbPath = options.dbPath ?? "./lore.db";
   const transport = options.transport ?? new StdioServerTransport();
 
@@ -173,7 +177,7 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
   }
 
   if (running !== undefined) {
-    if (running.auth === "token" && token === undefined) {
+    if ((running.auth === "token" || requireToken) && token === undefined) {
       throw tokenRequiredError(running.url, actor);
     }
     if (token === undefined && actor === undefined) {
@@ -192,7 +196,11 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
     };
   }
 
-  if (actor === undefined) {
+  const localHintUrl = `http://127.0.0.1:${options.port ?? 4747}`;
+  if (requireToken && token === undefined) {
+    throw tokenRequiredError(localHintUrl, actor);
+  }
+  if (token === undefined && actor === undefined) {
     throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
   }
 
@@ -200,12 +208,33 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
     dbPath,
     host: "127.0.0.1",
     port: 0,
+    ...(requireToken ? { requireToken: true } : {}),
     ...(options.agentWrites !== undefined ? { agentWrites: options.agentWrites } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
   });
 
-  const server = createMcpServer({ desk: embedded.desk, actor });
+  let effectiveActor: string;
+  let server: ReturnType<typeof createMcpServer>;
   try {
+    if (token !== undefined) {
+      const resolvedActor = await embedded.desk.actors.resolveToken(token);
+      if (!resolvedActor) {
+        throw invalidTokenError(localHintUrl, actor);
+      }
+      if (actor !== undefined && actor !== resolvedActor) {
+        throw new Error(
+          `Actor mismatch: --as '${actor}' does not match the provided token's actor '${resolvedActor}'. Omit --as or pass a token for '${actor}'.`,
+        );
+      }
+      effectiveActor = resolvedActor;
+    } else {
+      if (actor === undefined) {
+        throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
+      }
+      effectiveActor = actor;
+    }
+
+    server = createMcpServer({ desk: embedded.desk, actor: effectiveActor });
     await server.connect(transport);
   } catch (error) {
     await embedded.close();

@@ -142,11 +142,16 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
   1. `Authorization: Bearer <token>` — always wins (even if `X-Loredesk-Actor` is also sent).
   2. `X-Loredesk-Actor: <actor>` — sets the actor for local scripts and stdio proxying.
   3. Default `human:local` — keeps `curl` and the local web UI working without headers.
+  - **Local-mode browser & proxy hardening** (protects loopback desks from CSRF, DNS rebinding, and accidental exposure behind a reverse proxy or tunnel without requiring UI login):
+    - Every request (API, `/mcp`, and static UI) must carry a loopback `Host` header (`localhost`, `127.0.0.0/8`, `[::1]`); foreign or empty `Host` headers fail with `403 FORBIDDEN`.
+    - Any request carrying reverse-proxy / tunnel headers (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `CF-Connecting-IP`) fails with `403 FORBIDDEN`, instructing the operator to restart with `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` and connect agents with `loredesk connect <actor> --url <public url>`.
+    - Unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) on `/api/v1/*` and `/mcp` with a non-loopback `Origin` (including `Origin: null`) or `Sec-Fetch-Site: cross-site` fail with `403 FORBIDDEN`. Requests with no `Origin` (curl, local scripts, stdio proxy) and loopback origins (built UI, Vite dev `localhost:5173`) remain allowed. The server never sends permissive CORS headers.
+    - REST writes (`/api/v1/*`) carrying a body require `Content-Type: application/json` (or `+json`), otherwise HTTP `415` (`INVALID_INPUT`).
 - **`token` (shared / network):** active **automatically** whenever the server binds to a non-loopback host (e.g. `0.0.0.0`, LAN IP) or explicitly on loopback via `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` (for example behind a reverse proxy or tunnel).
   - A valid `Authorization: Bearer <token>` is required on all `/api/v1/*` data routes and `/mcp`.
   - `X-Loredesk-Actor` is ignored (never sets identity, never causes an error on its own) and requests never fall back to `human:local`.
-  - Missing, malformed, or invalid/revoked tokens fail with HTTP `401` and `{ "error": { "code": "UNAUTHORIZED", "message": "..." } }`. (In `local` mode, malformed or invalid Bearer tokens also fail with `401 UNAUTHORIZED`; `403 FORBIDDEN` is reserved for authenticated authorization denials such as publishing in draft-only mode.)
-  - `GET /api/v1/health` stays public in both modes and reports `{ ok: true, db, auth: "local" | "token" }` so clients can detect auth requirements without exposing desk data. Static web UI assets (`/`, `/assets/*`, SPA fallback) remain public while all `/api/v1/*` data routes require a token. **Limitation (v0.1):** the built-in web UI does not yet prompt for or send a Bearer token, so browser data requests return `401` in `token` mode; default local loopback mode is unaffected.
+  - Missing, malformed, or invalid/revoked tokens fail with HTTP `401` and `{ "error": { "code": "UNAUTHORIZED", "message": "..." } }`. (In `local` mode, malformed or invalid Bearer tokens also fail with `401 UNAUTHORIZED`; `403 FORBIDDEN` is used for authenticated authorization denials such as publishing in draft-only mode and for local-mode HTTP security rejections.)
+  - `GET /api/v1/health` stays public in both modes and reports `{ ok: true, db, auth: "local" | "token" }` so clients can detect auth requirements without exposing desk data. Static web UI assets (`/`, `/assets/*`, SPA fallback) remain public while all `/api/v1/*` data routes require a token. **Limitation (v0.1):** the built-in web UI does not yet prompt for or send a Bearer token, so browser data requests return `401` in `token` mode; default local loopback mode is unaffected. Foreign `Host` and reverse-proxy headers are allowed in `token` mode so desks work behind reverse proxies and custom domains.
 
 #### External agent connect contract (OSS & Cloud)
 
@@ -158,8 +163,10 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
   - Codex (`~/.codex/config.toml`): `[mcp_servers.loredesk]` with `url = "<base>/mcp"` and `bearer_token_env_var = "LOREDESK_TOKEN"`
   - Cursor (`mcp.json`): `mcpServers.loredesk` with `url` and `headers.Authorization: "Bearer ${env:LOREDESK_TOKEN}"`
   - Custom runtime: `LOREDESK_URL`, `LOREDESK_TOKEN`, REST `curl` against `/api/v1/orient`, Streamable HTTP at `<base>/mcp`, and stdio proxy `npx -y loredesk mcp --url <base> --token $LOREDESK_TOKEN`.
-- Tokens are shown only once at creation. Re-running `loredesk connect <actor> --url <base>` for an actor that already has a token does **not** rotate it; pass `--rotate` to invalidate the old token and issue a new one. Pass `--json` for machine-readable output (`actor`, `mode`, `url`, `mcpUrl`, `token`, `tokenIssued`, `snippets`).
-- **Stdio proxy (`loredesk mcp --url <base>`):** sends `Authorization: Bearer` from `--token` / `LOREDESK_TOKEN` (`--as` is optional when a token is provided). When targeting a `token`-mode server without a token, it fails immediately with an actionable error instead of falling back to `X-Loredesk-Actor`. Local stdio (`loredesk mcp --as <actor>`, no `--url`) works directly against the local desk unchanged.
+- Tokens are shown only once at creation. Re-running `loredesk connect <actor> --url <base>` for an actor that already has a token does **not** rotate it; pass `--rotate` to invalidate the old token and issue a new one. Pass `--json` for machine-readable output (`actor`, `mode`, `url`, `mcpUrl`, `token`, `tokenIssued`, `snippets`). Passing an unspecified bind address (`0.0.0.0`, `::`) to `connect --url` emits a warning on stderr; likewise, binding `loredesk serve` to an unspecified host prints `http://<desk-host>:<port>` in the startup banner rather than `0.0.0.0` / `[::]`.
+- **Stdio (`loredesk mcp`):**
+  - **Proxy mode** (`--url <base>` or auto-discovered running server): sends `Authorization: Bearer` from `--token` / `LOREDESK_TOKEN` (`--as` is optional when a token is provided). When targeting a `token`-mode server (or when `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` is set) without a token, it fails immediately with an actionable error instead of falling back to `X-Loredesk-Actor`.
+  - **Embedded mode** (no running server found): if `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` is set, starts the embedded HTTP server in `token` mode and fails startup if no token is provided (no fallback to `--as`). Whenever `--token` / `LOREDESK_TOKEN` is provided in embedded mode, it is validated against the database: unknown/revoked tokens fail startup (closing the embedded server), valid tokens set the MCP actor, and a conflicting `--as` fails startup. Without `--require-token` and without `--token`, `loredesk mcp --as <actor>` runs directly against the local desk unchanged.
 - **OSS and Cloud share this exact contract:** Loredesk Cloud (v0.3) will issue and rotate actor tokens from its dashboard and API, while clients connect with the identical `<base>/mcp` + `Authorization: Bearer <token>` shape.
 
 ### Concept status
@@ -776,7 +783,8 @@ Webhooks receive `POST { seq, at, kind, actor, concept_id, payload }` with heade
 
 The same operations over HTTP for your own runtime or scripts.
 
-- **Auth:** `Authorization: Bearer <actor token>` is always honoured and required in `token` mode (non-loopback binds or `--require-token` / `LOREDESK_REQUIRE_TOKEN=1`). In default loopback `local` mode, `X-Loredesk-Actor` (or default `human:local`) is accepted when no `Authorization` header is sent. Missing, malformed, or invalid tokens return HTTP `401` (`UNAUTHORIZED`).
+- **Auth:** `Authorization: Bearer <actor token>` is always honoured and required in `token` mode (non-loopback binds or `--require-token` / `LOREDESK_REQUIRE_TOKEN=1`). In default loopback `local` mode, `X-Loredesk-Actor` (or default `human:local`) is accepted when no `Authorization` header is sent, subject to local-mode HTTP guards (loopback `Host`, no reverse-proxy headers, loopback or absent `Origin` and no `Sec-Fetch-Site: cross-site` on unsafe methods — violations return HTTP `403` `FORBIDDEN`). Missing, malformed, or invalid tokens return HTTP `401` (`UNAUTHORIZED`).
+- **Content-Type:** REST writes (`POST`, `PUT`, `PATCH`, `DELETE`) carrying a request body must use `Content-Type: application/json` (or `+json`); other media types return HTTP `415` (`INVALID_INPUT`).
 - **Public health endpoint:** `GET /api/v1/health` requires no token and returns `{ ok: true, db, auth: "local" | "token" }`.
 
 | Method | Path | Maps to |
@@ -876,11 +884,11 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--db <path>` | `LOREDESK_DB` | `./lore.db` | SQLite database path |
 | `--port <port>` | `LOREDESK_PORT` | `4747` | HTTP port |
 | `--host <host>` | `LOREDESK_HOST` | `127.0.0.1` | HTTP bind host (non-loopback enables `token` auth automatically) |
-| `--require-token` | `LOREDESK_REQUIRE_TOKEN` | `0` | Require Bearer token auth even on loopback (e.g. behind a reverse proxy or tunnel) |
+| `--require-token` | `LOREDESK_REQUIRE_TOKEN` | `0` | Require Bearer token auth even on loopback (for `serve` and `mcp`, e.g. behind a reverse proxy or tunnel) |
 | `--as <actor>` | `LOREDESK_AS` | – | Actor id (`agent:*` or `human:*`) for local stdio and CLI commands |
 | `--agent-writes <mode>` | `LOREDESK_AGENT_WRITES` | `published` | `draft` or `published` |
 | `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` or `mcp` stdio proxy |
-| `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` stdio proxy (and Codex/Cursor/script snippets) |
+| `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` (embedded or proxy) and Codex/Cursor/script snippets |
 | `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
 | `--json` | – | `false` | Machine-readable JSON output |
 

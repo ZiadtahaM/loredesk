@@ -35,6 +35,23 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 /**
+ * Returns true for unspecified bind-all addresses (`0.0.0.0`, `::`, `[::]`),
+ * which listen on all interfaces and are not directly reachable client URLs.
+ */
+export function isUnspecifiedHost(host: string): boolean {
+  const normalized = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  return (
+    normalized === "0.0.0.0" ||
+    normalized === "::" ||
+    normalized === "0:0:0:0:0:0:0:0" ||
+    normalized === "::ffff:0.0.0.0"
+  );
+}
+
+/**
  * Resolves the effective HTTP auth mode for a server.
  * Local mode is permitted ONLY on loopback hosts when token mode is not explicitly required.
  */

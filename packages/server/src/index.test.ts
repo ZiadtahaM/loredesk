@@ -1,6 +1,14 @@
 import { createDesk, openDatabase } from "@loredesk/core";
 import { describe, expect, it } from "vitest";
-import { createApp, isLoopbackHost, resolveAuthMode } from "./index.js";
+import {
+  createApp,
+  isJsonContentType,
+  isLoopbackHost,
+  isLoopbackOrigin,
+  isUnspecifiedHost,
+  parseHostHeaderHostname,
+  resolveAuthMode,
+} from "./index.js";
 
 describe("@loredesk/server", () => {
   it("exposes /api/v1/health with auth mode on the Hono app", async () => {
@@ -44,5 +52,38 @@ describe("@loredesk/server", () => {
     expect(resolveAuthMode({ host: "0.0.0.0" })).toBe("token");
     expect(resolveAuthMode({ host: "192.168.1.50" })).toBe("token");
     expect(resolveAuthMode({ host: "0.0.0.0", authMode: "local" })).toBe("token");
+  });
+
+  it("classifies unspecified bind hosts, Host headers, loopback Origins, and JSON content-types", () => {
+    expect(isUnspecifiedHost("0.0.0.0")).toBe(true);
+    expect(isUnspecifiedHost("::")).toBe(true);
+    expect(isUnspecifiedHost("[::]")).toBe(true);
+    expect(isUnspecifiedHost("0:0:0:0:0:0:0:0")).toBe(true);
+    expect(isUnspecifiedHost("127.0.0.1")).toBe(false);
+    expect(isUnspecifiedHost("192.168.1.50")).toBe(false);
+    expect(isUnspecifiedHost("desk.example.com")).toBe(false);
+
+    expect(parseHostHeaderHostname("localhost:4747")).toBe("localhost");
+    expect(parseHostHeaderHostname("127.0.0.1:4747")).toBe("127.0.0.1");
+    expect(parseHostHeaderHostname("[::1]:4747")).toBe("[::1]");
+    expect(parseHostHeaderHostname("evil.example")).toBe("evil.example");
+    expect(parseHostHeaderHostname("")).toBeNull();
+    expect(parseHostHeaderHostname("localhost@evil.example")).toBeNull();
+    expect(parseHostHeaderHostname("localhost, evil.example")).toBeNull();
+
+    expect(isLoopbackOrigin("http://127.0.0.1:4747")).toBe(true);
+    expect(isLoopbackOrigin("http://localhost:5173")).toBe(true);
+    expect(isLoopbackOrigin("http://[::1]:4747")).toBe(true);
+    expect(isLoopbackOrigin("https://evil.example")).toBe(false);
+    expect(isLoopbackOrigin("http://sub.localhost:5173")).toBe(false);
+    expect(isLoopbackOrigin("null")).toBe(false);
+    expect(isLoopbackOrigin("")).toBe(false);
+
+    expect(isJsonContentType("application/json")).toBe(true);
+    expect(isJsonContentType("application/json; charset=utf-8")).toBe(true);
+    expect(isJsonContentType("application/merge-patch+json")).toBe(true);
+    expect(isJsonContentType("text/plain")).toBe(false);
+    expect(isJsonContentType("application/x-www-form-urlencoded")).toBe(false);
+    expect(isJsonContentType(null)).toBe(false);
   });
 });

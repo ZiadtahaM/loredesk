@@ -3,6 +3,7 @@ export {
   type AuthMode,
   DEFAULT_LOCAL_ACTOR,
   isLoopbackHost,
+  isUnspecifiedHost,
   type ResolveHttpActorOptions,
   resolveAuthMode,
   resolveHttpActor,
@@ -44,4 +45,11 @@ export {
 } from "./node-server.js";
 export { type RegisterRestOptions, registerRestRoutes } from "./rest/routes.js";
 export { createTarGz } from "./rest/tar.js";
+export {
+  isJsonContentType,
+  isLoopbackOrigin,
+  PROXY_HEADERS,
+  parseHostHeaderHostname,
+  registerSecurityMiddleware,
+} from "./security.js";
 export { registerStaticUi, resolveDefaultUiDir } from "./static-ui.js";

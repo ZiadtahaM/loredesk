@@ -964,4 +964,204 @@ describe("REST API contract tests", () => {
     expect(badRes.status).toBe(400);
     expect(ErrorEnvelopeSchema.parse(await badRes.json()).error.code).toBe("INVALID_ID");
   });
+
+  it("blocks local-mode CSRF, non-JSON writes, foreign Host headers, and reverse-proxy headers while keeping token mode working", async () => {
+    const clock = createFakeClock("2026-12-16T13:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const uiDir = await mkdtemp(join(tmpdir(), "loredesk-ui-sec-"));
+    cleanups.push(() => rm(uiDir, { recursive: true, force: true }));
+    await writeFile(join(uiDir, "index.html"), '<!doctype html><div id="app">ok</div>');
+
+    const localApp = createApp({ desk, authMode: "local", uiDir });
+
+    // --- 1. Local mode CSRF (Origin, Sec-Fetch-Site) & Content-Type ---
+
+    // Foreign Origin + text/plain -> 403 FORBIDDEN and no task created
+    const evilCsrf = await localApp.request("/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:4747",
+        origin: "https://evil.example",
+        "content-type": "text/plain",
+      },
+      body: JSON.stringify({ title: "Pwned", body: "CSRF task" }),
+    });
+    expect(evilCsrf.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await evilCsrf.json()).error.code).toBe("FORBIDDEN");
+    expect(evilCsrf.headers.get("access-control-allow-origin")).toBeNull();
+    expect(await desk.tasks.listTasks({})).toHaveLength(0);
+
+    // Origin: null -> 403 FORBIDDEN
+    const nullOrigin = await localApp.request("/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:4747",
+        origin: "null",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ title: "Null origin", body: "Nope" }),
+    });
+    expect(nullOrigin.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await nullOrigin.json()).error.code).toBe("FORBIDDEN");
+    expect(await desk.tasks.listTasks({})).toHaveLength(0);
+
+    // Sec-Fetch-Site: cross-site -> 403 FORBIDDEN
+    const crossSite = await localApp.request("/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:4747",
+        "sec-fetch-site": "cross-site",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ title: "Cross site", body: "Nope" }),
+    });
+    expect(crossSite.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await crossSite.json()).error.code).toBe("FORBIDDEN");
+    expect(await desk.tasks.listTasks({})).toHaveLength(0);
+
+    // POST JSON body with text/plain and NO Origin -> 415 INVALID_INPUT and no task created
+    const wrongContentType = await localApp.request("/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:4747",
+        "content-type": "text/plain",
+      },
+      body: JSON.stringify({ title: "Wrong CT", body: "Nope" }),
+    });
+    expect(wrongContentType.status).toBe(415);
+    expect(ErrorEnvelopeSchema.parse(await wrongContentType.json()).error.code).toBe(
+      "INVALID_INPUT",
+    );
+    expect(await desk.tasks.listTasks({})).toHaveLength(0);
+
+    // Loopback Origin + application/json -> 201 works
+    const loopbackOriginRes = await localApp.request("/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:4747",
+        origin: "http://127.0.0.1:4747",
+        "sec-fetch-site": "same-origin",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ title: "Same origin task", body: "Allowed" }),
+    });
+    expect(loopbackOriginRes.status).toBe(201);
+    expect(loopbackOriginRes.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Vite dev Origin (localhost:5173) + application/json -> 201 works
+    const viteOriginRes = await localApp.request("/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:4747",
+        origin: "http://localhost:5173",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ title: "Vite dev task", body: "Allowed" }),
+    });
+    expect(viteOriginRes.status).toBe(201);
+
+    // No Origin (curl / local script) + application/json -> 201 works
+    const noOriginRes = await localApp.request("/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:4747",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ title: "Curl task", body: "Allowed" }),
+    });
+    expect(noOriginRes.status).toBe(201);
+
+    // +json media type is accepted
+    const plusJsonRes = await localApp.request("/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:4747",
+        "content-type": "application/merge-patch+json; charset=utf-8",
+      },
+      body: JSON.stringify({ title: "Plus JSON task", body: "Allowed" }),
+    });
+    expect(plusJsonRes.status).toBe(201);
+
+    // Server never sends permissive CORS headers on preflight OPTIONS
+    const optionsRes = await localApp.request("/api/v1/tasks", {
+      method: "OPTIONS",
+      headers: {
+        host: "127.0.0.1:4747",
+        origin: "https://evil.example",
+        "access-control-request-method": "POST",
+      },
+    });
+    expect(optionsRes.headers.get("access-control-allow-origin")).toBeNull();
+
+    // --- 2. Local mode Host check (DNS rebinding) ---
+
+    for (const path of ["/api/v1/orient", "/api/v1/export", "/api/v1/health", "/"]) {
+      const evilHost = await localApp.request(path, {
+        method: "GET",
+        headers: { host: "evil.example:4747" },
+      });
+      expect(evilHost.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await evilHost.json()).error.code).toBe("FORBIDDEN");
+    }
+
+    const emptyHost = await localApp.request("/api/v1/orient", {
+      method: "GET",
+      headers: { host: "" },
+    });
+    expect(emptyHost.status).toBe(403);
+
+    const subLocalhost = await localApp.request("/api/v1/orient", {
+      method: "GET",
+      headers: { host: "evil.localhost:4747" },
+    });
+    expect(subLocalhost.status).toBe(403);
+
+    for (const host of ["localhost:4747", "127.0.0.1:4747", "[::1]:4747"]) {
+      const okRes = await localApp.request("/api/v1/orient", {
+        method: "GET",
+        headers: { host },
+      });
+      expect(okRes.status).toBe(200);
+    }
+
+    // --- 3. Local mode reverse-proxy headers check ---
+
+    for (const [header, value] of [
+      ["x-forwarded-for", "203.0.113.10"],
+      ["forwarded", "for=203.0.113.10"],
+      ["x-forwarded-host", "desk.example.com"],
+      ["x-real-ip", "203.0.113.10"],
+      ["cf-connecting-ip", "203.0.113.10"],
+    ] as const) {
+      const proxied = await localApp.request("/api/v1/orient", {
+        method: "GET",
+        headers: { host: "127.0.0.1:4747", [header]: value },
+      });
+      expect(proxied.status).toBe(403);
+      const err = ErrorEnvelopeSchema.parse(await proxied.json());
+      expect(err.error.code).toBe("FORBIDDEN");
+      expect(err.error.message).toContain("--require-token");
+      expect(err.error.message).toContain("loredesk connect <actor> --url");
+    }
+
+    // --- 4. Token mode is unaffected by foreign Host and proxy headers ---
+
+    const issued = await desk.actors.issueToken("agent:proxied");
+    const token = issued.token ?? "";
+    const tokenApp = createApp({ desk, authMode: "token", uiDir });
+
+    const tokenHostRes = await tokenApp.request("/api/v1/orient", {
+      method: "GET",
+      headers: {
+        host: "desk.example.com",
+        "x-forwarded-for": "203.0.113.10",
+        authorization: `Bearer ${token}`,
+      },
+    });
+    expect(tokenHostRes.status).toBe(200);
+    expect(OrientOutputSchema.parse(await tokenHostRes.json()).actor).toBe("agent:proxied");
+  });
 });
