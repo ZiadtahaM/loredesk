@@ -33,6 +33,7 @@ export type {
   WriteInput,
   WriteResult,
 } from "./concepts/types.js";
+export * from "./contracts/index.js";
 export { ERROR_CODES, type ErrorCode, isLoredeskError, LoredeskError } from "./errors.js";
 export {
   CONCEPT_STATUSES,

@@ -1,0 +1,198 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import { ERROR_CODES, LoredeskError } from "../errors.js";
+import {
+  ERROR_HTTP_STATUS,
+  ErrorEnvelopeSchema,
+  formatErrorEnvelope,
+  generateMcpTools,
+  InboxInputSchema,
+  mapError,
+  OrientInputSchema,
+  ProjectCreateInputSchema,
+  ReadInputSchema,
+  RestTaskUpdateBodySchema,
+  RestWriteBodySchema,
+  ScratchInputSchema,
+  SearchInputSchema,
+  stripUndefined,
+  TaskClaimInputSchema,
+  TaskCreateInputSchema,
+  TaskUpdateInputSchema,
+  TOOL_CONTRACTS,
+  TOOL_NAMES,
+  WriteInputSchema,
+} from "./index.js";
+
+describe("MCP tool contracts", () => {
+  it("defines exactly the 10 tools from docs/spec.md in order", () => {
+    expect(TOOL_NAMES).toEqual([
+      "orient",
+      "search",
+      "read",
+      "write",
+      "project_create",
+      "task_create",
+      "task_claim",
+      "task_update",
+      "inbox",
+      "scratch",
+    ]);
+    expect(Object.keys(TOOL_CONTRACTS)).toEqual([...TOOL_NAMES]);
+  });
+
+  it("matches the checked-in MCP tool list and JSON Schema snapshot", () => {
+    const generated = generateMcpTools();
+    const snapshot = JSON.parse(
+      readFileSync(new URL("./mcp-tools.snapshot.json", import.meta.url), "utf8"),
+    ) as unknown;
+    expect(generated).toEqual(snapshot);
+  });
+
+  it("validates valid inputs and rejects out-of-range inputs", () => {
+    expect(OrientInputSchema.parse({})).toEqual({});
+    expect(SearchInputSchema.parse({ query: "pricing", limit: 10 })).toEqual({
+      query: "pricing",
+      limit: 10,
+    });
+    expect(() => SearchInputSchema.parse({ query: "pricing", limit: 51 })).toThrow(z.ZodError);
+    expect(() => SearchInputSchema.parse({ query: "pricing", limit: 0 })).toThrow(z.ZodError);
+
+    expect(ReadInputSchema.parse({ ids: ["a", "b"], with_backlinks: true })).toEqual({
+      ids: ["a", "b"],
+      with_backlinks: true,
+    });
+    expect(() =>
+      ReadInputSchema.parse({ ids: Array.from({ length: 21 }, (_, i) => `c-${i}`) }),
+    ).toThrow(z.ZodError);
+
+    expect(
+      WriteInputSchema.parse({
+        id: "company/pricing",
+        type: "Policy",
+        body: "Hello",
+        expected_version: 2,
+      }),
+    ).toMatchObject({ id: "company/pricing", expected_version: 2 });
+    expect(() => WriteInputSchema.parse({ id: "a", type: "", body: "x" })).toThrow(z.ZodError);
+    expect(() =>
+      WriteInputSchema.parse({ id: "a", type: "Concept", body: "x", expected_version: 0 }),
+    ).toThrow(z.ZodError);
+
+    expect(
+      ProjectCreateInputSchema.parse({
+        slug: "acme",
+        title: "ACME",
+        goal: "Ship it",
+        kinds: ["epic", "story", "task"],
+      }),
+    ).toMatchObject({ slug: "acme" });
+
+    expect(
+      TaskCreateInputSchema.parse({ title: "Do it", body: "Details", priority: 1 }),
+    ).toMatchObject({ priority: 1 });
+    expect(() =>
+      TaskCreateInputSchema.parse({ title: "Do it", body: "Details", priority: 4 }),
+    ).toThrow(z.ZodError);
+
+    expect(TaskClaimInputSchema.parse({ lease_seconds: 900 })).toEqual({ lease_seconds: 900 });
+    expect(() => TaskClaimInputSchema.parse({ lease_seconds: 7201 })).toThrow(z.ZodError);
+
+    expect(TaskUpdateInputSchema.parse({ id: "tasks/t-abcdef", parent: null })).toEqual({
+      id: "tasks/t-abcdef",
+      parent: null,
+    });
+    expect(() => TaskUpdateInputSchema.parse({ id: "tasks/t-abcdef", state: "claimed" })).toThrow(
+      z.ZodError,
+    );
+
+    expect(InboxInputSchema.parse({ since: 0, limit: 200 })).toEqual({ since: 0, limit: 200 });
+    expect(() => InboxInputSchema.parse({ since: -1 })).toThrow(z.ZodError);
+
+    expect(ScratchInputSchema.parse({ op: "set", key: "k", value: { a: 1 }, ttl: "12h" })).toEqual({
+      op: "set",
+      key: "k",
+      value: { a: 1 },
+      ttl: "12h",
+    });
+    expect(() => ScratchInputSchema.parse({ op: "clear" })).toThrow(z.ZodError);
+  });
+
+  it("derives REST body schemas from the tool contracts", () => {
+    expect(RestWriteBodySchema.parse({ type: "Concept", body: "Hi" })).toEqual({
+      type: "Concept",
+      body: "Hi",
+    });
+    expect(RestTaskUpdateBodySchema.parse({ state: "done", result: "OK" })).toEqual({
+      state: "done",
+      result: "OK",
+    });
+  });
+
+  it("stripUndefined removes undefined keys only", () => {
+    expect(stripUndefined({ a: 1, b: undefined, c: null, d: "" })).toEqual({
+      a: 1,
+      c: null,
+      d: "",
+    });
+  });
+});
+
+describe("error mapping", () => {
+  it("maps every documented domain error code to a 4xx HTTP status", () => {
+    expect(Object.keys(ERROR_HTTP_STATUS).sort()).toEqual([...ERROR_CODES].sort());
+    for (const code of ERROR_CODES) {
+      const status = ERROR_HTTP_STATUS[code];
+      expect(status).toBeGreaterThanOrEqual(400);
+      expect(status).toBeLessThan(500);
+      const mapped = mapError(new LoredeskError(code, `Failed with ${code}`));
+      expect(mapped.status).toBe(status);
+      expect(ErrorEnvelopeSchema.parse(mapped.body)).toEqual({
+        error: { code, message: `Failed with ${code}` },
+      });
+    }
+  });
+
+  it("preserves non-empty details on LoredeskError (e.g. VERSION_CONFLICT current_version)", () => {
+    const err = new LoredeskError("VERSION_CONFLICT", "conflict", {
+      id: "company/pricing",
+      current_version: 3,
+    });
+    const mapped = mapError(err);
+    expect(mapped.status).toBe(409);
+    expect(mapped.body).toEqual({
+      error: {
+        code: "VERSION_CONFLICT",
+        message: "conflict",
+        details: { id: "company/pricing", current_version: 3 },
+      },
+    });
+  });
+
+  it("maps ZodError and TypeError to 400 INVALID_INPUT", () => {
+    const zodResult = SearchInputSchema.safeParse({ limit: 999 });
+    expect(zodResult.success).toBe(false);
+    if (!zodResult.success) {
+      const mapped = mapError(zodResult.error);
+      expect(mapped.status).toBe(400);
+      expect(mapped.body.error.code).toBe("INVALID_INPUT");
+      expect(mapped.body.error.details).toBeDefined();
+    }
+
+    const typeMapped = mapError(new TypeError("Invalid scratch ttl: 'bad'"));
+    expect(typeMapped.status).toBe(400);
+    expect(typeMapped.body).toEqual({
+      error: { code: "INVALID_INPUT", message: "Invalid scratch ttl: 'bad'" },
+    });
+  });
+
+  it("maps unknown errors to 500 INTERNAL_ERROR without leaking details", () => {
+    const mapped = mapError(new Error("secret database token leaked"));
+    expect(mapped.status).toBe(500);
+    expect(mapped.body).toEqual({
+      error: { code: "INTERNAL_ERROR", message: "Internal server error" },
+    });
+    expect(formatErrorEnvelope(new Error("boom"))).toEqual(mapped.body);
+  });
+});

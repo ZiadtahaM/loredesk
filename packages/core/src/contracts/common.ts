@@ -1,0 +1,144 @@
+import { z } from "zod";
+import { CONCEPT_STATUSES } from "../frontmatter.js";
+import { SCRATCH_OPS } from "../scratch/scratch-service.js";
+import { PROJECT_STATES, TASK_STATES } from "../tasks/types.js";
+
+export const ConceptStatusSchema = z.enum(CONCEPT_STATUSES);
+export const TaskStateNameSchema = z.enum(TASK_STATES);
+export const ProjectStateNameSchema = z.enum(PROJECT_STATES);
+export const ScratchOpSchema = z.enum(SCRATCH_OPS);
+
+export const TaskRefSchema = z.object({
+  type: z.string().min(1).describe("Reference type, e.g. 'pr', 'branch', 'commit', 'doc'"),
+  url: z.string().optional().describe("External URL for the reference"),
+  name: z.string().optional().describe("Human-readable label or identifier"),
+});
+
+export const TaskRollupSchema = z.object({
+  total: z.number().int().nonnegative(),
+  by_state: z.object({
+    open: z.number().int().nonnegative(),
+    claimed: z.number().int().nonnegative(),
+    blocked: z.number().int().nonnegative(),
+    done: z.number().int().nonnegative(),
+    cancelled: z.number().int().nonnegative(),
+  }),
+  percent_done: z.number().min(0).max(100),
+});
+
+export const TaskFieldsSchema = z.object({
+  kind: z.string(),
+  state: TaskStateNameSchema,
+  assignee: z.string().optional(),
+  created_by: z.string(),
+  project: z.string().optional(),
+  parent: z.string().optional(),
+  blocks: z.string().optional(),
+  depends_on: z.array(z.string()),
+  priority: z.number().int().min(0).max(3),
+  due: z.string().optional(),
+  remind_at: z.string().optional(),
+  recur: z.string().optional(),
+  refs: z.array(TaskRefSchema),
+  result: z.string().optional(),
+  ready: z.boolean(),
+  lease_owner: z.string().optional(),
+  lease_until: z.string().optional(),
+  children: TaskRollupSchema.optional(),
+});
+
+export const ProjectFieldsSchema = z.object({
+  state: ProjectStateNameSchema,
+  owner: z.string().optional(),
+  kinds: z.array(z.string()),
+});
+
+export const ConceptSchema = z.object({
+  id: z.string(),
+  type: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  resource: z.string().optional(),
+  tags: z.array(z.string()),
+  timestamp: z.string().optional(),
+  extra: z.record(z.string(), z.unknown()),
+  body: z.string(),
+  status: ConceptStatusSchema,
+  author: z.string().optional(),
+  version: z.number().int().min(1),
+  updated_at: z.string(),
+  links: z.array(z.string()),
+  backlinks: z.array(z.string()).optional(),
+  task: TaskFieldsSchema.optional(),
+  project: ProjectFieldsSchema.optional(),
+});
+
+export const TaskSummarySchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  state: TaskStateNameSchema,
+  kind: z.string(),
+  priority: z.number().int().min(0).max(3),
+  ready: z.boolean(),
+  project: z.string().optional(),
+  due: z.string().optional(),
+  lease_until: z.string().optional(),
+});
+
+export const OrientSectionSchema = z.object({
+  path: z.string(),
+  concepts: z.number().int().nonnegative(),
+  description: z.string().optional(),
+});
+
+export const RecentChangeSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  at: z.string(),
+  author: z.string(),
+});
+
+export const SearchHitSchema = z.object({
+  id: z.string(),
+  type: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  snippet: z.string(),
+  score: z.number(),
+});
+
+export const InboxEventSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  at: z.string(),
+  kind: z.string(),
+  concept_id: z.string(),
+  actor: z.string(),
+  summary: z.string(),
+});
+
+export const ScratchKeySummarySchema = z.object({
+  key: z.string(),
+  updated_at: z.string(),
+  expires_at: z.string().optional(),
+});
+
+export const ScratchUsageSchema = z.object({
+  bytes: z.number().int().nonnegative(),
+  keys: z.number().int().nonnegative(),
+  max_bytes: z.number().int().nonnegative(),
+  max_keys: z.number().int().nonnegative(),
+});
+
+/**
+ * Strips properties whose value is `undefined` so zod-parsed objects satisfy
+ * TypeScript's `exactOptionalPropertyTypes` when passed to core services.
+ */
+export function stripUndefined<T extends Record<string, unknown>>(
+  input: T,
+): { [K in keyof T]: Exclude<T[K], undefined> } {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out as { [K in keyof T]: Exclude<T[K], undefined> };
+}
