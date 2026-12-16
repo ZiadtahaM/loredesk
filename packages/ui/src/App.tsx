@@ -281,7 +281,7 @@ export function App() {
     <div class="shell">
       <aside class="sidebar" aria-label="Sidebar">
         <Link href="/" class="sidebar-brand">
-          <LoredeskLogo size={26} />
+          <LoredeskLogo size={26} variant={isDark ? "indigo" : "ink"} />
           <span class="sidebar-brand-text">
             <span class="sidebar-desk-name">{deskName}</span>
             <span class="sidebar-desk-sub">Loredesk · {authMode}</span>
