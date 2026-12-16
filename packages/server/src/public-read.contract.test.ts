@@ -157,6 +157,54 @@ describe("public-read auth mode contract tests", () => {
     }
   });
 
+  it("does not count anonymous REST and MCP reads toward concept_stats, while token reads count", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const { writerToken } = await seedPublicDesk(desk);
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const readsOf = async (id: string): Promise<number> => {
+      await desk.flushReadStats();
+      const row = await storage.get<{ reads: number }>(
+        "SELECT reads FROM concept_stats WHERE concept_id = ?",
+        [id],
+      );
+      return row?.reads ?? 0;
+    };
+    const before = await readsOf("company/pricing");
+
+    const anonRest = await fetch(`${server.url}/api/v1/concepts/company/pricing`);
+    expect(anonRest.status).toBe(200);
+
+    const anonClient = new Client({ name: "anon-mcp", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+    const anonMcp = (await anonClient.callTool({
+      name: "read",
+      arguments: { ids: ["company/pricing"] },
+    })) as ToolCallResult;
+    expect(anonMcp.isError).not.toBe(true);
+    expect(await readsOf("company/pricing")).toBe(before);
+
+    const tokenRest = await fetch(`${server.url}/api/v1/concepts/company/pricing`, {
+      headers: { authorization: `Bearer ${writerToken}` },
+    });
+    expect(tokenRest.status).toBe(200);
+    expect(await readsOf("company/pricing")).toBe(before + 1);
+  });
+
   it("resolveAuthMode prioritizes publicRead over requireToken and non-loopback host", () => {
     expect(resolveAuthMode({ host: "127.0.0.1", publicRead: true })).toBe("public-read");
     expect(resolveAuthMode({ host: "0.0.0.0", publicRead: true })).toBe("public-read");
@@ -1821,6 +1869,7 @@ describe("public-read auth mode contract tests", () => {
       ).n,
     ).toBe(0);
 
+    await desk.flushReadStats();
     const beforeSnapshot = snapshotDatabase(observer);
     const beforeObserverDataVersion = (
       observer.prepare("PRAGMA data_version").get() as { data_version: number }
@@ -1945,6 +1994,7 @@ describe("public-read auth mode contract tests", () => {
     )?.data_version;
     const afterTotalChanges = (await storage.get<{ tc: number }>("SELECT total_changes() AS tc"))
       ?.tc;
+    await desk.flushReadStats();
     const afterSnapshot = snapshotDatabase(observer);
 
     expect(afterObserverDataVersion).toBe(beforeObserverDataVersion);

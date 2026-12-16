@@ -38,6 +38,7 @@ export interface Desk {
   readonly scratch: ScratchService;
   readonly graph: GraphService;
   readonly publicRead: PublicReadService;
+  flushReadStats(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -80,7 +81,11 @@ export function createDesk(options: DeskOptions): Desk {
     scratch,
     graph,
     publicRead,
-    close: () => options.storage.close(),
+    flushReadStats: () => changes.flushReadStats(),
+    close: async () => {
+      await changes.close();
+      await options.storage.close();
+    },
   };
 }
 
