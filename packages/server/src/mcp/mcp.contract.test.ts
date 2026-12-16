@@ -1,0 +1,512 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createDesk,
+  createFakeClock,
+  ErrorEnvelopeSchema,
+  generateMcpTools,
+  openDatabase,
+  TOOL_CONTRACTS,
+  type ToolName,
+  type ToolOutput,
+} from "@loredesk/core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { ACTOR_HEADER } from "../actor.js";
+import { startNodeServer } from "../node-server.js";
+import { createMcpServer } from "./server.js";
+import { startStdioMcp } from "./stdio.js";
+
+interface ToolCallResult {
+  isError?: boolean;
+  content?: { type: string; text?: string }[];
+}
+
+function parseToolJson(result: ToolCallResult): unknown {
+  const first = result.content?.[0];
+  if (first?.type !== "text" || typeof first.text !== "string") {
+    throw new Error(`Expected text content, got: ${JSON.stringify(result)}`);
+  }
+  return JSON.parse(first.text) as unknown;
+}
+
+async function callOk<T extends ToolName>(
+  client: Client,
+  name: T,
+  args: Record<string, unknown> = {},
+): Promise<ToolOutput<T>> {
+  const raw = (await client.callTool({ name, arguments: args })) as ToolCallResult;
+  expect(raw.isError, `Expected ${name} to succeed, got ${JSON.stringify(raw)}`).not.toBe(true);
+  return TOOL_CONTRACTS[name].output.parse(parseToolJson(raw)) as ToolOutput<T>;
+}
+
+async function callErr(client: Client, name: string, args: Record<string, unknown> = {}) {
+  const raw = (await client.callTool({ name, arguments: args })) as ToolCallResult;
+  expect(raw.isError, `Expected ${name} to fail, got ${JSON.stringify(raw)}`).toBe(true);
+  return ErrorEnvelopeSchema.parse(parseToolJson(raw));
+}
+
+async function connectInMemory(
+  desk: ReturnType<typeof createDesk>,
+  actor: string,
+): Promise<{ client: Client; close: () => Promise<void> }> {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = createMcpServer({ desk, actor });
+  const client = new Client({ name: "contract-test", version: "0.1.0" });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return {
+    client,
+    async close() {
+      await client.close();
+      await server.close();
+    },
+  };
+}
+
+describe("MCP contract tests", () => {
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("exposes all 10 tools matching the contract snapshot and validates every tool output", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const sales = await connectInMemory(desk, "agent:sales");
+    cleanups.push(() => sales.close());
+    const patryk = await connectInMemory(desk, "human:patryk");
+    cleanups.push(() => patryk.close());
+
+    // Tool discovery matches generated contracts 1:1
+    const listed = await sales.client.listTools();
+    expect(listed.tools).toEqual(generateMcpTools());
+
+    // 1. write
+    const w1 = await callOk(sales.client, "write", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      description: "Discount caps and standard rates",
+      tags: ["sales", "pricing"],
+      body: "Standard discounts up to 10%. See [missing](../company/missing.md).",
+      log: "initial pricing policy",
+    });
+    expect(w1).toEqual({
+      id: "company/pricing",
+      version: 1,
+      status: "published",
+      broken_links: ["company/missing"],
+    });
+
+    const w2 = await callOk(sales.client, "write", {
+      id: "company/pricing",
+      type: "Policy",
+      body: "Standard discounts up to 10%. Anything above needs approval.",
+      expected_version: 1,
+      log: "remove broken link",
+    });
+    expect(w2.version).toBe(2);
+    expect(w2.broken_links).toEqual([]);
+
+    // 2. read (current + as_of + missing)
+    const r1 = await callOk(sales.client, "read", {
+      ids: ["company/pricing", "company/does-not-exist"],
+      with_backlinks: true,
+    });
+    expect(r1.concepts).toHaveLength(1);
+    expect(r1.concepts[0]?.version).toBe(2);
+    expect(r1.missing).toEqual(["company/does-not-exist"]);
+
+    const rPast = await callOk(sales.client, "read", {
+      ids: ["company/pricing"],
+      as_of: "c-1",
+    });
+    expect(rPast.concepts[0]?.version).toBe(1);
+
+    // 3. search
+    const s1 = await callOk(sales.client, "search", {
+      query: "discount",
+      type: "Policy",
+      tags: ["pricing"],
+      under: "company",
+      limit: 5,
+    });
+    expect(s1.hits.map((h) => h.id)).toEqual(["company/pricing"]);
+
+    // 4. project_create
+    const p1 = await callOk(sales.client, "project_create", {
+      slug: "acme-q1",
+      title: "ACME Q1 Deal",
+      goal: "Close the ACME contract.",
+      owner: "human:patryk",
+      kinds: ["epic", "story", "task"],
+      tags: ["acme"],
+    });
+    expect(p1).toEqual({ id: "projects/acme-q1", version: 1 });
+
+    // 5. task_create (hierarchy + dependency + link to context)
+    const epic = await callOk(sales.client, "task_create", {
+      title: "Prepare ACME proposal",
+      body: "Coordinate proposal work.",
+      project: "projects/acme-q1",
+      kind: "epic",
+    });
+    expect(epic.state).toBe("open");
+    expect(epic.ready).toBe(true);
+
+    const t1 = await callOk(sales.client, "task_create", {
+      title: "Draft ACME quote",
+      body: "Follow [pricing](../company/pricing.md).",
+      project: "projects/acme-q1",
+      kind: "task",
+      parent: epic.id,
+      assignee: "agent:sales",
+      priority: 1,
+      refs: [{ type: "doc", name: "quote-v1" }],
+    });
+    expect(t1.ready).toBe(true);
+
+    // 6. scratch (agent scope + task scope)
+    const scSet = await callOk(sales.client, "scratch", {
+      op: "set",
+      key: "draft_step",
+      value: { discount: 12 },
+      task: t1.id,
+    });
+    expect(scSet.key).toBe("draft_step");
+    expect(scSet.usage.keys).toBe(1);
+
+    const scGet = await callOk(sales.client, "scratch", {
+      op: "get",
+      key: "draft_step",
+      task: t1.id,
+    });
+    expect(scGet.value).toEqual({ discount: 12 });
+
+    const scList = await callOk(sales.client, "scratch", {
+      op: "list",
+      task: t1.id,
+    });
+    expect(scList.keys?.map((k) => k.key)).toEqual(["draft_step"]);
+
+    // 7. task_claim (returns task, linked context, and task-scoped scratch)
+    const claimed = await callOk(sales.client, "task_claim", {
+      project: "projects/acme-q1",
+      kind: "task",
+      lease_seconds: 900,
+    });
+    expect(claimed.task.id).toBe(t1.id);
+    expect(claimed.context.map((c) => c.id)).toEqual(["company/pricing"]);
+    expect(claimed.scratch).toEqual({ draft_step: { discount: 12 } });
+
+    // Create blocking subtask for human:patryk
+    const approval = await callOk(sales.client, "task_create", {
+      title: "Approve 12% discount",
+      body: "Need sign-off for ACME.",
+      assignee: "human:patryk",
+      blocks: t1.id,
+      priority: 0,
+    });
+    expect(approval.blocked_parent).toBe(t1.id);
+
+    // 8. orient (for human:patryk)
+    const patrykOrient = await callOk(patryk.client, "orient", {});
+    expect(patrykOrient.actor).toBe("human:patryk");
+    expect(patrykOrient.my_open_tasks.map((t) => t.id)).toContain(approval.id);
+    expect(patrykOrient.sections.some((s) => s.path === "company")).toBe(true);
+
+    // 9. task_update (human answers blocking task -> unblocks agent's task)
+    const salesOrientBefore = await callOk(sales.client, "orient", {});
+    await callOk(patryk.client, "task_claim", { id: approval.id });
+    const updated = await callOk(patryk.client, "task_update", {
+      id: approval.id,
+      state: "done",
+      result: "Approved at 12%.",
+      comment: "Looks good",
+    });
+    expect(updated).toEqual({
+      id: approval.id,
+      state: "done",
+      unblocked_parent: t1.id,
+    });
+
+    // 10. inbox (agent sees task.unblocked)
+    const inbox = await callOk(sales.client, "inbox", {
+      since: salesOrientBefore.inbox_cursor,
+    });
+    expect(inbox.events.some((e) => e.kind === "task.unblocked" && e.concept_id === t1.id)).toBe(
+      true,
+    );
+
+    // Delete scratch entry
+    const scDel = await callOk(sales.client, "scratch", {
+      op: "delete",
+      key: "draft_step",
+      task: t1.id,
+    });
+    expect(scDel.usage.keys).toBe(0);
+  });
+
+  it("returns every documented v0.1 error code through a real MCP client", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      agentWrites: "draft",
+      scratch: { maxKeys: 1, maxBytes: 64 },
+    });
+    cleanups.push(() => desk.close());
+
+    const agentA = await connectInMemory(desk, "agent:alpha");
+    cleanups.push(() => agentA.close());
+    const agentB = await connectInMemory(desk, "agent:beta");
+    cleanups.push(() => agentB.close());
+    const human = await connectInMemory(desk, "human:patryk");
+    cleanups.push(() => human.close());
+
+    // RESERVED_ID
+    const reserved = await callErr(human.client, "write", {
+      id: "company/index",
+      type: "Concept",
+      body: "nope",
+    });
+    expect(reserved.error.code).toBe("RESERVED_ID");
+
+    // INVALID_ID
+    const invalidId = await callErr(human.client, "write", {
+      id: "Invalid/ID!",
+      type: "Concept",
+      body: "nope",
+    });
+    expect(invalidId.error.code).toBe("INVALID_ID");
+
+    // FORBIDDEN (agent publishing in draft-only mode)
+    const forbidden = await callErr(agentA.client, "write", {
+      id: "company/secret",
+      type: "Concept",
+      body: "try publish",
+      status: "published",
+    });
+    expect(forbidden.error.code).toBe("FORBIDDEN");
+
+    // VERSION_CONFLICT (includes current_version)
+    await callOk(human.client, "write", {
+      id: "company/doc",
+      type: "Concept",
+      body: "v1",
+    });
+    const conflict = await callErr(human.client, "write", {
+      id: "company/doc",
+      type: "Concept",
+      body: "v2",
+      expected_version: 99,
+    });
+    expect(conflict.error.code).toBe("VERSION_CONFLICT");
+    expect(conflict.error.details?.current_version).toBe(1);
+
+    // NOTHING_TO_CLAIM
+    const nothing = await callErr(agentA.client, "task_claim", {});
+    expect(nothing.error.code).toBe("NOTHING_TO_CLAIM");
+
+    // NOT_FOUND
+    const notFound = await callErr(agentA.client, "task_update", {
+      id: "tasks/t-aaaaaa",
+      comment: "hi",
+    });
+    expect(notFound.error.code).toBe("NOT_FOUND");
+
+    // INVALID_KIND
+    await callOk(human.client, "project_create", {
+      slug: "dev",
+      title: "Dev",
+      goal: "Build",
+      kinds: ["epic", "task"],
+    });
+    const badKind = await callErr(human.client, "task_create", {
+      title: "Wrong kind",
+      body: "x",
+      project: "projects/dev",
+      kind: "story",
+    });
+    expect(badKind.error.code).toBe("INVALID_KIND");
+
+    // NOT_ASSIGNED_TO_YOU + LEASE_HELD + INVALID_TRANSITION
+    const tA = await callOk(human.client, "task_create", {
+      title: "Task A",
+      body: "For alpha",
+      assignee: "agent:alpha",
+    });
+    const notAssigned = await callErr(agentB.client, "task_claim", { id: tA.id });
+    expect(notAssigned.error.code).toBe("NOT_ASSIGNED_TO_YOU");
+
+    const tOpen = await callOk(human.client, "task_create", {
+      title: "Open task",
+      body: "Anyone",
+    });
+    await callOk(agentA.client, "task_claim", { id: tOpen.id });
+    const leaseHeld = await callErr(agentB.client, "task_claim", { id: tOpen.id });
+    expect(leaseHeld.error.code).toBe("LEASE_HELD");
+
+    const badTransition = await callErr(agentA.client, "task_update", {
+      id: tOpen.id,
+      state: "done",
+    });
+    expect(badTransition.error.code).toBe("INVALID_TRANSITION");
+
+    // NOT_READY + CYCLE_DETECTED
+    const tDep = await callOk(human.client, "task_create", {
+      title: "Dependent task",
+      body: "Waits on Open task",
+      depends_on: [tOpen.id],
+    });
+    const notReady = await callErr(agentA.client, "task_claim", { id: tDep.id });
+    expect(notReady.error.code).toBe("NOT_READY");
+
+    const cycle = await callErr(agentA.client, "task_update", {
+      id: tOpen.id,
+      depends_on_add: [tDep.id],
+    });
+    expect(cycle.error.code).toBe("CYCLE_DETECTED");
+
+    // SCRATCH_QUOTA
+    await callOk(agentA.client, "scratch", { op: "set", key: "k1", value: "v1" });
+    const quota = await callErr(agentA.client, "scratch", { op: "set", key: "k2", value: "v2" });
+    expect(quota.error.code).toBe("SCRATCH_QUOTA");
+
+    // INVALID_INPUT (zod schema error)
+    const invalidInput = await callErr(agentA.client, "search", {
+      query: "x",
+      limit: 500,
+    });
+    expect(invalidInput.error.code).toBe("INVALID_INPUT");
+  });
+
+  it("serves Streamable HTTP at /mcp with X-Loredesk-Actor and Bearer token auth", async () => {
+    const running = await startNodeServer({ dbPath: ":memory:", port: 0, writeDiscovery: false });
+    cleanups.push(() => running.close());
+
+    // Connect with X-Loredesk-Actor header
+    const transport = new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+      requestInit: { headers: { [ACTOR_HEADER]: "agent:http-bot" } },
+    });
+    const client = new Client({ name: "http-test", version: "0.1.0" });
+    await client.connect(transport);
+    cleanups.push(() => client.close());
+
+    const orient = await callOk(client, "orient", {});
+    expect(orient.actor).toBe("agent:http-bot");
+
+    const written = await callOk(client, "write", {
+      id: "notes/http",
+      type: "Note",
+      body: "Written via Streamable HTTP",
+    });
+    expect(written.version).toBe(1);
+
+    // Connect with Bearer token
+    const registered = await running.desk.actors.addActor("agent:token-bot", { withToken: true });
+    const tokenTransport = new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${registered.token}` } },
+    });
+    const tokenClient = new Client({ name: "token-test", version: "0.1.0" });
+    await tokenClient.connect(tokenTransport);
+    cleanups.push(() => tokenClient.close());
+
+    const tokenOrient = await callOk(tokenClient, "orient", {});
+    expect(tokenOrient.actor).toBe("agent:token-bot");
+
+    // Invalid actor header returns 400 INVALID_ID
+    const badActorRes = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [ACTOR_HEADER]: "invalid-actor",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(badActorRes.status).toBe(400);
+    expect((await badActorRes.json()) as { error: { code: string } }).toMatchObject({
+      error: { code: "INVALID_ID" },
+    });
+
+    // Invalid Bearer token returns 403 FORBIDDEN
+    const badTokenRes = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer ld_nope",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(badTokenRes.status).toBe(403);
+    expect((await badTokenRes.json()) as { error: { code: string } }).toMatchObject({
+      error: { code: "FORBIDDEN" },
+    });
+  });
+
+  it("single-writer stdio proxies to an existing server and only starts embedded when none exists", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-stdio-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    // 1. No server running -> first stdio starts embedded server
+    const [c1Transport, s1Transport] = InMemoryTransport.createLinkedPair();
+    const h1 = await startStdioMcp({
+      actor: "agent:first",
+      dbPath,
+      transport: s1Transport,
+    });
+    cleanups.push(() => h1.close());
+    expect(h1.mode).toBe("embedded");
+
+    const c1 = new Client({ name: "stdio-1", version: "0.1.0" });
+    await c1.connect(c1Transport);
+    cleanups.push(() => c1.close());
+
+    await callOk(c1, "write", {
+      id: "shared/fact",
+      type: "Note",
+      body: "From embedded first agent",
+    });
+
+    // 2. Second stdio against the same dbPath discovers the embedded server and proxies over HTTP
+    const [c2Transport, s2Transport] = InMemoryTransport.createLinkedPair();
+    const h2 = await startStdioMcp({
+      actor: "agent:second",
+      dbPath,
+      transport: s2Transport,
+    });
+    cleanups.push(() => h2.close());
+    expect(h2.mode).toBe("proxy");
+    expect(h2.serverUrl).toBe(h1.serverUrl);
+
+    const c2 = new Client({ name: "stdio-2", version: "0.1.0" });
+    await c2.connect(c2Transport);
+    cleanups.push(() => c2.close());
+
+    const orient2 = await callOk(c2, "orient", {});
+    expect(orient2.actor).toBe("agent:second");
+
+    const read2 = await callOk(c2, "read", { ids: ["shared/fact"] });
+    expect(read2.concepts[0]?.body).toBe("From embedded first agent");
+
+    // Writes from proxied second agent are immediately visible to the first agent
+    await callOk(c2, "write", {
+      id: "shared/from-proxy",
+      type: "Note",
+      body: "Written through HTTP proxy",
+    });
+    const read1 = await callOk(c1, "read", { ids: ["shared/from-proxy"] });
+    expect(read1.concepts[0]?.author).toBe("agent:second");
+  });
+});

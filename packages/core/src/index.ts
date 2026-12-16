@@ -1,3 +1,11 @@
+export {
+  type ActorRecord,
+  ActorService,
+  type AddActorOptions,
+  type AddActorResult,
+  generateActorToken,
+  hashActorToken,
+} from "./actors.js";
 export { type Clock, createFakeClock, type FakeClock, systemClock } from "./clock.js";
 export {
   conceptAt,
@@ -6,6 +14,7 @@ export {
   resolveAsOf,
 } from "./concepts/asof.js";
 export {
+  type AgentWriteMode,
   type ChangeContext,
   type ChangeKind,
   type ChangeScope,
@@ -34,6 +43,7 @@ export type {
   WriteResult,
 } from "./concepts/types.js";
 export * from "./contracts/index.js";
+export { createDesk, type Desk, type DeskOptions, type OpenDeskOptions, openDesk } from "./desk.js";
 export { ERROR_CODES, type ErrorCode, isLoredeskError, LoredeskError } from "./errors.js";
 export {
   CONCEPT_STATUSES,

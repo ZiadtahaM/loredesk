@@ -1,5 +1,6 @@
 import { createTwoFilesPatch } from "diff";
 import type { Clock } from "../clock.js";
+import type { ChangeSummary, ListChangesQuery } from "../contracts/rest.js";
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId, parseActorId, parseChangeId, validateConceptId } from "../ids.js";
@@ -42,6 +43,9 @@ import type {
 } from "./types.js";
 
 export type ChangeKind = "write" | "import" | "revert" | "sleep" | "task";
+
+/** Policy controlling whether agents may publish concepts directly or must write drafts. */
+export type AgentWriteMode = "draft" | "published";
 
 export interface ConceptRow {
   id: string;
@@ -153,10 +157,12 @@ interface PlannedWrite {
 export class ChangeService {
   readonly #storage: Storage;
   readonly #clock: Clock;
+  readonly #agentWrites: AgentWriteMode;
 
-  constructor(options: { storage: Storage; clock: Clock }) {
+  constructor(options: { storage: Storage; clock: Clock; agentWrites?: AgentWriteMode }) {
     this.#storage = options.storage;
     this.#clock = options.clock;
+    this.#agentWrites = options.agentWrites ?? "published";
   }
 
   /** Create (no expected_version) or update (expected_version = current) a concept. */
@@ -178,7 +184,8 @@ export class ChangeService {
     options: WriteBatchOptions = {},
   ): Promise<WriteBatchResult> {
     // Input shapes are validated by the zod contracts; core checks domain rules.
-    parseActorId(actor);
+    const actorRef = parseActorId(actor);
+    const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
     const seen = new Set<string>();
     for (const input of inputs) {
       validateConceptId(input.id);
@@ -191,7 +198,7 @@ export class ChangeService {
     }
     return this.#storage.transaction(async (tx) => {
       const plans: PlannedWrite[] = [];
-      for (const input of inputs) plans.push(await planWrite(tx, input));
+      for (const input of inputs) plans.push(await planWrite(tx, input, draftOnly));
       const changed = plans.filter((p) => !p.noop);
       let change: ChangeContext | undefined;
       if (changed.length > 0) {
@@ -481,13 +488,56 @@ export class ChangeService {
     });
   }
 
+  /** Lists recorded changes, newest first, optionally filtered by actor or kind. */
+  async listChanges(query: ListChangesQuery = {}): Promise<ChangeSummary[]> {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (query.actor !== undefined) {
+      clauses.push("actor = ?");
+      params.push(query.actor);
+    }
+    if (query.kind !== undefined) {
+      clauses.push("kind = ?");
+      params.push(query.kind);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
+    params.push(limit);
+    const rows = await this.#storage.all<{
+      id: number;
+      at: string;
+      actor: string | null;
+      kind: ChangeKind;
+      message: string | null;
+      reverts: number | null;
+    }>(
+      `SELECT id, at, actor, kind, message, reverts FROM changes ${where} ORDER BY id DESC LIMIT ?`,
+      params,
+    );
+    return rows.map((row) => {
+      const summary: ChangeSummary = {
+        id: formatChangeId(row.id),
+        at: row.at,
+        kind: row.kind,
+      };
+      if (row.actor !== null) summary.actor = row.actor;
+      if (row.message !== null) summary.message = row.message;
+      if (row.reverts !== null) summary.reverts = formatChangeId(row.reverts);
+      return summary;
+    });
+  }
+
   /** Resolves as_of (change id, tag or ISO date) to a change number. */
   resolveAsOf(asOf: string): Promise<number> {
     return resolveAsOf(this.#storage, asOf);
   }
 }
 
-async function planWrite(tx: Storage, input: WriteInput): Promise<PlannedWrite> {
+async function planWrite(
+  tx: Storage,
+  input: WriteInput,
+  draftOnly: boolean,
+): Promise<PlannedWrite> {
   const current = await getRow(tx, input.id);
   if (current && input.expected_version !== current.version) {
     throw new LoredeskError(
@@ -507,13 +557,21 @@ async function planWrite(tx: Storage, input: WriteInput): Promise<PlannedWrite> 
     });
   }
   const previous = current ? await loadState(tx, current) : undefined;
+  const status = input.status ?? previous?.status ?? (draftOnly ? "draft" : "published");
+  if (draftOnly && status === "published") {
+    throw new LoredeskError("FORBIDDEN", "Agents may only write drafts in draft-only mode", {
+      id: input.id,
+      status,
+    });
+  }
   // ASSUMPTION: on update, omitted optional fields keep their current values
-  // (patch semantics); type and body are always given. New concepts are published.
+  // (patch semantics); type and body are always given. New concepts are published
+  // unless agentWrites is 'draft' and the caller is an agent.
   const next: ConceptState = {
     type: input.type,
     tags: input.tags ?? previous?.tags ?? [],
     extra: input.extra ?? previous?.extra ?? {},
-    status: input.status ?? previous?.status ?? "published",
+    status,
     body: input.body,
   };
   for (const key of ["title", "description", "resource"] as const) {

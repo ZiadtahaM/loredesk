@@ -12,6 +12,7 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "vitest run",
+    "test:contracts": "vitest run packages/server/src/**/*.contract.test.ts",
     "check:deps": "node scripts/check-deps.mjs",
     "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm check:deps"
   },

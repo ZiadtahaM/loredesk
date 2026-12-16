@@ -13,5 +13,12 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.13",
+    "@loredesk/core": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "hono": "^5.0.3",
+    "zod": "^4.6.7"
   }
 }

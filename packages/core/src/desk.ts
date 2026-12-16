@@ -1,0 +1,84 @@
+import { ActorService } from "./actors.js";
+import { type Clock, systemClock } from "./clock.js";
+import { type AgentWriteMode, ChangeService } from "./concepts/change-service.js";
+import type { RandomBytes } from "./ids.js";
+import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
+import { SearchService } from "./search/search-service.js";
+import { openDatabase } from "./storage/open.js";
+import type { Storage } from "./storage/types.js";
+import { InboxService } from "./tasks/inbox-service.js";
+import { ProjectService } from "./tasks/project-service.js";
+import { TaskService } from "./tasks/task-service.js";
+
+export interface DeskOptions {
+  storage: Storage;
+  clock?: Clock;
+  agentWrites?: AgentWriteMode;
+  random?: RandomBytes;
+  scratch?: Pick<ScratchServiceOptions, "maxBytes" | "maxKeys" | "defaultTtlMs">;
+}
+
+export interface OpenDeskOptions extends Omit<DeskOptions, "storage"> {
+  /** SQLite file path or ':memory:'. */
+  path?: string;
+}
+
+export interface Desk {
+  readonly storage: Storage;
+  readonly clock: Clock;
+  readonly agentWrites: AgentWriteMode;
+  readonly actors: ActorService;
+  readonly changes: ChangeService;
+  readonly search: SearchService;
+  readonly projects: ProjectService;
+  readonly tasks: TaskService;
+  readonly inbox: InboxService;
+  readonly scratch: ScratchService;
+  close(): Promise<void>;
+}
+
+/** Wires all core services around an open Storage handle. */
+export function createDesk(options: DeskOptions): Desk {
+  const clock = options.clock ?? systemClock;
+  const agentWrites: AgentWriteMode = options.agentWrites ?? "published";
+  const actors = new ActorService({ storage: options.storage, clock });
+  const changes = new ChangeService({ storage: options.storage, clock, agentWrites });
+  const search = new SearchService({ storage: options.storage });
+  const projects = new ProjectService({ changes });
+  const tasks = new TaskService(
+    options.random === undefined ? { changes } : { changes, random: options.random },
+  );
+  const inbox = new InboxService({ storage: options.storage, clock });
+  const scratch = new ScratchService({
+    storage: options.storage,
+    clock,
+    ...options.scratch,
+  });
+
+  return {
+    storage: options.storage,
+    clock,
+    agentWrites,
+    actors,
+    changes,
+    search,
+    projects,
+    tasks,
+    inbox,
+    scratch,
+    close: () => options.storage.close(),
+  };
+}
+
+/** Opens and migrates a SQLite database and returns a wired Desk. */
+export async function openDesk(options: OpenDeskOptions = {}): Promise<Desk> {
+  const clock = options.clock ?? systemClock;
+  const storage = await openDatabase(
+    options.path === undefined ? { clock } : { path: options.path, clock },
+  );
+  const deskOptions: DeskOptions = { storage, clock };
+  if (options.agentWrites !== undefined) deskOptions.agentWrites = options.agentWrites;
+  if (options.random !== undefined) deskOptions.random = options.random;
+  if (options.scratch !== undefined) deskOptions.scratch = options.scratch;
+  return createDesk(deskOptions);
+}

@@ -1,2 +1,32 @@
-/** Placeholder for @loredesk/server; replaced by later milestones. */
-export const packageName = "@loredesk/server";
+export { ACTOR_HEADER, DEFAULT_LOCAL_ACTOR, resolveHttpActor } from "./actor.js";
+export { type CreateAppOptions, createApp } from "./app.js";
+export {
+  discoveryFilePath,
+  type FindRunningServerOptions,
+  findRunningServer,
+  probeServerHealth,
+  removeServerDiscovery,
+  type ServerDiscoveryInfo,
+  writeServerDiscovery,
+} from "./discovery.js";
+export { callTool } from "./mcp/dispatch.js";
+export { handleMcpHttpRequest, type McpHttpOptions } from "./mcp/http.js";
+export {
+  type CreateMcpServerOptions,
+  createMcpServer,
+  MCP_SERVER_NAME,
+  MCP_SERVER_VERSION,
+} from "./mcp/server.js";
+export {
+  createMcpProxyServer,
+  type McpProxyHandle,
+  type McpProxyOptions,
+  type StartStdioMcpOptions,
+  type StdioMcpHandle,
+  startStdioMcp,
+} from "./mcp/stdio.js";
+export {
+  type RunningNodeServer,
+  type StartNodeServerOptions,
+  startNodeServer,
+} from "./node-server.js";
