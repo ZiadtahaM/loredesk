@@ -2773,12 +2773,16 @@ textarea {
 }
 
 .local-graph-box {
-  height: 220px;
+  height: 276px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--graph-canvas-bg);
   position: relative;
   overflow: hidden;
+}
+
+.local-graph-box.local-graph-box-2hop {
+  height: 356px;
 }
 
 .swatch {

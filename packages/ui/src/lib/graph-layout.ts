@@ -22,11 +22,25 @@ export interface SigmaNodeAttributes {
   orphan: boolean;
   isCenter?: boolean;
   isHub?: boolean;
+  /** Hop distance from center in local graphs (0 = center, 1 = 1-hop, 2+ = outer). */
+  hop?: number;
+}
+
+export interface LabelVariant {
+  label: string;
+  lines: string[];
+  textWidth: number;
+  textHeight: number;
+  truncated?: boolean;
 }
 
 export interface LabelCandidate {
   id: string;
   label: string;
+  /** Optional pre-wrapped lines for multi-line rendering. */
+  lines?: string[];
+  /** Optional ordered fallback variants from fullest (preferred) to shortest ellipsized form. */
+  variants?: readonly LabelVariant[];
   /** Viewport X coordinate in CSS pixels. */
   x: number;
   /** Viewport Y coordinate in CSS pixels. */
@@ -41,6 +55,8 @@ export interface LabelCandidate {
   priority: number;
   /** Whether to try alternate slots (above/right/left) when the default below slot collides. */
   allowOffset?: boolean;
+  /** When set, prefer outward radial 8-compass slots away from this origin (for radial local graphs). */
+  radialOrigin?: { x: number; y: number };
   /** Always place even if colliding (reserved for the actively hovered node). */
   force?: boolean;
   /** Whether the label should render in bold/accented weight (selected or hovered). */
@@ -54,6 +70,10 @@ export interface LabelCandidate {
 export interface PlacedLabel {
   id: string;
   label: string;
+  /** Lines to render (single-element array for single-line labels). */
+  lines?: string[];
+  /** True if the placed variant was shortened with an ellipsis. */
+  truncated?: boolean;
   /** Center X of the label text in CSS pixels. */
   textX: number;
   /** Baseline/middle Y of the label text in CSS pixels. */
@@ -86,6 +106,195 @@ export interface PlaceLabelsOptions {
   padY?: number;
   /** Node circles that labels belonging to other nodes should avoid overlapping. */
   nodeObstacles?: readonly NodeObstacle[];
+  /** Extra clearance around other node circles (default 4). */
+  nodeObstacleMargin?: number;
+  /** Extra clearance around the label's own node circle (default 2). */
+  ownNodeMargin?: number;
+}
+
+function truncateLineToWidth(
+  text: string,
+  maxWidth: number,
+  measure: (s: string) => number,
+): string {
+  const trimmed = text.trim();
+  if (trimmed === "" || measure(trimmed) <= maxWidth) return trimmed;
+  const ellipsis = "…";
+  const ellipsisW = measure(ellipsis);
+  if (ellipsisW >= maxWidth) return ellipsis;
+
+  let lo = 1;
+  let hi = trimmed.length;
+  let best = 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = `${trimmed.slice(0, mid).replace(/[\s\-/:,;]+$/, "")}${ellipsis}`;
+    if (measure(candidate) <= maxWidth) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  // Prefer snapping back to a word boundary if it retains at least 72% of the allowed width
+  const rawPrefix = trimmed.slice(0, best);
+  const lastBreak = Math.max(rawPrefix.lastIndexOf(" "), rawPrefix.lastIndexOf("/"));
+  if (lastBreak >= 3) {
+    const snapped = `${rawPrefix.slice(0, lastBreak).replace(/[\s\-/:,;]+$/, "")}${ellipsis}`;
+    if (measure(snapped) >= maxWidth * 0.72) {
+      return snapped;
+    }
+  }
+
+  const cut = rawPrefix.replace(/[\s\-/:,;]+$/, "");
+  return `${cut || trimmed.slice(0, 1)}${ellipsis}`;
+}
+
+/**
+ * Wraps `text` into at most `maxLines` balanced lines within `maxWidth`, shortening with an
+ * ellipsis only when the full text cannot fit.
+ */
+export function wrapLabelText(
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+  measure: (s: string) => number,
+): { lines: string[]; width: number; truncated: boolean } {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (cleaned === "") return { lines: [], width: 0, truncated: false };
+
+  const fullWidth = measure(cleaned);
+  if (fullWidth <= maxWidth || maxLines <= 1) {
+    if (fullWidth <= maxWidth) {
+      return { lines: [cleaned], width: fullWidth, truncated: false };
+    }
+    const short = truncateLineToWidth(cleaned, maxWidth, measure);
+    return { lines: [short], width: measure(short), truncated: true };
+  }
+
+  // Tokenize on spaces while also allowing clean splits after hyphens or slashes for long slugs
+  const words = cleaned.split(" ");
+  if (maxLines >= 2 && words.length >= 2) {
+    let best2: { lines: [string, string]; width: number; spread: number } | null = null;
+    for (let i = 1; i < words.length; i++) {
+      const l1 = words.slice(0, i).join(" ");
+      const l2 = words.slice(i).join(" ");
+      const w1 = measure(l1);
+      const w2 = measure(l2);
+      const maxW = Math.max(w1, w2);
+      const spread = Math.abs(w1 - w2);
+      if (
+        maxW <= maxWidth &&
+        (!best2 || maxW < best2.width || (maxW === best2.width && spread < best2.spread))
+      ) {
+        best2 = { lines: [l1, l2], width: maxW, spread };
+      }
+    }
+    if (best2) {
+      return { lines: best2.lines, width: best2.width, truncated: false };
+    }
+  }
+
+  if (maxLines === 3 && words.length >= 3 && words.length <= 18) {
+    let best3: { lines: [string, string, string]; width: number; spread: number } | null = null;
+    for (let i = 1; i < words.length - 1; i++) {
+      const l1 = words.slice(0, i).join(" ");
+      const w1 = measure(l1);
+      if (w1 > maxWidth) break;
+      for (let j = i + 1; j < words.length; j++) {
+        const l2 = words.slice(i, j).join(" ");
+        const w2 = measure(l2);
+        if (w2 > maxWidth) break;
+        const l3 = words.slice(j).join(" ");
+        const w3 = measure(l3);
+        if (w3 > maxWidth) continue;
+        const maxW = Math.max(w1, w2, w3);
+        const minW = Math.min(w1, w2, w3);
+        const spread = maxW - minW;
+        if (!best3 || maxW < best3.width || (maxW === best3.width && spread < best3.spread)) {
+          best3 = { lines: [l1, l2, l3], width: maxW, spread };
+        }
+      }
+    }
+    if (best3) {
+      return { lines: best3.lines, width: best3.width, truncated: false };
+    }
+  }
+
+  // Greedy multi-line wrap with hyphen/slash sub-splitting when a single token exceeds maxWidth
+  const tokens: string[] = [];
+  for (const word of words) {
+    if (measure(word) <= maxWidth) {
+      tokens.push(word);
+    } else {
+      const parts = word.split(/(?<=[-/])/);
+      tokens.push(...parts.filter((p) => p !== ""));
+    }
+  }
+
+  const lines: string[] = [];
+  let idx = 0;
+  while (idx < tokens.length && lines.length < maxLines) {
+    const isLastLine = lines.length === maxLines - 1;
+    if (isLastLine) {
+      let rest = "";
+      for (let j = idx; j < tokens.length; j++) {
+        const tok = tokens[j] ?? "";
+        if (rest === "") {
+          rest = tok;
+        } else {
+          const prev = tokens[j - 1] ?? "";
+          rest += prev.endsWith("-") || prev.endsWith("/") ? tok : ` ${tok}`;
+        }
+      }
+      if (measure(rest) <= maxWidth) {
+        lines.push(rest);
+        return {
+          lines,
+          width: Math.max(...lines.map((l) => measure(l))),
+          truncated: false,
+        };
+      }
+      const short = truncateLineToWidth(rest, maxWidth, measure);
+      lines.push(short);
+      return {
+        lines,
+        width: Math.max(...lines.map((l) => measure(l))),
+        truncated: true,
+      };
+    }
+
+    let current = tokens[idx] ?? "";
+    idx += 1;
+    if (measure(current) > maxWidth) {
+      current = truncateLineToWidth(current, maxWidth, measure);
+      lines.push(current);
+      return {
+        lines,
+        width: Math.max(...lines.map((l) => measure(l))),
+        truncated: true,
+      };
+    }
+    while (idx < tokens.length) {
+      const nextTok = tokens[idx] ?? "";
+      const prevTok = tokens[idx - 1] ?? "";
+      const joined =
+        prevTok.endsWith("-") || prevTok.endsWith("/")
+          ? `${current}${nextTok}`
+          : `${current} ${nextTok}`;
+      if (measure(joined) <= maxWidth) {
+        current = joined;
+        idx += 1;
+      } else {
+        break;
+      }
+    }
+    lines.push(current);
+  }
+
+  const width = lines.length > 0 ? Math.max(...lines.map((l) => measure(l))) : 0;
+  return { lines, width, truncated: idx < tokens.length };
 }
 
 function boxIntersectsCircle(
@@ -118,8 +327,9 @@ function boxesIntersect(
 /**
  * Greedy priority-ordered label placement with exact AABB collision avoidance.
  * Labels default to centered below their node; high-priority labels (`allowOffset: true`)
- * fall back to above / right / left slots before skipping so important hub and neighbor
- * labels stay readable without ever overlapping.
+ * fall back to above / right / left slots (or radial 8-compass slots when `radialOrigin` is set)
+ * and optional compact variants before skipping so important hub and neighbor labels stay readable
+ * without ever overlapping.
  */
 export function placeGraphLabels(
   candidates: readonly LabelCandidate[],
@@ -130,6 +340,8 @@ export function placeGraphLabels(
   const gapY = options.gapY ?? 6;
   const padX = options.padX ?? 5;
   const padY = options.padY ?? 2;
+  const nodeObstacleMargin = options.nodeObstacleMargin ?? 4;
+  const ownNodeMargin = options.ownNodeMargin ?? 2;
 
   const sorted = candidates
     .slice()
@@ -148,6 +360,13 @@ export function placeGraphLabels(
     return Math.max(lo, Math.min(hi, cx));
   };
 
+  const clampCenterY = (cy: number, halfH: number): number => {
+    const lo = minTop + halfH;
+    const hi = maxBottom - halfH;
+    if (lo > hi) return (minTop + maxBottom) / 2;
+    return Math.max(lo, Math.min(hi, cy));
+  };
+
   const makeBox = (cx: number, cy: number, halfW: number, halfH: number) => ({
     left: cx - halfW,
     top: cy - halfH,
@@ -161,6 +380,194 @@ export function placeGraphLabels(
     box.top >= minTop - 1 &&
     box.bottom <= maxBottom + 1;
 
+  const buildSlots = (
+    c: LabelCandidate,
+    halfW: number,
+    halfH: number,
+  ): Array<{ cx: number; cy: number }> => {
+    const allowOffset = c.allowOffset ?? true;
+    if (!c.radialOrigin) {
+      const nodeGap = c.nodeRadius + halfH + 5;
+      const belowX = clampCenterX(c.x, halfW);
+      const belowY = c.y + nodeGap;
+      const slots: Array<{ cx: number; cy: number }> = [{ cx: belowX, cy: belowY }];
+      if (allowOffset) {
+        const aboveY = c.y - nodeGap;
+        const rightX = c.x + c.nodeRadius + halfW + 6;
+        const leftX = c.x - c.nodeRadius - halfW - 6;
+        slots.push(
+          { cx: belowX, cy: aboveY },
+          { cx: clampCenterX(rightX, halfW), cy: c.y },
+          { cx: clampCenterX(leftX, halfW), cy: c.y },
+        );
+      }
+      return slots;
+    }
+
+    const gap = 4;
+    const vGap = c.nodeRadius + halfH + gap;
+    const hGap = c.nodeRadius + halfW + gap;
+    // True 45-degree corner diagonal: nearest box corner sits at radius (nodeRadius + gap)
+    const diagCorner = (c.nodeRadius + gap) * Math.SQRT1_2;
+    const diagX = halfW + diagCorner;
+    const diagY = halfH + diagCorner;
+    const nudgeX = Math.max(12, halfW * 0.62);
+    const nudgeY = Math.max(8, halfH * 0.62);
+    const vGapFar = vGap + 5;
+
+    const rawSlots: Array<{ cx: number; cy: number; dirX: number; dirY: number; bonus: number }> = [
+      { cx: clampCenterX(c.x, halfW), cy: c.y + vGap, dirX: 0, dirY: 1, bonus: 0.16 },
+      { cx: clampCenterX(c.x, halfW), cy: c.y - vGap, dirX: 0, dirY: -1, bonus: 0.16 },
+      { cx: clampCenterX(c.x + hGap, halfW), cy: c.y, dirX: 1, dirY: 0, bonus: 0.1 },
+      { cx: clampCenterX(c.x - hGap, halfW), cy: c.y, dirX: -1, dirY: 0, bonus: 0.1 },
+      // 45-degree corner diagonal slots that clear the node circle cleanly
+      {
+        cx: clampCenterX(c.x + diagX, halfW),
+        cy: c.y + diagY,
+        dirX: Math.SQRT1_2,
+        dirY: Math.SQRT1_2,
+        bonus: 0.06,
+      },
+      {
+        cx: clampCenterX(c.x - diagX, halfW),
+        cy: c.y + diagY,
+        dirX: -Math.SQRT1_2,
+        dirY: Math.SQRT1_2,
+        bonus: 0.06,
+      },
+      {
+        cx: clampCenterX(c.x + diagX, halfW),
+        cy: c.y - diagY,
+        dirX: Math.SQRT1_2,
+        dirY: -Math.SQRT1_2,
+        bonus: 0.06,
+      },
+      {
+        cx: clampCenterX(c.x - diagX, halfW),
+        cy: c.y - diagY,
+        dirX: -Math.SQRT1_2,
+        dirY: -Math.SQRT1_2,
+        bonus: 0.06,
+      },
+      // Shifted N/S and E/W slots tuck labels into tight gaps between ring-1 and ring-2
+      {
+        cx: clampCenterX(c.x + nudgeX, halfW),
+        cy: c.y + vGap,
+        dirX: 0.42,
+        dirY: 0.91,
+        bonus: -0.06,
+      },
+      {
+        cx: clampCenterX(c.x - nudgeX, halfW),
+        cy: c.y + vGap,
+        dirX: -0.42,
+        dirY: 0.91,
+        bonus: -0.06,
+      },
+      {
+        cx: clampCenterX(c.x + nudgeX, halfW),
+        cy: c.y - vGap,
+        dirX: 0.42,
+        dirY: -0.91,
+        bonus: -0.06,
+      },
+      {
+        cx: clampCenterX(c.x - nudgeX, halfW),
+        cy: c.y - vGap,
+        dirX: -0.42,
+        dirY: -0.91,
+        bonus: -0.06,
+      },
+      {
+        cx: clampCenterX(c.x + hGap, halfW),
+        cy: c.y + nudgeY,
+        dirX: 0.91,
+        dirY: 0.42,
+        bonus: -0.1,
+      },
+      {
+        cx: clampCenterX(c.x + hGap, halfW),
+        cy: c.y - nudgeY,
+        dirX: 0.91,
+        dirY: -0.42,
+        bonus: -0.1,
+      },
+      {
+        cx: clampCenterX(c.x - hGap, halfW),
+        cy: c.y + nudgeY,
+        dirX: -0.91,
+        dirY: 0.42,
+        bonus: -0.1,
+      },
+      {
+        cx: clampCenterX(c.x - hGap, halfW),
+        cy: c.y - nudgeY,
+        dirX: -0.91,
+        dirY: -0.42,
+        bonus: -0.1,
+      },
+      // Slightly further N/S slots when an adjacent label barely grazes the closer corner
+      { cx: clampCenterX(c.x, halfW), cy: c.y + vGapFar, dirX: 0, dirY: 1, bonus: -0.26 },
+      { cx: clampCenterX(c.x, halfW), cy: c.y - vGapFar, dirX: 0, dirY: -1, bonus: -0.26 },
+      {
+        cx: clampCenterX(c.x + nudgeX, halfW),
+        cy: c.y + vGapFar,
+        dirX: 0.42,
+        dirY: 0.91,
+        bonus: -0.32,
+      },
+      {
+        cx: clampCenterX(c.x - nudgeX, halfW),
+        cy: c.y + vGapFar,
+        dirX: -0.42,
+        dirY: 0.91,
+        bonus: -0.32,
+      },
+      {
+        cx: clampCenterX(c.x + nudgeX, halfW),
+        cy: c.y - vGapFar,
+        dirX: 0.42,
+        dirY: -0.91,
+        bonus: -0.32,
+      },
+      {
+        cx: clampCenterX(c.x - nudgeX, halfW),
+        cy: c.y - vGapFar,
+        dirX: -0.42,
+        dirY: -0.91,
+        bonus: -0.32,
+      },
+    ];
+
+    const dx = c.x - c.radialOrigin.x;
+    const dy = c.y - c.radialOrigin.y;
+    const dist = Math.hypot(dx, dy);
+    const ordered =
+      dist < 10
+        ? rawSlots
+        : (() => {
+            const ux = dx / dist;
+            const uy = dy / dist;
+            return rawSlots.slice().sort((a, b) => {
+              const scoreA = a.dirX * ux + a.dirY * uy + a.bonus;
+              const scoreB = b.dirX * ux + b.dirY * uy + b.bonus;
+              return scoreB - scoreA;
+            });
+          })();
+
+    const deduped: Array<{ cx: number; cy: number }> = [];
+    for (const slot of ordered) {
+      if (
+        !deduped.some((prev) => Math.abs(prev.cx - slot.cx) < 1 && Math.abs(prev.cy - slot.cy) < 1)
+      ) {
+        deduped.push({ cx: slot.cx, cy: slot.cy });
+      }
+    }
+    return deduped;
+  };
+
+  const obstacles = options.nodeObstacles ?? [];
+
   for (const c of sorted) {
     if (c.label.trim() === "") continue;
     // Skip nodes well outside the visible viewport
@@ -173,65 +580,98 @@ export function placeGraphLabels(
       continue;
     }
 
-    const halfW = c.textWidth / 2 + padX;
-    const halfH = c.textHeight / 2 + padY;
-    const nodeGap = c.nodeRadius + halfH + 5;
+    const variants: readonly LabelVariant[] =
+      c.variants && c.variants.length > 0
+        ? c.variants
+        : [
+            {
+              label: c.label,
+              lines: c.lines ?? [c.label],
+              textWidth: c.textWidth,
+              textHeight: c.textHeight,
+              truncated: false,
+            },
+          ];
 
-    const belowX = clampCenterX(c.x, halfW);
-    const belowY = c.y + nodeGap;
+    let chosen: {
+      cx: number;
+      cy: number;
+      box: PlacedLabel["box"];
+      variant: LabelVariant;
+    } | null = null;
 
-    const slots: Array<{ cx: number; cy: number }> = [{ cx: belowX, cy: belowY }];
-    const allowOffset = c.allowOffset ?? true;
-    if (allowOffset) {
-      const aboveY = c.y - nodeGap;
-      const rightX = c.x + c.nodeRadius + halfW + 6;
-      const leftX = c.x - c.nodeRadius - halfW - 6;
-      slots.push(
-        { cx: belowX, cy: aboveY },
-        { cx: clampCenterX(rightX, halfW), cy: c.y },
-        { cx: clampCenterX(leftX, halfW), cy: c.y },
-      );
-    }
+    for (const variant of variants) {
+      const halfW = variant.textWidth / 2 + padX;
+      const halfH = variant.textHeight / 2 + padY;
+      const slots = buildSlots(c, halfW, halfH);
 
-    let chosen: { cx: number; cy: number; box: PlacedLabel["box"] } | null = null;
-    const obstacles = options.nodeObstacles ?? [];
-    for (const slot of slots) {
-      const box = makeBox(slot.cx, slot.cy, halfW, halfH);
-      if (!c.force && !fitsViewport(box)) continue;
-      // Guard against viewport clamping pushing a right/left label back over its own node circle
-      if (boxIntersectsCircle(box, c.x, c.y, c.nodeRadius + 2)) continue;
-      let hit = false;
-      for (const other of placed) {
-        if (boxesIntersect(box, other.box, gapX, gapY)) {
-          hit = true;
-          break;
-        }
-      }
-      if (!hit && obstacles.length > 0) {
-        for (const obs of obstacles) {
-          if (obs.id === c.id) continue;
-          if (boxIntersectsCircle(box, obs.x, obs.y, obs.radius + 4)) {
+      for (const slot of slots) {
+        const box = makeBox(slot.cx, slot.cy, halfW, halfH);
+        if (!c.force && !fitsViewport(box)) continue;
+        // Guard against viewport clamping pushing a right/left label back over its own node circle
+        if (boxIntersectsCircle(box, c.x, c.y, c.nodeRadius + ownNodeMargin)) continue;
+        let hit = false;
+        for (const other of placed) {
+          if (boxesIntersect(box, other.box, gapX, gapY)) {
             hit = true;
             break;
           }
         }
+        if (!hit && obstacles.length > 0) {
+          for (const obs of obstacles) {
+            if (obs.id === c.id) continue;
+            if (boxIntersectsCircle(box, obs.x, obs.y, obs.radius + nodeObstacleMargin)) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (!hit) {
+          chosen = { cx: slot.cx, cy: slot.cy, box, variant };
+          break;
+        }
       }
-      if (!hit) {
-        chosen = { cx: slot.cx, cy: slot.cy, box };
-        break;
-      }
+      if (chosen) break;
     }
 
     if (!chosen && c.force) {
-      const clampedY = Math.max(minTop + halfH, Math.min(maxBottom - halfH, belowY));
-      const box = makeBox(belowX, clampedY, halfW, halfH);
-      chosen = { cx: belowX, cy: clampedY, box };
+      const primary = variants[0];
+      if (primary) {
+        const halfW = primary.textWidth / 2 + padX;
+        const halfH = primary.textHeight / 2 + padY;
+        const gap = c.radialOrigin ? 4 : 5;
+        const preferAbove = c.y > (minTop + maxBottom) / 2;
+        const primaryY = preferAbove
+          ? c.y - c.nodeRadius - halfH - gap
+          : c.y + c.nodeRadius + halfH + gap;
+        const altY = preferAbove
+          ? c.y + c.nodeRadius + halfH + gap
+          : c.y - c.nodeRadius - halfH - gap;
+        const forcedX = clampCenterX(c.x, halfW);
+        const tryPrimary = makeBox(forcedX, primaryY, halfW, halfH);
+        const tryAlt = makeBox(forcedX, altY, halfW, halfH);
+        if (fitsViewport(tryPrimary)) {
+          chosen = { cx: forcedX, cy: primaryY, box: tryPrimary, variant: primary };
+        } else if (fitsViewport(tryAlt)) {
+          chosen = { cx: forcedX, cy: altY, box: tryAlt, variant: primary };
+        } else {
+          const clampedY = clampCenterY(primaryY, halfH);
+          chosen = {
+            cx: forcedX,
+            cy: clampedY,
+            box: makeBox(forcedX, clampedY, halfW, halfH),
+            variant: primary,
+          };
+        }
+      }
     }
 
     if (chosen) {
       placed.push({
         id: c.id,
-        label: c.label,
+        label: chosen.variant.label,
+        ...(chosen.variant.lines.length > 0 ? { lines: chosen.variant.lines } : {}),
+        ...(chosen.variant.truncated ? { truncated: true } : {}),
         textX: chosen.cx,
         textY: chosen.cy,
         box: chosen.box,
@@ -416,6 +856,10 @@ const LOCAL_OUTER_RADIUS = 280;
 export interface BuildLocalOptions {
   /** Label nodes by concept id (e.g. "company/pricing") or title (default "title"). */
   labelMode?: "title" | "id";
+  /** Compact sidebar sizing and ring spacing tuned for the Concept page mini graph card. */
+  compact?: boolean;
+  /** Dark theme flag for center-node contrast in compact mode. */
+  isDark?: boolean;
 }
 
 /**
@@ -426,6 +870,7 @@ export function buildLocalGraph(
   centerId: string,
   options: BuildLocalOptions = {},
 ): Graph<SigmaNodeAttributes, SigmaEdgeAttributes> {
+  const compact = Boolean(options.compact);
   const graph = new Graph<SigmaNodeAttributes, SigmaEdgeAttributes>({
     type: "directed",
     multi: false,
@@ -488,20 +933,27 @@ export function buildLocalGraph(
     .filter((n) => n.id !== centerId && !dist.has(n.id))
     .sort((a, b) => a.folder.localeCompare(b.folder) || a.id.localeCompare(b.id));
 
+  const hasRing2 = ring2Connected.length > 0 || disconnected.length > 0;
+  const ring1Radius = compact ? (hasRing2 ? 120 : 104) : LOCAL_RING1_RADIUS;
+  const ring2Radius = compact ? 232 : LOCAL_RING2_RADIUS;
+  const outerRadius = compact ? 296 : LOCAL_OUTER_RADIUS;
+  // Slightly taller radial aspect ratio in compact mode uses portrait card space for vertical label separation
+  const yScale = compact ? (hasRing2 ? 1.42 : 1.06) : 1;
+
   const angles = new Map<string, number>();
   const positions = new Map<string, { x: number; y: number }>();
   if (nodeMap.has(centerId)) {
     positions.set(centerId, { x: 0, y: 0 });
   }
 
-  // Slight angular offset avoids horizontal colinearity with right-aligned labels
+  // Slight angular offset avoids horizontal colinearity with side labels
   const startAngle = ring1.length === 2 ? -Math.PI / 5 : -Math.PI / 6;
   ring1.forEach((node, idx) => {
     const angle = startAngle + (2 * Math.PI * idx) / Math.max(1, ring1.length);
     angles.set(node.id, angle);
     positions.set(node.id, {
-      x: Math.cos(angle) * LOCAL_RING1_RADIUS,
-      y: Math.sin(angle) * LOCAL_RING1_RADIUS,
+      x: Math.cos(angle) * ring1Radius,
+      y: Math.sin(angle) * ring1Radius * yScale,
     });
   });
 
@@ -522,6 +974,7 @@ export function buildLocalGraph(
   }
 
   const sectorWidth = (2 * Math.PI) / Math.max(1, ring1.length);
+  const ring2Angles: Array<{ id: string; angle: number }> = [];
   for (const [pId, group] of byParent) {
     const baseAngle = angles.get(pId) ?? 0;
     const maxSpread = ring1.length <= 1 ? Math.PI * 1.4 : sectorWidth * 0.78;
@@ -529,11 +982,55 @@ export function buildLocalGraph(
     group.forEach((node, idx) => {
       const offset = group.length === 1 ? 0 : (idx / (group.length - 1) - 0.5) * spread;
       const angle = baseAngle + offset;
-      positions.set(node.id, {
-        x: Math.cos(angle) * LOCAL_RING2_RADIUS,
-        y: Math.sin(angle) * LOCAL_RING2_RADIUS,
+      ring2Angles.push({ id: node.id, angle });
+    });
+  }
+
+  // In compact mode, relax ring-2 angles around the circle so crowded sectors never overlap circles
+  if (compact && ring2Angles.length > 1) {
+    const TWO_PI = Math.PI * 2;
+    const norm = ring2Angles
+      .map((item) => ({
+        id: item.id,
+        angle: ((item.angle % TWO_PI) + TWO_PI) % TWO_PI,
+      }))
+      .sort((a, b) => a.angle - b.angle || a.id.localeCompare(b.id));
+
+    const minGap = Math.min(0.58, (TWO_PI * 0.92) / norm.length);
+    for (let iter = 0; iter < 14; iter++) {
+      let moved = false;
+      for (let i = 0; i < norm.length; i++) {
+        const cur = norm[i];
+        const next = norm[(i + 1) % norm.length];
+        if (!cur || !next) continue;
+        // Keep angles unwrapped on R so circular pushes never flip ordering across 0/2π
+        const rawDiff =
+          i === norm.length - 1 ? next.angle + TWO_PI - cur.angle : next.angle - cur.angle;
+        if (rawDiff < minGap) {
+          const push = (minGap - rawDiff) * 0.5;
+          cur.angle -= push;
+          next.angle += push;
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+
+    const stagger = norm.length >= 12;
+    norm.forEach((item, idx) => {
+      const r = stagger ? ring2Radius * (idx % 2 === 0 ? 0.93 : 1.13) : ring2Radius;
+      positions.set(item.id, {
+        x: Math.cos(item.angle) * r,
+        y: Math.sin(item.angle) * r * yScale,
       });
     });
+  } else {
+    for (const item of ring2Angles) {
+      positions.set(item.id, {
+        x: Math.cos(item.angle) * ring2Radius,
+        y: Math.sin(item.angle) * ring2Radius * yScale,
+      });
+    }
   }
 
   // Spread any disconnected nodes on a distinct outer ring so they never overlap
@@ -542,35 +1039,71 @@ export function buildLocalGraph(
       (2 * Math.PI * idx) / Math.max(1, disconnected.length) +
       Math.PI / Math.max(2, disconnected.length);
     positions.set(node.id, {
-      x: Math.cos(angle) * LOCAL_OUTER_RADIUS,
-      y: Math.sin(angle) * LOCAL_OUTER_RADIUS,
+      x: Math.cos(angle) * outerRadius,
+      y: Math.sin(angle) * outerRadius * yScale,
     });
   });
 
+  // In compact 2-hop mode, gently adapt vertical aspect ratio so asymmetric graphs fill the portrait panel
+  if (compact && hasRing2 && positions.size >= 4) {
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const pos of positions.values()) {
+      if (pos.x < minX) minX = pos.x;
+      if (pos.x > maxX) maxX = pos.x;
+      if (pos.y < minY) minY = pos.y;
+      if (pos.y > maxY) maxY = pos.y;
+    }
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    if (spanX > 40 && spanY > 40) {
+      const targetAspect = 1.26;
+      const currentAspect = spanY / spanX;
+      const extraY = Math.max(0.88, Math.min(1.24, targetAspect / currentAspect));
+      if (Math.abs(extraY - 1) > 0.02) {
+        for (const [id, pos] of positions) {
+          positions.set(id, { x: pos.x, y: pos.y * extraY });
+        }
+      }
+    }
+  }
+
   for (const node of data.nodes) {
     const isCenter = node.id === centerId;
+    const hop = dist.get(node.id);
     const rawPos = positions.get(node.id);
     const x =
       rawPos && Number.isFinite(rawPos.x)
         ? rawPos.x
-        : (hashUnit(node.id, "lx") - 0.5) * LOCAL_RING2_RADIUS;
+        : (hashUnit(node.id, "lx") - 0.5) * ring2Radius;
     const y =
       rawPos && Number.isFinite(rawPos.y)
         ? rawPos.y
-        : (hashUnit(node.id, "ly") - 0.5) * LOCAL_RING2_RADIUS;
+        : (hashUnit(node.id, "ly") - 0.5) * ring2Radius * yScale;
+    const baseSize = computeNodeSize(node.salience, node.degree, {
+      isCenter,
+      totalNodes: data.nodes.length,
+    });
+    const size = compact
+      ? isCenter
+        ? Math.min(10, Math.max(7.6, baseSize * 0.6))
+        : hop === 1
+          ? Math.min(7.2, Math.max(4.8, baseSize * 0.54))
+          : Math.min(6.0, Math.max(4.2, baseSize * 0.46))
+      : baseSize;
+    const centerColor = compact && options.isDark ? "#6366f1" : "#1e1b4b";
     graph.addNode(node.id, {
       label: options.labelMode === "id" ? node.id : nodeLabel(node),
       ...(node.title ? { title: node.title } : {}),
       showLabel: true,
       x,
       y,
-      size: computeNodeSize(node.salience, node.degree, {
-        isCenter,
-        totalNodes: data.nodes.length,
-      }),
-      color: isCenter ? "#1e1b4b" : (folderColors.get(node.folder) ?? folderColor(node.folder)),
+      size,
+      color: isCenter ? centerColor : (folderColors.get(node.folder) ?? folderColor(node.folder)),
       shape: node.orphan ? "orphan" : "circle",
-      zIndex: isCenter ? 10 : 1,
+      zIndex: isCenter ? 10 : hop === 1 ? 4 : 1,
       conceptId: node.id,
       folder: node.folder,
       conceptType: node.type,
@@ -579,14 +1112,16 @@ export function buildLocalGraph(
       degree: node.degree,
       orphan: node.orphan,
       isCenter,
+      ...(hop !== undefined ? { hop } : {}),
     });
   }
 
   for (const edge of data.edges) {
     if (!graph.hasNode(edge.source) || !graph.hasNode(edge.target)) continue;
     if (graph.hasEdge(edge.source, edge.target)) continue;
+    const rawEdgeSize = computeEdgeSize(edge.weight, data.nodes.length);
     const attrs: SigmaEdgeAttributes = {
-      size: computeEdgeSize(edge.weight, data.nodes.length),
+      size: compact ? Math.max(0.7, rawEdgeSize * 0.62) : rawEdgeSize,
       color: "#cbd5e1",
       weight: edge.weight,
     };

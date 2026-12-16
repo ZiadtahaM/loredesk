@@ -7,6 +7,7 @@ import {
   computeNodeSize,
   folderColor,
   placeGraphLabels,
+  wrapLabelText,
 } from "./graph-layout.js";
 import type { GraphOutput } from "./types.js";
 
@@ -603,5 +604,429 @@ describe("graph-layout", () => {
     expect(g1.getEdgeAttribute("company/pricing", "offer/prices", "size")).toBeLessThan(
       g1.getEdgeAttribute("company/pricing", "company/policy", "size"),
     );
+  });
+
+  it("wraps long titles into balanced 2-line labels and truncates with ellipsis only when needed", () => {
+    const measure = (s: string) => s.length * 6;
+
+    // Short label stays single-line, untruncated
+    const short = wrapLabelText("Company Overview", 110, 2, measure);
+    expect(short.lines).toEqual(["Company Overview"]);
+    expect(short.truncated).toBe(false);
+
+    // Long label wraps into balanced 2 lines without truncation
+    const balanced = wrapLabelText("Decision 001: Sales Discount Authority", 120, 2, measure);
+    expect(balanced.lines).toEqual(["Decision 001: Sales", "Discount Authority"]);
+    expect(balanced.truncated).toBe(false);
+    expect(balanced.width).toBeLessThanOrEqual(120);
+
+    // Tight maxWidth truncates cleanly with ellipsis
+    const clipped = wrapLabelText("Approve 12% discount for ACME Q1 quote", 72, 1, measure);
+    expect(clipped.lines).toHaveLength(1);
+    expect(clipped.truncated).toBe(true);
+    expect(clipped.lines[0]?.endsWith("…")).toBe(true);
+    expect(clipped.width).toBeLessThanOrEqual(72);
+
+    // 3-line balanced wrap fits long titles without truncation
+    const threeLine = wrapLabelText("Approve 12% discount for ACME Q1 quote", 84, 3, measure);
+    expect(threeLine.lines).toHaveLength(3);
+    expect(threeLine.truncated).toBe(false);
+    expect(threeLine.width).toBeLessThanOrEqual(84);
+    expect(threeLine.lines.join(" ")).toBe("Approve 12% discount for ACME Q1 quote");
+
+    const onboarding3 = wrapLabelText("Onboarding Starter Package", 66, 3, measure);
+    expect(onboarding3.lines).toEqual(["Onboarding", "Starter", "Package"]);
+    expect(onboarding3.truncated).toBe(false);
+    expect(onboarding3.width).toBeLessThanOrEqual(66);
+  });
+
+  it("places compact radial labels without clipping or overlaps and falls back to shorter variants", () => {
+    const origin = { x: 135, y: 140 };
+    const nodes = [
+      { id: "center", x: 135, y: 140, r: 9, label: "Pricing and Discount Policy", priority: 5e6 },
+      {
+        id: "n0",
+        x: 135,
+        y: 65,
+        r: 6.5,
+        label: "Decision 001: Sales Discount Authority",
+        priority: 1e6,
+      },
+      { id: "n1", x: 200, y: 102, r: 6.5, label: "Company Overview", priority: 1e6 },
+      { id: "n2", x: 200, y: 178, r: 6.5, label: "ACME Q1 Quote Draft", priority: 1e6 },
+      {
+        id: "n3",
+        x: 135,
+        y: 215,
+        r: 6.5,
+        label: "Approve 12% discount for ACME Q1 quote",
+        priority: 1e6,
+      },
+      { id: "n4", x: 70, y: 178, r: 6.5, label: "Ask-a-Human Approval Flow", priority: 1e6 },
+      { id: "n5", x: 70, y: 102, r: 6.5, label: "Core Services and Tiers", priority: 1e6 },
+    ];
+    const measure = (s: string) => s.length * 5.4;
+
+    const candidates = nodes.map((n) => {
+      const v0 = wrapLabelText(n.label, 112, 2, measure);
+      const v1 = wrapLabelText(n.label, 84, 1, measure);
+      return {
+        id: n.id,
+        label: v0.lines.join(" "),
+        lines: v0.lines,
+        variants: [
+          {
+            label: v0.lines.join(" "),
+            lines: v0.lines,
+            textWidth: v0.width,
+            textHeight: v0.lines.length * 13,
+            truncated: v0.truncated,
+          },
+          {
+            label: v1.lines.join(" "),
+            lines: v1.lines,
+            textWidth: v1.width,
+            textHeight: v1.lines.length * 13,
+            truncated: v1.truncated,
+          },
+        ],
+        x: n.x,
+        y: n.y,
+        nodeRadius: n.r,
+        textWidth: v0.width,
+        textHeight: v0.lines.length * 13,
+        priority: n.priority,
+        radialOrigin: origin,
+      };
+    });
+
+    const placed = placeGraphLabels(candidates, {
+      viewportWidth: 270,
+      viewportHeight: 276,
+      edgePadding: { left: 6, right: 6, top: 6, bottom: 6 },
+      gapX: 5,
+      gapY: 4,
+      padX: 4,
+      padY: 2,
+      nodeObstacles: nodes.map((n) => ({ id: n.id, x: n.x, y: n.y, radius: n.r })),
+      nodeObstacleMargin: 3,
+      ownNodeMargin: 2,
+    });
+
+    // All 7 1-hop nodes should be placed inside viewport with zero box overlaps
+    expect(placed).toHaveLength(7);
+    for (const item of placed) {
+      expect(item.box.left).toBeGreaterThanOrEqual(5);
+      expect(item.box.right).toBeLessThanOrEqual(265);
+      expect(item.box.top).toBeGreaterThanOrEqual(5);
+      expect(item.box.bottom).toBeLessThanOrEqual(271);
+    }
+    for (let i = 0; i < placed.length; i++) {
+      for (let j = i + 1; j < placed.length; j++) {
+        const a = placed[i];
+        const b = placed[j];
+        if (!a || !b) continue;
+        const overlaps = !(
+          a.box.right + 4.5 <= b.box.left ||
+          b.box.right + 4.5 <= a.box.left ||
+          a.box.bottom + 3.5 <= b.box.top ||
+          b.box.bottom + 3.5 <= a.box.top
+        );
+        expect(overlaps).toBe(false);
+      }
+    }
+  });
+
+  it("relaxes crowded ring-2 nodes in compact local graphs without node overlaps", () => {
+    const nodes = [
+      { id: "company/root", folder: "company", degree: 4, salience: 0.8 },
+      { id: "a/r1-1", folder: "a", degree: 6, salience: 0.6 },
+      { id: "b/r1-2", folder: "b", degree: 6, salience: 0.6 },
+      ...Array.from({ length: 14 }, (_, i) => ({
+        id: `c/r2-${String(i).padStart(2, "0")}`,
+        folder: "c",
+        degree: 1,
+        salience: 0.4,
+      })),
+    ].map((n) => ({
+      ...n,
+      title: n.id,
+      type: "Note",
+      status: "published" as const,
+      reads: 0,
+      orphan: false,
+    }));
+
+    const edges = [
+      { source: "company/root", target: "a/r1-1", weight: 0.8 },
+      { source: "company/root", target: "b/r1-2", weight: 0.8 },
+      ...Array.from({ length: 14 }, (_, i) => ({
+        source: i < 10 ? "a/r1-1" : "b/r1-2",
+        target: `c/r2-${String(i).padStart(2, "0")}`,
+        weight: 0.5,
+      })),
+    ];
+
+    const g = buildLocalGraph(
+      {
+        nodes,
+        edges,
+        truncated: false,
+        total_nodes: nodes.length,
+        folders: ["a", "b", "c", "company"],
+        types: ["Note"],
+      },
+      "company/root",
+      { compact: true, isDark: true },
+    );
+
+    expect(g.getNodeAttribute("company/root", "hop")).toBe(0);
+    expect(g.getNodeAttribute("a/r1-1", "hop")).toBe(1);
+    expect(g.getNodeAttribute("c/r2-00", "hop")).toBe(2);
+    expect(g.getNodeAttribute("company/root", "size")).toBeGreaterThan(
+      g.getNodeAttribute("a/r1-1", "size"),
+    );
+
+    const coords: { x: number; y: number; size: number }[] = [];
+    g.forEachNode((_id, attrs) => {
+      coords.push({ x: attrs.x, y: attrs.y, size: attrs.size });
+    });
+    for (let i = 0; i < coords.length; i++) {
+      for (let j = i + 1; j < coords.length; j++) {
+        const a = coords[i];
+        const b = coords[j];
+        if (!a || !b) continue;
+        expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan((a.size + b.size) * 2);
+      }
+    }
+  });
+
+  it("places all 12 2-hop business-template labels in full without overlaps, clipping, or circle collisions", () => {
+    const data: GraphOutput = {
+      nodes: [
+        {
+          id: "company/pricing-policy",
+          title: "Pricing and Discount Policy",
+          folder: "company",
+          degree: 9,
+        },
+        { id: "clients/acme-quote-q1", title: "ACME Q1 Quote Draft", folder: "clients", degree: 7 },
+        {
+          id: "processes/ask-a-human-approval",
+          title: "Ask-a-Human Approval Flow",
+          folder: "processes",
+          degree: 7,
+        },
+        { id: "offer/services", title: "Core Services and Tiers", folder: "offer", degree: 6 },
+        {
+          id: "decisions/001-discount-authority",
+          title: "Decision 001: Sales Discount Authority",
+          folder: "decisions",
+          degree: 4,
+        },
+        {
+          id: "tasks/t-b00003",
+          title: "Approve 12% discount for ACME Q1 quote",
+          folder: "tasks",
+          degree: 3,
+        },
+        { id: "company/overview", title: "Company Overview", folder: "company", degree: 2 },
+        { id: "clients/acme", title: "ACME Corp", folder: "clients", degree: 6 },
+        {
+          id: "processes/client-onboarding",
+          title: "Client Onboarding Checklist",
+          folder: "processes",
+          degree: 6,
+        },
+        { id: "projects/acme-q1-deal", title: "ACME Q1 Deal", folder: "projects", degree: 5 },
+        {
+          id: "offer/onboarding-package",
+          title: "Onboarding Starter Package",
+          folder: "offer",
+          degree: 4,
+        },
+        {
+          id: "tasks/t-b00002",
+          title: "Send finalized Q1 quote to ACME",
+          folder: "tasks",
+          degree: 2,
+        },
+      ].map((n) => ({
+        ...n,
+        type: "Concept",
+        status: "published" as const,
+        salience: 0.5,
+        reads: 0,
+        orphan: false,
+      })),
+      edges: [
+        { source: "company/pricing-policy", target: "clients/acme-quote-q1", weight: 0.5 },
+        { source: "company/pricing-policy", target: "company/overview", weight: 0.5 },
+        {
+          source: "company/pricing-policy",
+          target: "decisions/001-discount-authority",
+          weight: 0.5,
+        },
+        { source: "company/pricing-policy", target: "offer/services", weight: 0.5 },
+        { source: "company/pricing-policy", target: "processes/ask-a-human-approval", weight: 0.5 },
+        { source: "company/pricing-policy", target: "tasks/t-b00003", weight: 0.5 },
+        { source: "offer/services", target: "offer/onboarding-package", weight: 0.5 },
+        {
+          source: "processes/ask-a-human-approval",
+          target: "processes/client-onboarding",
+          weight: 0.5,
+        },
+        { source: "clients/acme-quote-q1", target: "clients/acme", weight: 0.5 },
+        { source: "clients/acme-quote-q1", target: "projects/acme-q1-deal", weight: 0.5 },
+        { source: "clients/acme-quote-q1", target: "tasks/t-b00002", weight: 0.5 },
+      ],
+      truncated: false,
+      total_nodes: 12,
+      folders: ["clients", "company", "decisions", "offer", "processes", "projects", "tasks"],
+      types: ["Concept"],
+    };
+
+    const g = buildLocalGraph(data, "company/pricing-policy", { compact: true });
+
+    // Ring-2 children of clients/acme-quote-q1 (right-side parent, x > 0) must stay on the right side
+    expect(g.getNodeAttribute("clients/acme-quote-q1", "x")).toBeGreaterThan(0);
+    expect(g.getNodeAttribute("clients/acme", "x")).toBeGreaterThan(0);
+    expect(g.getNodeAttribute("projects/acme-q1-deal", "x")).toBeGreaterThan(0);
+    expect(g.getNodeAttribute("tasks/t-b00002", "x")).toBeGreaterThan(0);
+
+    // Project coordinates into the 262x356 2-hop viewport using the same framing margins as SigmaGraph
+    const vpW = 262;
+    const vpH = 356;
+    const padLeft = 20;
+    const padRight = 20;
+    const padTop = 50;
+    const padBottom = 36;
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    g.forEachNode((_id, attrs) => {
+      if (attrs.x - attrs.size < minX) minX = attrs.x - attrs.size;
+      if (attrs.x + attrs.size > maxX) maxX = attrs.x + attrs.size;
+      if (-attrs.y - attrs.size < minY) minY = -attrs.y - attrs.size;
+      if (-attrs.y + attrs.size > maxY) maxY = -attrs.y + attrs.size;
+    });
+    const scale = Math.min(
+      (vpW - padLeft - padRight) / (maxX - minX),
+      (vpH - padTop - padBottom) / (maxY - minY),
+    );
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+    const targetX = (padLeft + (vpW - padRight)) / 2;
+    const targetY = (padTop + (vpH - padBottom)) / 2;
+
+    const measure = (s: string) => s.length * 4.9;
+    const lh = 11.5;
+    const specs = [
+      { maxW: 116, maxLines: 2 },
+      { maxW: 96, maxLines: 2 },
+      { maxW: 80, maxLines: 2 },
+      { maxW: 66, maxLines: 2 },
+      { maxW: 88, maxLines: 3 },
+      { maxW: 74, maxLines: 3 },
+      { maxW: 62, maxLines: 3 },
+      { maxW: 54, maxLines: 3 },
+      { maxW: 74, maxLines: 1 },
+      { maxW: 58, maxLines: 1 },
+    ];
+
+    const centerPt = {
+      x: targetX + (0 - midX) * scale,
+      y: targetY + (0 - midY) * scale,
+    };
+
+    const obstacles: Array<{ id: string; x: number; y: number; radius: number }> = [];
+    const candidates = g.mapNodes((id, attrs) => {
+      const px = targetX + (attrs.x - midX) * scale;
+      const py = targetY + (-attrs.y - midY) * scale;
+      const r = attrs.size + (attrs.isCenter ? 4.5 : 0);
+      obstacles.push({ id, x: px, y: py, radius: r });
+      const seen = new Set<string>();
+      const fullVariants: Array<{
+        label: string;
+        lines: string[];
+        textWidth: number;
+        textHeight: number;
+        truncated: boolean;
+      }> = [];
+      const truncVariants: typeof fullVariants = [];
+      for (const spec of specs) {
+        const w = wrapLabelText(attrs.label, spec.maxW, spec.maxLines, measure);
+        const key = w.lines.join("\n");
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const v = {
+          label: w.lines.join(" "),
+          lines: w.lines,
+          textWidth: w.width,
+          textHeight: w.lines.length * lh,
+          truncated: w.truncated,
+        };
+        if (w.truncated) truncVariants.push(v);
+        else fullVariants.push(v);
+      }
+      fullVariants.sort((a, b) => a.lines.length - b.lines.length);
+      const variants = [...fullVariants, ...truncVariants];
+      const primary = variants[0];
+      return {
+        id,
+        label: primary?.label ?? attrs.label,
+        lines: primary?.lines ?? [attrs.label],
+        variants,
+        x: px,
+        y: py,
+        nodeRadius: r,
+        textWidth: primary?.textWidth ?? 40,
+        textHeight: primary?.textHeight ?? lh,
+        priority: attrs.isCenter
+          ? 5_000_000
+          : attrs.hop === 1
+            ? 1_000_000 + attrs.degree
+            : 100_000 + attrs.degree,
+        allowOffset: true,
+        radialOrigin: centerPt,
+      };
+    });
+
+    const placed = placeGraphLabels(candidates, {
+      viewportWidth: vpW,
+      viewportHeight: vpH,
+      edgePadding: { left: 6, right: 6, top: 6, bottom: 6 },
+      gapX: 3.5,
+      gapY: 2.5,
+      padX: 3,
+      padY: 1.5,
+      nodeObstacles: obstacles,
+      nodeObstacleMargin: 2.5,
+      ownNodeMargin: 2,
+    });
+
+    expect(placed).toHaveLength(12);
+    for (const item of placed) {
+      expect(item.truncated).not.toBe(true);
+      expect(item.box.left).toBeGreaterThanOrEqual(5);
+      expect(item.box.right).toBeLessThanOrEqual(vpW - 5);
+      expect(item.box.top).toBeGreaterThanOrEqual(5);
+      expect(item.box.bottom).toBeLessThanOrEqual(vpH - 5);
+    }
+    for (let i = 0; i < placed.length; i++) {
+      for (let j = i + 1; j < placed.length; j++) {
+        const a = placed[i];
+        const b = placed[j];
+        if (!a || !b) continue;
+        const overlaps = !(
+          a.box.right + 3 <= b.box.left ||
+          b.box.right + 3 <= a.box.left ||
+          a.box.bottom + 2 <= b.box.top ||
+          b.box.bottom + 2 <= a.box.top
+        );
+        expect(overlaps).toBe(false);
+      }
+    }
   });
 });

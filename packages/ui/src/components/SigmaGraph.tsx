@@ -4,9 +4,11 @@ import type Sigma from "sigma";
 import type { SDFShape } from "sigma/rendering";
 import {
   type LabelCandidate,
+  type LabelVariant,
   placeGraphLabels,
   type SigmaEdgeAttributes,
   type SigmaNodeAttributes,
+  wrapLabelText,
 } from "../lib/graph-layout.js";
 
 /**
@@ -39,6 +41,7 @@ interface CustomGraphState {
   isDark: boolean;
   selectiveLabels: boolean;
   monoLabels: boolean;
+  compactLabels: boolean;
 }
 
 type LoredeskSigma = Sigma<
@@ -69,6 +72,8 @@ export interface SigmaGraphProps {
   selectiveLabels?: boolean;
   /** Render node labels in monospace font positioned below nodes (Explore graph style). */
   monoLabels?: boolean;
+  /** Render collision-avoiding compact sans labels with wrapping, ellipsis fallback, and full-title hover tooltip (Local graph style). */
+  compactLabels?: boolean;
   selectedNodeId?: string | null;
   highlightQuery?: string;
   /** Dim nodes/edges outside the highlighted selection/search set (default true). */
@@ -83,11 +88,14 @@ export interface SigmaGraphProps {
 
 const MONO_FONT_FAMILY =
   '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+const SANS_FONT_FAMILY =
+  'Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
 function computeFittedCameraState(
   instance: LoredeskSigma,
   graph: Graph<SigmaNodeAttributes, SigmaEdgeAttributes>,
   monoLabels: boolean,
+  compactLabels: boolean,
 ): { x: number; y: number; ratio: number; angle: number } {
   const fallback = { x: 0.5, y: 0.5, ratio: 1, angle: 0 };
   if (graph.order === 0) return fallback;
@@ -113,18 +121,21 @@ function computeFittedCameraState(
 
   if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return fallback;
 
-  // Leave breathing room for labels around outer clusters, search overlay at top, and zoom toolbar
-  const padLeft = monoLabels ? 72 : 28;
-  const padRight = monoLabels ? 72 : 28;
-  const padTop = monoLabels ? 66 : 24;
-  const padBottom = monoLabels ? 56 : 28;
+  // Leave breathing room for labels around outer clusters/rings
+  const isDenseCompact = compactLabels && graph.order > 8;
+  const padLeft = monoLabels ? 72 : compactLabels ? (isDenseCompact ? 20 : 50) : 28;
+  const padRight = monoLabels ? 72 : compactLabels ? (isDenseCompact ? 20 : 50) : 28;
+  const padTop = monoLabels ? 66 : compactLabels ? (isDenseCompact ? 50 : 44) : 24;
+  const padBottom = monoLabels ? 56 : compactLabels ? (isDenseCompact ? 36 : 44) : 28;
 
-  const availW = Math.max(120, width - padLeft - padRight);
-  const availH = Math.max(120, height - padTop - padBottom);
+  const minAvail = compactLabels ? 80 : 120;
+  const availW = Math.max(minAvail, width - padLeft - padRight);
+  const availH = Math.max(minAvail, height - padTop - padBottom);
   const spanX = Math.max(24, maxX - minX);
   const spanY = Math.max(24, maxY - minY);
 
-  const ratio = Math.max(0.22, Math.min(1.35, Math.max(spanX / availW, spanY / availH)));
+  const maxRatio = compactLabels ? 2.0 : 1.35;
+  const ratio = Math.max(0.22, Math.min(maxRatio, Math.max(spanX / availW, spanY / availH)));
   const midX = (minX + maxX) / 2;
   const midY = (minY + maxY) / 2;
   const midFramed = instance.viewportToFramedGraph(
@@ -170,6 +181,7 @@ export function SigmaGraph({
   labelRenderedSizeThreshold = 8,
   selectiveLabels = false,
   monoLabels = false,
+  compactLabels = false,
   selectedNodeId = null,
   highlightQuery = "",
   dimUnmatched = true,
@@ -207,6 +219,8 @@ export function SigmaGraph({
   selectiveLabelsRef.current = selectiveLabels;
   const monoLabelsRef = useRef(monoLabels);
   monoLabelsRef.current = monoLabels;
+  const compactLabelsRef = useRef(compactLabels);
+  compactLabelsRef.current = compactLabels;
   const renderLabelsRef = useRef(renderLabels);
   renderLabelsRef.current = renderLabels;
   const selectedNodeIdRef = useRef(selectedNodeId);
@@ -236,7 +250,9 @@ export function SigmaGraph({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    if (!monoLabelsRef.current) return;
+    const isMono = monoLabelsRef.current;
+    const isCompact = compactLabelsRef.current && !isMono;
+    if (!isMono && !isCompact) return;
 
     const g = instance.getGraph();
     const dark = isDarkRef.current;
@@ -244,7 +260,7 @@ export function SigmaGraph({
     const selId = selectedNodeIdRef.current;
     const hovId = hoveredNodeRef.current;
 
-    // 1. Draw crisp concentric selection / hover ring matching mockup 1
+    // 1. Draw crisp concentric selection / hover ring matching mockup style
     const drawNodeRing = (nodeId: string, strong: boolean) => {
       if (!g.hasNode(nodeId)) return;
       const attrs = g.getNodeAttributes(nodeId);
@@ -254,21 +270,23 @@ export function SigmaGraph({
 
       ctx.save();
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, r + 2.5, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, r + (isCompact ? 1.4 : 2.5), 0, Math.PI * 2);
       ctx.strokeStyle = pageBg;
-      ctx.lineWidth = 3;
+      ctx.lineWidth = isCompact ? 3.2 : 3;
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, r + 4.8, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, r + (isCompact ? 3.8 : 4.8), 0, Math.PI * 2);
       ctx.strokeStyle = strong
         ? dark
           ? "#818cf8"
-          : attrs.color || "#4f46e5"
+          : isCompact
+            ? "#4f46e5"
+            : attrs.color || "#4f46e5"
         : dark
           ? "rgba(237, 237, 234, 0.55)"
           : "rgba(27, 26, 23, 0.35)";
-      ctx.lineWidth = strong ? 2 : 1.5;
+      ctx.lineWidth = strong ? (isCompact ? 1.75 : 2) : 1.5;
       ctx.stroke();
       ctx.restore();
     };
@@ -277,6 +295,242 @@ export function SigmaGraph({
     if (hovId && hovId !== selId && g.hasNode(hovId)) drawNodeRing(hovId, false);
 
     if (!renderLabelsRef.current || g.order === 0) return;
+
+    if (isCompact) {
+      const isDense = g.order > 8;
+      const fontSize = isDense ? 9.5 : 10.5;
+      const lineHeight = isDense ? 11.5 : 13;
+      const regularFont = `500 ${fontSize}px ${SANS_FONT_FAMILY}`;
+      const boldFont = `600 ${fontSize}px ${SANS_FONT_FAMILY}`;
+      const hoverFont = `600 11px ${SANS_FONT_FAMILY}`;
+      const hoverLineHeight = 14;
+
+      let radialOrigin = { x: width / 2, y: height / 2 };
+      if (selId && g.hasNode(selId)) {
+        const centerAttrs = g.getNodeAttributes(selId);
+        const centerPt = instance.graphToViewport({ x: centerAttrs.x, y: centerAttrs.y });
+        if (Number.isFinite(centerPt.x) && Number.isFinite(centerPt.y)) {
+          radialOrigin = centerPt;
+        }
+      }
+
+      const selectedNeighbors = new Set<string>();
+      if (selId && g.hasNode(selId)) {
+        for (const neighbor of g.neighbors(selId)) {
+          selectedNeighbors.add(neighbor);
+        }
+      }
+
+      const measureForFont = (font: string) => {
+        ctx.font = font;
+        return (s: string) => ctx.measureText(s).width;
+      };
+
+      const buildCompactVariants = (
+        text: string,
+        font: string,
+        lh: number,
+        specs: ReadonlyArray<{ maxW: number; maxLines: number }>,
+      ): LabelVariant[] => {
+        const measure = measureForFont(font);
+        const fullVariants: LabelVariant[] = [];
+        const truncatedVariants: LabelVariant[] = [];
+        const seen = new Set<string>();
+        for (const spec of specs) {
+          const wrapped = wrapLabelText(text, spec.maxW, spec.maxLines, measure);
+          if (wrapped.lines.length === 0) continue;
+          const key = wrapped.lines.join("\n");
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const variant: LabelVariant = {
+            label: wrapped.lines.join(" "),
+            lines: wrapped.lines,
+            textWidth: wrapped.width,
+            textHeight: wrapped.lines.length * lh,
+            truncated: wrapped.truncated,
+          };
+          if (wrapped.truncated) {
+            truncatedVariants.push(variant);
+          } else {
+            fullVariants.push(variant);
+          }
+        }
+        // Prefer any untruncated wrap (fewest lines first) before falling back to ellipsis
+        fullVariants.sort((a, b) => a.lines.length - b.lines.length);
+        return [...fullVariants, ...truncatedVariants];
+      };
+
+      const candidates: LabelCandidate[] = [];
+      const nodeObstacles: { id: string; x: number; y: number; radius: number }[] = [];
+
+      g.forEachNode((nodeId, attrs) => {
+        const isHovered = hovId === nodeId;
+        const isSelected = selId === nodeId || Boolean(attrs.isCenter);
+        const isHoverNeighbor = hoveredNeighborsRef.current.has(nodeId);
+        const isRing1 = attrs.hop === 1 || selectedNeighbors.has(nodeId);
+
+        const pt = instance.graphToViewport({ x: attrs.x, y: attrs.y });
+        if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
+
+        const baseRadius = Math.max(4, instance.scaleSize(attrs.size));
+        const renderedRadius = baseRadius + (isSelected ? 4.5 : isHovered ? 4 : 0);
+        nodeObstacles.push({ id: nodeId, x: pt.x, y: pt.y, radius: renderedRadius });
+
+        const fullLabel = attrs.label;
+        const metric = attrs.size * 100 + attrs.degree * 10 + attrs.salience;
+        let priority = metric;
+        let force = false;
+        let emphasized = false;
+
+        if (isHovered) {
+          priority = 10_000_000;
+          force = true;
+          emphasized = true;
+        } else if (isSelected) {
+          priority = 5_000_000;
+          emphasized = true;
+        } else if (isHoverNeighbor) {
+          priority = 2_000_000 + metric;
+        } else if (isRing1) {
+          priority = 1_000_000 + metric;
+        } else {
+          priority = 100_000 + metric;
+        }
+
+        const font = isHovered ? hoverFont : emphasized ? boldFont : regularFont;
+        const lh = isHovered ? hoverLineHeight : lineHeight;
+        const maxHoverW = Math.max(120, width - 24);
+        const specs = isHovered
+          ? [{ maxW: maxHoverW, maxLines: 4 }]
+          : isDense
+            ? isSelected
+              ? [
+                  { maxW: 112, maxLines: 2 },
+                  { maxW: 88, maxLines: 2 },
+                  { maxW: 78, maxLines: 3 },
+                  { maxW: 66, maxLines: 3 },
+                  { maxW: 72, maxLines: 1 },
+                ]
+              : [
+                  { maxW: 116, maxLines: 2 },
+                  { maxW: 96, maxLines: 2 },
+                  { maxW: 80, maxLines: 2 },
+                  { maxW: 66, maxLines: 2 },
+                  { maxW: 88, maxLines: 3 },
+                  { maxW: 74, maxLines: 3 },
+                  { maxW: 62, maxLines: 3 },
+                  { maxW: 54, maxLines: 3 },
+                  { maxW: 74, maxLines: 1 },
+                  { maxW: 58, maxLines: 1 },
+                ]
+            : [
+                { maxW: 126, maxLines: 2 },
+                { maxW: 100, maxLines: 2 },
+                { maxW: 82, maxLines: 2 },
+                { maxW: 84, maxLines: 3 },
+                { maxW: 78, maxLines: 1 },
+              ];
+
+        const variants = buildCompactVariants(fullLabel, font, lh, specs);
+        const primary = variants[0];
+        if (!primary) return;
+
+        candidates.push({
+          id: nodeId,
+          label: primary.label,
+          lines: primary.lines,
+          variants,
+          x: pt.x,
+          y: pt.y,
+          nodeRadius: renderedRadius,
+          textWidth: primary.textWidth,
+          textHeight: primary.textHeight,
+          priority,
+          allowOffset: true,
+          radialOrigin,
+          force,
+          emphasized,
+          muted: false,
+          opacity: 1,
+        });
+      });
+
+      const placed = placeGraphLabels(candidates, {
+        viewportWidth: width,
+        viewportHeight: height,
+        edgePadding: { left: 6, right: 6, top: 6, bottom: 6 },
+        gapX: isDense ? 3.5 : 5,
+        gapY: isDense ? 2.5 : 4,
+        padX: isDense ? 3 : 4,
+        padY: isDense ? 1.5 : 2,
+        nodeObstacles,
+        nodeObstacleMargin: isDense ? 2.5 : 3,
+        ownNodeMargin: 2,
+      });
+
+      const haloFill = dark ? "rgba(17, 17, 16, 0.88)" : "rgba(255, 255, 255, 0.92)";
+      const haloStroke = dark ? "rgba(17, 17, 16, 0.96)" : "rgba(255, 255, 255, 0.96)";
+      const hoverBg = dark ? "#1f1f1d" : "#ffffff";
+      const hoverBorder = dark ? "#4a4a46" : "#c7cbfe";
+      const textInk = dark ? "#ededea" : "#1b1a17";
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+
+      for (let i = placed.length - 1; i >= 0; i--) {
+        const item = placed[i];
+        if (!item) continue;
+        const isHoveredItem = item.id === hovId;
+        const lines = item.lines && item.lines.length > 0 ? item.lines : [item.label];
+        const lh = isHoveredItem ? hoverLineHeight : lineHeight;
+
+        ctx.save();
+        ctx.globalAlpha = item.opacity;
+        ctx.font = isHoveredItem ? hoverFont : item.emphasized ? boldFont : regularFont;
+
+        const extraPadX = isHoveredItem ? 3 : 0;
+        const extraPadY = isHoveredItem ? 2 : 0;
+        const bx = Math.max(3, item.box.left - extraPadX);
+        const by = Math.max(3, item.box.top - extraPadY);
+        const bw = Math.min(width - 6 - bx, item.box.right - item.box.left + extraPadX * 2);
+        const bh = Math.min(height - 6 - by, item.box.bottom - item.box.top + extraPadY * 2);
+
+        if (isHoveredItem) {
+          ctx.save();
+          ctx.shadowColor = dark ? "rgba(0, 0, 0, 0.55)" : "rgba(20, 20, 18, 0.16)";
+          ctx.shadowBlur = 8;
+          ctx.shadowOffsetY = 2;
+          drawRoundedRect(ctx, bx, by, bw, bh, 5);
+          ctx.fillStyle = hoverBg;
+          ctx.fill();
+          ctx.restore();
+
+          drawRoundedRect(ctx, bx, by, bw, bh, 5);
+          ctx.strokeStyle = hoverBorder;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        } else {
+          drawRoundedRect(ctx, bx, by, bw, bh, 3.5);
+          ctx.fillStyle = haloFill;
+          ctx.fill();
+        }
+
+        const startY = by + bh / 2 - ((lines.length - 1) * lh) / 2;
+        const centerX = bx + bw / 2;
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = isHoveredItem ? hoverBg : haloStroke;
+        ctx.fillStyle = textInk;
+        for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+          const line = lines[lineIdx] ?? "";
+          const ly = startY + lineIdx * lh;
+          ctx.strokeText(line, centerX, ly);
+          ctx.fillText(line, centerX, ly);
+        }
+        ctx.restore();
+      }
+      return;
+    }
 
     // 2. Build priority-ordered label candidates: hovered > selected > neighbors > search > hubs
     const fontSize = 11.5;
@@ -474,6 +728,7 @@ export function SigmaGraph({
             isDark: isDarkRef.current,
             selectiveLabels: selectiveLabelsRef.current,
             monoLabels: monoLabelsRef.current,
+            compactLabels: compactLabelsRef.current,
           },
           primitives: {
             nodes: {
@@ -483,6 +738,7 @@ export function SigmaGraph({
           styles: {
             nodes: {
               ...DEFAULT_STYLES.nodes,
+              cursor: "pointer",
               shape: { attribute: "shape", defaultValue: "circle" },
               labelColor: (_attrs, _state, graphState) =>
                 graphState.isDark ? "#EDEDEA" : "#1B1A17",
@@ -494,7 +750,7 @@ export function SigmaGraph({
               labelPosition: (_attrs, _state, graphState) =>
                 graphState.monoLabels ? "below" : "right",
               labelVisibility: (attrs, state, graphState) => {
-                if (graphState.monoLabels) return "hidden";
+                if (graphState.monoLabels || graphState.compactLabels) return "hidden";
                 if (state.isHovered || state.isHighlighted || state.isHoverNeighbor) {
                   return "visible";
                 }
@@ -504,7 +760,9 @@ export function SigmaGraph({
                 return "auto";
               },
               backdropVisibility: (_attrs, state, graphState) =>
-                !graphState.monoLabels && state.isHovered ? "visible" : "hidden",
+                !graphState.monoLabels && !graphState.compactLabels && state.isHovered
+                  ? "visible"
+                  : "hidden",
               backdropColor: (_attrs, _state, graphState) =>
                 graphState.isDark ? "#1A1A19" : "#FFFFFF",
               backdropBorderColor: (_attrs, _state, graphState) =>
@@ -549,7 +807,7 @@ export function SigmaGraph({
             },
           },
           settings: {
-            renderLabels: monoLabelsRef.current ? false : renderLabels,
+            renderLabels: monoLabelsRef.current || compactLabelsRef.current ? false : renderLabels,
             labelRenderedSizeThreshold,
             labelGridCellSize: selectiveLabelsRef.current ? 130 : 100,
             // Node and edge sizes are computed in screen pixels; Sigma 4 defaults to "positions"
@@ -563,7 +821,7 @@ export function SigmaGraph({
             antialiasNodes: initialGraph.order <= 2500,
             pickingDownSizingRatio: initialGraph.order > 1500 ? 4 : 2,
             allowInvalidContainer: true,
-            stagePadding: monoLabelsRef.current ? 32 : 44,
+            stagePadding: monoLabelsRef.current ? 32 : compactLabelsRef.current ? 18 : 44,
           },
         });
 
@@ -637,6 +895,7 @@ export function SigmaGraph({
               mounted,
               mounted.getGraph(),
               monoLabelsRef.current,
+              compactLabelsRef.current,
             );
             void mounted.getCamera().animate(fitted, { duration: 250 });
           },
@@ -687,7 +946,7 @@ export function SigmaGraph({
       hoveredNeighborsRef.current = new Set();
     }
     instance.setSettings({
-      renderLabels: monoLabels ? false : renderLabels,
+      renderLabels: monoLabels || compactLabels ? false : renderLabels,
       labelRenderedSizeThreshold,
       labelGridCellSize: selectiveLabels ? 130 : 100,
       itemSizesReference: "screen",
@@ -697,13 +956,14 @@ export function SigmaGraph({
       antialiasEdges: graph.order <= 1500,
       antialiasNodes: graph.order <= 2500,
       pickingDownSizingRatio: graph.order > 1500 ? 4 : 2,
-      stagePadding: monoLabels ? 32 : 44,
+      stagePadding: monoLabels ? 32 : compactLabels ? 18 : 44,
     });
+    instance.resize();
     instance.refresh();
     if (prevCamera) {
       instance.getCamera().setState(prevCamera);
     } else {
-      const fitted = computeFittedCameraState(instance, graph, monoLabels);
+      const fitted = computeFittedCameraState(instance, graph, monoLabels, compactLabels);
       instance.getCamera().setState(fitted);
     }
     instance.scheduleRender();
@@ -714,6 +974,7 @@ export function SigmaGraph({
     labelRenderedSizeThreshold,
     selectiveLabels,
     monoLabels,
+    compactLabels,
     readyTick,
   ]);
 
@@ -724,7 +985,7 @@ export function SigmaGraph({
     const g = instance.getGraph();
     const query = highlightQuery.trim().toLowerCase();
 
-    instance.setGraphState({ dimUnmatched, isDark, selectiveLabels, monoLabels });
+    instance.setGraphState({ dimUnmatched, isDark, selectiveLabels, monoLabels, compactLabels });
 
     const nextHighlighted = new Set<string>();
     const nextHighlightedEdges = new Set<string>();
@@ -782,7 +1043,7 @@ export function SigmaGraph({
 
     if (changed) {
       instance.refresh();
-    } else if (monoLabels) {
+    } else if (monoLabels || compactLabels) {
       drawOverlayRef.current();
     }
   }, [
@@ -793,6 +1054,7 @@ export function SigmaGraph({
     isDark,
     selectiveLabels,
     monoLabels,
+    compactLabels,
     readyTick,
   ]);
 
@@ -800,10 +1062,10 @@ export function SigmaGraph({
   useEffect(() => {
     const instance = sigmaRef.current;
     if (!instance) return;
-    instance.setGraphState({ isDark, selectiveLabels, monoLabels });
+    instance.setGraphState({ isDark, selectiveLabels, monoLabels, compactLabels });
     instance.refresh();
-    if (monoLabels) drawOverlayRef.current();
-  }, [isDark, selectiveLabels, monoLabels, readyTick]);
+    if (monoLabels || compactLabels) drawOverlayRef.current();
+  }, [isDark, selectiveLabels, monoLabels, compactLabels, readyTick]);
 
   if (webglError) {
     return (

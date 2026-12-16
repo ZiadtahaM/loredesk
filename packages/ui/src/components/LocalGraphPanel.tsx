@@ -45,11 +45,11 @@ export function LocalGraphPanel({
 
   const graph = useMemo(() => {
     if (!data) return null;
-    return buildLocalGraph(data, conceptId);
-  }, [data, conceptId]);
+    return buildLocalGraph(data, conceptId, { compact: true, isDark });
+  }, [data, conceptId, isDark]);
 
   return (
-    <div class="card stack" style={{ gap: "10px" }}>
+    <div class="card stack" style={{ gap: "8px", padding: "12px" }}>
       <div class="space-between">
         <strong>Local graph</strong>
         <div class="row" style={{ gap: "4px" }}>
@@ -70,7 +70,7 @@ export function LocalGraphPanel({
         </div>
       </div>
 
-      <div class="local-graph-box">
+      <div class={`local-graph-box${depth === 2 ? " local-graph-box-2hop" : ""}`}>
         {loading && !graph ? (
           <div class="muted" style={{ padding: "12px", fontSize: "12px" }}>
             Loading local graph...
@@ -83,6 +83,7 @@ export function LocalGraphPanel({
           <SigmaGraph
             graph={graph}
             renderLabels
+            compactLabels
             labelRenderedSizeThreshold={0}
             selectedNodeId={conceptId}
             dimUnmatched={false}

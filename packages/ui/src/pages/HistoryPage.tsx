@@ -14,7 +14,7 @@ export interface HistoryPageProps {
   onDeskChanged?: () => void;
 }
 
-const CHANGE_KINDS = ["", "write", "task", "import", "revert", "sleep"] as const;
+const CHANGE_KINDS = ["", "write", "task", "import", "revert"] as const;
 
 export function HistoryPage({ api, deskName = "Loredesk", onDeskChanged }: HistoryPageProps) {
   const [changes, setChanges] = useState<ChangeSummary[]>([]);
