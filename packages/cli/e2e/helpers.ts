@@ -1,0 +1,236 @@
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { TOOL_CONTRACTS, type ToolName, type ToolOutput } from "@loredesk/core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { expect } from "vitest";
+
+export const REPO_ROOT = resolve(import.meta.dirname, "../../..");
+
+export interface ToolCallResult {
+  isError?: boolean;
+  content?: { type: string; text?: string }[];
+}
+
+export function parseToolOutput<T extends ToolName>(
+  name: T,
+  result: ToolCallResult,
+): ToolOutput<T> {
+  expect(result.isError, `Tool ${name} returned error: ${JSON.stringify(result)}`).not.toBe(true);
+  const first = result.content?.[0];
+  if (first?.type !== "text" || typeof first.text !== "string") {
+    throw new Error(`Unexpected tool output: ${JSON.stringify(result)}`);
+  }
+  return TOOL_CONTRACTS[name].output.parse(JSON.parse(first.text) as unknown) as ToolOutput<T>;
+}
+
+export interface PackedCli {
+  tarball: string;
+  tmpRoot: string;
+  npmCache: string;
+  npxEnv: NodeJS.ProcessEnv;
+  cleanup: () => Promise<void>;
+}
+
+export async function packLoredeskCli(prefix = "loredesk-e2e-pack-"): Promise<PackedCli> {
+  const tmpRoot = await mkdtemp(join(tmpdir(), prefix));
+  const packDir = join(tmpRoot, "pack");
+  const npmCache = join(tmpRoot, "npm-cache");
+  await mkdir(packDir, { recursive: true });
+  await mkdir(npmCache, { recursive: true });
+
+  try {
+    execFileSync("pnpm", ["--filter", "loredesk", "build"], {
+      cwd: REPO_ROOT,
+      stdio: "pipe",
+    });
+    execFileSync("pnpm", ["--filter", "loredesk", "pack", "--pack-destination", packDir], {
+      cwd: REPO_ROOT,
+      stdio: "pipe",
+    });
+    const packedFiles = (await readdir(packDir)).filter((f) => f.endsWith(".tgz"));
+    if (packedFiles.length !== 1 || !packedFiles[0]) {
+      throw new Error(`Expected 1 packed tarball in ${packDir}, found: ${packedFiles.join(", ")}`);
+    }
+    const tarball = join(packDir, packedFiles[0]);
+
+    const npxEnv: NodeJS.ProcessEnv = { ...process.env };
+    // Remove pnpm-injected npm_config_* vars that emit warnings under npm/npx.
+    for (const key of Object.keys(npxEnv)) {
+      if (key.startsWith("npm_config_")) delete npxEnv[key];
+    }
+    npxEnv.npm_config_cache = npmCache;
+    npxEnv.npm_config_update_notifier = "false";
+
+    return {
+      tarball,
+      tmpRoot,
+      npmCache,
+      npxEnv,
+      cleanup: () => rm(tmpRoot, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    await rm(tmpRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export function runNpx(
+  tarball: string,
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv },
+): string {
+  return execFileSync("npx", ["--yes", "--package", tarball, "loredesk", ...args], {
+    cwd: options.cwd,
+    env: options.env,
+    encoding: "utf8",
+  });
+}
+
+export function runNpxResult(
+  tarball: string,
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv },
+): { status: number | null; stdout: string; stderr: string } {
+  const res = spawnSync("npx", ["--yes", "--package", tarball, "loredesk", ...args], {
+    cwd: options.cwd,
+    env: options.env,
+    encoding: "utf8",
+  });
+  return {
+    status: res.status,
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+  };
+}
+
+export interface StartedServer {
+  url: string;
+  banner: string;
+  stop: () => Promise<void>;
+}
+
+export async function startPackedServer(
+  tarball: string,
+  dbPath: string,
+  options: { cwd: string; env: NodeJS.ProcessEnv; extraArgs?: string[] },
+): Promise<StartedServer> {
+  const extraArgs = options.extraArgs ?? [];
+  const child: ChildProcess = spawn(
+    "npx",
+    ["--yes", "--package", tarball, "loredesk", "--db", dbPath, "--port", "0", ...extraArgs],
+    {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+    },
+  );
+
+  const killGroup = async (): Promise<void> => {
+    if (child.exitCode !== null) return;
+    await new Promise<void>((resolveStop) => {
+      const timer = setTimeout(() => {
+        if (child.pid !== undefined) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            // Already exited
+          }
+        }
+        resolveStop();
+      }, 5_000);
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolveStop();
+      });
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGTERM");
+        } catch {
+          clearTimeout(timer);
+          resolveStop();
+        }
+      } else {
+        child.kill("SIGTERM");
+      }
+    });
+  };
+
+  let stdout = "";
+  let stderr = "";
+  let url: string;
+  try {
+    url = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const timer = setTimeout(() => {
+        rejectUrl(
+          new Error(
+            `Timed out waiting for server startup.\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+          ),
+        );
+      }, 20_000);
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+        const match = /listening on (http:\/\/[^\s]+)/.exec(stdout);
+        if (match?.[1] && stdout.includes("Press Ctrl+C to stop.")) {
+          clearTimeout(timer);
+          resolveUrl(match[1]);
+        }
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        rejectUrl(
+          new Error(
+            `Server exited early with code ${String(code)}.\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+          ),
+        );
+      });
+    });
+  } catch (error) {
+    await killGroup();
+    throw error;
+  }
+
+  let stopped = false;
+  return {
+    url,
+    banner: stdout,
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      await killGroup();
+    },
+  };
+}
+
+export async function connectPackedMcpStdio(
+  tarball: string,
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; clientName?: string },
+): Promise<{ client: Client; close: () => Promise<void> }> {
+  const stdioTransport = new StdioClientTransport({
+    command: "npx",
+    args: ["--yes", "--package", tarball, "loredesk", "mcp", ...args],
+    cwd: options.cwd,
+    env: options.env as Record<string, string>,
+  });
+  const client = new Client({
+    name: options.clientName ?? "e2e-mcp-client",
+    version: "0.1.0",
+  });
+  await client.connect(stdioTransport);
+  let closed = false;
+  return {
+    client,
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      await client.close();
+    },
+  };
+}
