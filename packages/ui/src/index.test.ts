@@ -7,6 +7,7 @@ import {
   resolveMarkdownConceptLink,
   tasksHref,
 } from "./index.js";
+import { createApiClient } from "./lib/api.js";
 import { isValidActorId, priorityLabel, stripMarkdownSnippet } from "./lib/format.js";
 
 describe("@loredesk/ui", () => {
@@ -99,5 +100,40 @@ describe("@loredesk/ui", () => {
     expect(plain).not.toContain("```");
     expect(plain).not.toContain("../company/pricing.md");
     expect(plain).not.toContain("type: Policy");
+  });
+
+  it("uses unambiguous ?view=history and ?view=diff query params in UI API client", async () => {
+    const requested: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requested.push(url);
+      if (url.includes("view=history")) {
+        return new Response(JSON.stringify({ id: "b", revisions: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ id: "b", from: 1, to: 2, frontmatter: [], patch: "" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof globalThis.fetch;
+
+    try {
+      const api = createApiClient("human:patryk", "http://127.0.0.1:4747");
+      await api.history("b");
+      await api.history("b/history");
+      await api.diff("b", 1, 2);
+      await api.diff("b/diff", 1, 2);
+      expect(requested).toEqual([
+        "http://127.0.0.1:4747/api/v1/concepts/b?view=history",
+        "http://127.0.0.1:4747/api/v1/concepts/b/history?view=history",
+        "http://127.0.0.1:4747/api/v1/concepts/b?view=diff&from=1&to=2",
+        "http://127.0.0.1:4747/api/v1/concepts/b/diff?view=diff&from=1&to=2",
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -192,13 +192,13 @@ export function createApiClient(actor: string, baseUrl = ""): ApiClient {
     history: (id) =>
       request<{ id: string; revisions: HistoryEntry[] }>(
         "GET",
-        `/api/v1/concepts/${encodeConceptPath(id)}/history`,
+        `/api/v1/concepts/${encodeConceptPath(id)}?view=history`,
       ),
 
     diff: (id, from, to) =>
       request<DiffOutput>(
         "GET",
-        `/api/v1/concepts/${encodeConceptPath(id)}/diff?from=${from}&to=${to}`,
+        `/api/v1/concepts/${encodeConceptPath(id)}?view=diff&from=${from}&to=${to}`,
       ),
 
     revert: (target, log) =>

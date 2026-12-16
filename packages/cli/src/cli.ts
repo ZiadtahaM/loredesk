@@ -111,16 +111,20 @@ export function formatStartupBanner(options: {
   const authMode: AuthMode = options.authMode ?? "local";
   const parsedUrl = tryParseUrl(options.url);
   const effectiveHost = options.host ?? parsedUrl?.hostname;
+  const unspecifiedBind = effectiveHost !== undefined && isUnspecifiedHost(effectiveHost);
+  const displayUrl = unspecifiedBind
+    ? `${parsedUrl?.protocol ?? "http:"}//<desk-host>${parsedUrl?.port ? `:${parsedUrl.port}` : ""}`
+    : options.url;
   const authLine =
     authMode === "token"
       ? "  Auth:     token (Bearer token required)"
       : "  Auth:     local (loopback; X-Loredesk-Actor or default human:local)";
   const lines = [
-    `Loredesk v${CLI_VERSION} listening on ${options.url}`,
-    `  Web UI:   ${options.url}`,
+    `Loredesk v${CLI_VERSION} listening on ${displayUrl}`,
+    `  Web UI:   ${displayUrl}`,
     `  Database: ${options.dbPath} (${dbStatus})`,
-    `  REST API: ${options.url}/api/v1`,
-    `  MCP HTTP: ${options.url}/mcp`,
+    `  REST API: ${displayUrl}/api/v1`,
+    `  MCP HTTP: ${displayUrl}/mcp`,
     authLine,
   ];
   if (options.agentWrites === "draft") {
@@ -136,16 +140,13 @@ export function formatStartupBanner(options: {
     );
   }
   if (authMode === "token") {
-    if (effectiveHost !== undefined && isUnspecifiedHost(effectiveHost)) {
-      const protocol = parsedUrl?.protocol ?? "http:";
-      const portSuffix = parsedUrl?.port ? `:${parsedUrl.port}` : "";
-      const placeholderUrl = `${protocol}//<desk-host>${portSuffix}`;
+    if (unspecifiedBind) {
       const examples = (options.lanAddresses ?? listNonInternalIpv4Addresses()).slice(0, 3);
       const exampleSuffix = examples.length > 0 ? ` (e.g. ${examples.join(", ")})` : "";
       lines.push(
         "",
         "Connect an agent:",
-        `  loredesk connect agent:assistant --url ${placeholderUrl}`,
+        `  loredesk connect agent:assistant --url ${displayUrl}`,
         `  Substitute <desk-host> with the hostname or IP address clients reach${exampleSuffix}.`,
         "",
         "Press Ctrl+C to stop.",
@@ -155,7 +156,7 @@ export function formatStartupBanner(options: {
       lines.push(
         "",
         "Connect an agent:",
-        `  loredesk connect agent:assistant --url ${options.url}`,
+        `  loredesk connect agent:assistant --url ${displayUrl}`,
         "",
         "Press Ctrl+C to stop.",
         "",

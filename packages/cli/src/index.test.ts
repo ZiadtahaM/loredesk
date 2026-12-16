@@ -97,6 +97,10 @@ describe("loredesk CLI", () => {
       agentWrites: "published",
       authMode: "local",
     });
+    expect(localBanner).toContain("listening on http://127.0.0.1:4747");
+    expect(localBanner).toContain("Web UI:   http://127.0.0.1:4747");
+    expect(localBanner).toContain("REST API: http://127.0.0.1:4747/api/v1");
+    expect(localBanner).toContain("MCP HTTP: http://127.0.0.1:4747/mcp");
     expect(localBanner).toContain("/tmp/lore.db (created)");
     expect(localBanner).toContain("Auth:     local");
     expect(localBanner).toContain("Warning:");
@@ -115,10 +119,14 @@ describe("loredesk CLI", () => {
       authMode: "token",
       lanAddresses: ["192.168.1.50"],
     });
+    expect(anyIpv4Banner).toContain("listening on http://<desk-host>:4747");
+    expect(anyIpv4Banner).toContain("Web UI:   http://<desk-host>:4747");
+    expect(anyIpv4Banner).toContain("REST API: http://<desk-host>:4747/api/v1");
+    expect(anyIpv4Banner).toContain("MCP HTTP: http://<desk-host>:4747/mcp");
+    expect(anyIpv4Banner).not.toContain("http://0.0.0.0");
     expect(anyIpv4Banner).toContain("Auth:     token");
     expect(anyIpv4Banner).toContain("Warning:");
     expect(anyIpv4Banner).toContain("non-loopback");
-    expect(anyIpv4Banner).not.toContain("--url http://0.0.0.0");
     expect(anyIpv4Banner).toContain(
       "loredesk connect agent:assistant --url http://<desk-host>:4747",
     );
@@ -134,7 +142,11 @@ describe("loredesk CLI", () => {
       authMode: "token",
       lanAddresses: [],
     });
-    expect(anyIpv6Banner).not.toContain("--url http://[::]");
+    expect(anyIpv6Banner).toContain("listening on http://<desk-host>:4747");
+    expect(anyIpv6Banner).toContain("Web UI:   http://<desk-host>:4747");
+    expect(anyIpv6Banner).toContain("REST API: http://<desk-host>:4747/api/v1");
+    expect(anyIpv6Banner).toContain("MCP HTTP: http://<desk-host>:4747/mcp");
+    expect(anyIpv6Banner).not.toContain("http://[::]");
     expect(anyIpv6Banner).toContain(
       "loredesk connect agent:assistant --url http://<desk-host>:4747",
     );
@@ -148,6 +160,10 @@ describe("loredesk CLI", () => {
       agentWrites: "published",
       authMode: "token",
     });
+    expect(concreteRemoteBanner).toContain("listening on http://192.168.1.50:4747");
+    expect(concreteRemoteBanner).toContain("Web UI:   http://192.168.1.50:4747");
+    expect(concreteRemoteBanner).toContain("REST API: http://192.168.1.50:4747/api/v1");
+    expect(concreteRemoteBanner).toContain("MCP HTTP: http://192.168.1.50:4747/mcp");
     expect(concreteRemoteBanner).toContain(
       "loredesk connect agent:assistant --url http://192.168.1.50:4747",
     );
@@ -296,6 +312,41 @@ describe("loredesk CLI", () => {
     expect(code).toBe(0);
     expect(stdout).toContain("(created)");
     expect(stdout).toContain("claude mcp add loredesk -- npx -y loredesk mcp --as agent:assistant");
+  });
+
+  it("prints <desk-host> placeholder across all banner URLs when serving on 0.0.0.0 or ::", async () => {
+    for (const host of ["0.0.0.0", "::"]) {
+      const dir = await mkdtemp(join(tmpdir(), "loredesk-serve-any-"));
+      cleanups.push(() => rm(dir, { recursive: true, force: true }));
+      const dbPath = join(dir, "lore.db");
+      const ac = new AbortController();
+
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli(["--db", dbPath, "--host", host, "--port", "0"], {
+        stdout: (chunk) => {
+          stdout += chunk;
+          if (stdout.includes("Press Ctrl+C to stop.")) {
+            ac.abort();
+          }
+        },
+        stderr: (chunk) => {
+          stderr += chunk;
+        },
+        signal: ac.signal,
+      });
+
+      expect(stderr).toBe("");
+      expect(code).toBe(0);
+      expect(stdout).not.toContain("http://0.0.0.0");
+      expect(stdout).not.toContain("http://[::]");
+      expect(stdout).toMatch(/listening on http:\/\/<desk-host>:\d+/);
+      expect(stdout).toMatch(/Web UI:\s+http:\/\/<desk-host>:\d+/);
+      expect(stdout).toMatch(/REST API:\s+http:\/\/<desk-host>:\d+\/api\/v1/);
+      expect(stdout).toMatch(/MCP HTTP:\s+http:\/\/<desk-host>:\d+\/mcp/);
+      expect(stdout).toMatch(/loredesk connect agent:assistant --url http:\/\/<desk-host>:\d+/);
+      expect(stdout).toContain("Substitute <desk-host>");
+    }
   });
 
   it("fails cleanly when mcp is missing --as or --require-token has no token", async () => {

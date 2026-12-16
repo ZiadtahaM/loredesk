@@ -50,7 +50,7 @@ export function createDesk(options: DeskOptions): Desk {
   const tasks = new TaskService(
     options.random === undefined ? { changes } : { changes, random: options.random },
   );
-  const inbox = new InboxService({ storage: options.storage, clock });
+  const inbox = new InboxService({ storage: options.storage, clock, changes });
   const scratch = new ScratchService({
     storage: options.storage,
     clock,

@@ -1003,8 +1003,12 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     expect((await task(s4.id)).state).toBe("done");
   });
 
-  it("does not auto-complete a claimed parent with a live lease until finished, released, or expired", async () => {
-    const inbox = new InboxService({ storage: desk.storage, clock: desk.clock });
+  it("does not auto-complete a claimed parent on release or reassign, but auto-completes on lease expiry including reads", async () => {
+    const inbox = new InboxService({
+      storage: desk.storage,
+      clock: desk.clock,
+      changes: desk.changes,
+    });
     const { id: dev } = await projects.projectCreate(HUMAN, {
       slug: "dev-lease",
       title: "Dev",
@@ -1053,7 +1057,7 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
       result: "Reviewed and signed off.",
     });
 
-    // Case 2: lease holder explicitly releases the claimed parent after all children finish -> auto-completes.
+    // Case 2a: lease holder explicitly releases the claimed parent after all children finish -> stays open without a result.
     const story2 = await tasks.taskCreate(HUMAN, {
       title: "Claimed story 2",
       body: "",
@@ -1072,11 +1076,54 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
 
     expect(await tasks.taskUpdate(AGENT, { id: story2.id, state: "open" })).toEqual({
       id: story2.id,
-      state: "done",
+      state: "open",
     });
-    expect((await task(story2.id)).state).toBe("done");
+    expect(await task(story2.id)).toMatchObject({ state: "open" });
+    expect((await task(story2.id)).result).toBeUndefined();
+    expect((await task(story2.id)).lease_owner).toBeUndefined();
 
-    // Case 3: live lease expires after all children finish -> lease.expired is recorded, then parent + epic auto-complete.
+    // Another actor can now claim and finish it with a result.
+    await tasks.taskClaim(OTHER, { id: story2.id });
+    expect(
+      await tasks.taskUpdate(OTHER, { id: story2.id, state: "done", result: "Signed off by ops." }),
+    ).toEqual({ id: story2.id, state: "done" });
+    expect(await task(story2.id)).toMatchObject({ state: "done", result: "Signed off by ops." });
+
+    // Case 2b: lease holder reassigns a claimed parent whose children are all cancelled/done -> stays open for new assignee.
+    const story2b = await tasks.taskCreate(HUMAN, {
+      title: "Claimed story 2b",
+      body: "",
+      project: dev,
+      kind: "story",
+    });
+    const child2b = await tasks.taskCreate(HUMAN, {
+      title: "Child 2b",
+      body: "",
+      parent: story2b.id,
+    });
+    await tasks.taskClaim(AGENT, { id: story2b.id });
+    await tasks.taskUpdate(HUMAN, { id: child2b.id, state: "cancelled" });
+    expect((await task(story2b.id)).state).toBe("claimed");
+
+    expect(await tasks.taskUpdate(AGENT, { id: story2b.id, reassign: OTHER })).toEqual({
+      id: story2b.id,
+      state: "open",
+    });
+    expect(await task(story2b.id)).toMatchObject({ state: "open", assignee: OTHER });
+    expect((await task(story2b.id)).result).toBeUndefined();
+    expect((await task(story2b.id)).lease_owner).toBeUndefined();
+
+    await tasks.taskClaim(OTHER, { id: story2b.id });
+    expect(
+      await tasks.taskUpdate(OTHER, {
+        id: story2b.id,
+        state: "done",
+        result: "Closed after cancel.",
+      }),
+    ).toEqual({ id: story2b.id, state: "done" });
+
+    // Case 3: live lease expires after all children finish -> a read (without any write) finalises
+    // lease.expired and auto-completes parent + epic in one ChangeService transaction.
     const epic = await tasks.taskCreate(HUMAN, {
       title: "Parent epic",
       body: "",
@@ -1094,21 +1141,85 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
       body: "",
       parent: story3.id,
     });
+    const dependent = await tasks.taskCreate(HUMAN, {
+      title: "Depends on story 3",
+      body: "",
+      project: dev,
+      depends_on: [story3.id],
+    });
+    expect(dependent.ready).toBe(false);
+
     await tasks.taskClaim(AGENT, { id: story3.id });
     await tasks.taskClaim(OTHER, { id: child3.id });
     await tasks.taskUpdate(OTHER, { id: child3.id, state: "done", result: "Done." });
     expect((await task(story3.id)).state).toBe("claimed");
     expect((await task(epic.id)).state).toBe("open");
 
+    const beforeExpiryTag = await desk.changes.tag(HUMAN, "before-parent-expiry");
     const beforeExpiry = (await inbox.orient(AGENT)).inbox_cursor;
+    const changesBeforeExpiry = await desk.storage.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM changes",
+    );
+
     desk.clock.advance(20 * MIN);
-    await tasks.expireLeases();
+    // Do NOT call expireLeases() or any write — a plain read finalises expiry + auto-complete.
     expect((await task(story3.id)).state).toBe("done");
     expect((await task(epic.id)).state).toBe("done");
+    expect((await task(dependent.id)).ready).toBe(true);
+
+    // Exactly one system change recorded both expiry and cascading auto-complete; repeat reads are idempotent.
+    const changesAfterFirstRead = await desk.storage.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM changes",
+    );
+    expect(changesAfterFirstRead?.n).toBe((changesBeforeExpiry?.n ?? 0) + 1);
+    expect((await task(story3.id)).state).toBe("done");
+    const changesAfterSecondRead = await desk.storage.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM changes",
+    );
+    expect(changesAfterSecondRead?.n).toBe(changesAfterFirstRead?.n);
+
+    // Historical as_of read still sees the state prior to expiry.
+    const [storyBefore] = (
+      await desk.changes.read({ ids: [story3.id], as_of: beforeExpiryTag.name })
+    ).concepts;
+    expect(storyBefore?.task?.state).toBe("claimed");
+
     const agentInbox = await inbox.inbox(AGENT, { since: beforeExpiry });
     expect(agentInbox.events.map((e) => [e.kind, e.concept_id])).toEqual([
       ["lease.expired", story3.id],
     ]);
+
+    // Case 4: listTasks / listProjects / orient also reflect expiry + auto-complete when both parent and grandparent leases expire together.
+    const epic2 = await tasks.taskCreate(HUMAN, {
+      title: "Expiring epic 2",
+      body: "",
+      project: dev,
+      kind: "epic",
+    });
+    const story4 = await tasks.taskCreate(HUMAN, {
+      title: "Expiring story 4",
+      body: "",
+      kind: "story",
+      parent: epic2.id,
+    });
+    const child4 = await tasks.taskCreate(HUMAN, {
+      title: "Child 4",
+      body: "",
+      parent: story4.id,
+    });
+    await tasks.taskClaim(AGENT, { id: epic2.id });
+    await tasks.taskClaim(AGENT, { id: story4.id });
+    await tasks.taskClaim(OTHER, { id: child4.id });
+    await tasks.taskUpdate(OTHER, { id: child4.id, state: "done", result: "Done." });
+
+    desk.clock.advance(20 * MIN);
+    // Observe via listTasks without calling read or expireLeases first.
+    const listed = await tasks.listTasks({ project: dev });
+    expect(listed.find((t) => t.id === story4.id)?.state).toBe("done");
+    expect(listed.find((t) => t.id === epic2.id)?.state).toBe("done");
+    const projSummary = (await projects.listProjects()).find((p) => p.id === dev);
+    expect(projSummary?.task_counts.claimed).toBe(0);
+    expect(projSummary?.task_counts.done).toBeGreaterThanOrEqual(7);
   });
 
   it("exports kind and parent in task: frontmatter without derived or lease fields", async () => {

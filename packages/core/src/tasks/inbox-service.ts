@@ -1,7 +1,9 @@
 import type { Clock } from "../clock.js";
+import { ChangeService } from "../concepts/change-service.js";
 import { leaseLive } from "../concepts/structured.js";
 import { formatChangeId, parseActorId } from "../ids.js";
 import type { Storage } from "../storage/types.js";
+import { expireExpiredLeases } from "./lifecycle.js";
 import type { TaskStateName } from "./types.js";
 
 export const DEFAULT_INBOX_LIMIT = 50;
@@ -108,25 +110,29 @@ export function summarizeEvent(
 }
 
 /**
- * inbox and orient: read-only views over events, tasks and concepts.
+ * inbox and orient: read views over events, tasks and concepts.
  */
 export class InboxService {
   readonly #storage: Storage;
   readonly #clock: Clock;
+  readonly #changes: ChangeService;
 
-  constructor(options: { storage: Storage; clock: Clock }) {
+  constructor(options: { storage: Storage; clock: Clock; changes?: ChangeService }) {
     this.#storage = options.storage;
     this.#clock = options.clock;
+    this.#changes =
+      options.changes ?? new ChangeService({ storage: options.storage, clock: options.clock });
   }
 
   /**
-   * Events relevant to the actor: tasks assigned to them, tasks they currently
-   * hold by a live lease, tasks they created, tasks they blocked on (they
-   * created a task that blocks it), comments on any of these, and expiry of
-   * their own leases.
+   * Events relevant to the actor: tasks assigned to them, tasks they hold by a
+   * live lease (including events that happened while they held the lease), tasks
+   * they created, tasks they blocked on (they created a task that blocks it),
+   * comments on any of these, and expiry of their own leases.
    */
   async inbox(actor: string, input: InboxInput = {}): Promise<InboxResult> {
     parseActorId(actor);
+    await expireExpiredLeases(this.#changes);
     const now = this.#clock.now();
     const since = Math.max(0, Math.trunc(input.since ?? 0));
     const limit = Math.min(
@@ -136,8 +142,9 @@ export class InboxService {
     return this.#storage.transaction(async (tx) => {
       const head =
         (await tx.get<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
-      // ASSUMPTION: relevance is judged against the current tasks table, your own
-      // actions are not echoed back, and events with no task (concept.written…) are left out.
+      // ASSUMPTION: relevance is judged against the current tasks table plus the
+      // event-time lease holder (e.lease_owner), your own actions are not echoed
+      // back, and events with no task (concept.written…) are left out.
       const rows = await tx.all<EventRow>(
         `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload, c.title
          FROM events e
@@ -148,10 +155,11 @@ export class InboxService {
            AND (e.actor IS NULL OR e.actor <> ?)
            AND (t.assignee = ? OR t.created_by = ?
                 OR (t.state = 'claimed' AND t.lease_owner = ? AND t.lease_until IS NOT NULL AND t.lease_until > ?)
+                OR e.lease_owner = ?
                 OR EXISTS (SELECT 1 FROM tasks b WHERE b.blocks = t.concept_id AND b.created_by = ?)
                 OR (e.kind = 'lease.expired' AND json_extract(e.payload, '$.owner') = ?))
          ORDER BY e.seq LIMIT ?`,
-        [since, head, actor, actor, actor, actor, now, actor, actor, limit],
+        [since, head, actor, actor, actor, actor, now, actor, actor, actor, limit],
       );
       const events = rows.map((row) => ({
         seq: row.seq,
@@ -170,6 +178,7 @@ export class InboxService {
 
   async orient(actor: string): Promise<OrientResult> {
     parseActorId(actor);
+    await expireExpiredLeases(this.#changes);
     const now = this.#clock.now();
     return this.#storage.transaction(async (tx) => {
       // ASSUMPTION: sections are top-level folders counted without archived concepts;

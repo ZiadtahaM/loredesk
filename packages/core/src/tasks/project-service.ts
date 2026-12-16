@@ -3,6 +3,7 @@ import { leaseLive } from "../concepts/structured.js";
 import type { ProjectSummary, ProjectTaskCounts } from "../contracts/rest.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId, projectId } from "../ids.js";
+import { expireExpiredLeases } from "./lifecycle.js";
 import {
   DEFAULT_KINDS,
   type ProjectCreateInput,
@@ -75,8 +76,9 @@ export class ProjectService {
     });
   }
 
-  /** Lists all projects with live task counts by state (expired leases counted as open). */
+  /** Lists all projects with live task counts by state (finalising expired leases first). */
   async listProjects(): Promise<ProjectSummary[]> {
+    await expireExpiredLeases(this.#changes);
     return this.#changes.readOnly(async (db, now) => {
       const rows = await db.all<{
         concept_id: string;

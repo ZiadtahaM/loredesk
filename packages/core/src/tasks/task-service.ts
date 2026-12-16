@@ -1,4 +1,4 @@
-import type { ChangeScope, ChangeService, CurrentConcept } from "../concepts/change-service.js";
+import type { ChangeScope, ChangeService } from "../concepts/change-service.js";
 import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
 import type { Concept } from "../concepts/types.js";
 import type { ListTasksQuery, TaskListItem } from "../contracts/rest.js";
@@ -6,7 +6,15 @@ import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
 import { loadTaskScratch } from "../scratch/scratch-service.js";
 import type { SqlValue } from "../storage/types.js";
-import { canTransition, isFinished, type TaskAction, transition } from "./state.js";
+import {
+  expireExpiredLeases,
+  type LoadedTask,
+  loadTask,
+  maybeAutoComplete,
+  onTaskFinished,
+  putTask,
+} from "./lifecycle.js";
+import { isFinished, type TaskAction, transition } from "./state.js";
 import {
   canonicalTask,
   DEFAULT_KINDS,
@@ -34,16 +42,6 @@ export interface TaskClaimResult {
   scratch: Record<string, unknown>;
 }
 
-interface LoadedTask {
-  current: CurrentConcept;
-  task: TaskState;
-  row: TaskRow;
-  /** Stored state with an expired claim read as open. */
-  effective: TaskStateName;
-  /** Owner of a live lease, if any. */
-  holder: string | undefined;
-}
-
 function addSeconds(iso: string, seconds: number): string {
   return new Date(Date.parse(iso) + seconds * 1000).toISOString();
 }
@@ -51,22 +49,6 @@ function addSeconds(iso: string, seconds: number): string {
 function clampLease(seconds: number | undefined): number {
   const value = Math.trunc(seconds ?? DEFAULT_LEASE_SECONDS);
   return Math.min(Math.max(value, 1), MAX_LEASE_SECONDS);
-}
-
-async function loadTask(scope: ChangeScope, id: string): Promise<LoadedTask> {
-  const current = await scope.load(id);
-  const row = current?.state.task ? await loadTaskRow(scope.tx, id) : undefined;
-  if (!current?.state.task || !row)
-    throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
-  const live = leaseLive(row, scope.now);
-  const effective = row.state === "claimed" && !live ? transition("claimed", "expire") : row.state;
-  return {
-    current,
-    task: current.state.task,
-    row,
-    effective,
-    holder: live && row.lease_owner !== null ? row.lease_owner : undefined,
-  };
 }
 
 function sameTask(a: TaskState, b: TaskState): boolean {
@@ -139,25 +121,7 @@ export class TaskService {
 
   /** Turns claims whose lease ran out back into open tasks (lease.expired). */
   async expireLeases(): Promise<string[]> {
-    return this.#changes.transact(null, "task", "lease expired", async (scope) => {
-      const rows = await scope.tx.all<{ concept_id: string; lease_owner: string | null }>(
-        `SELECT concept_id, lease_owner FROM tasks
-         WHERE state = 'claimed' AND (lease_until IS NULL OR lease_until <= ?) ORDER BY concept_id`,
-        [scope.now],
-      );
-      for (const row of rows) {
-        const loaded = await loadTask(scope, row.concept_id);
-        await this.#putTask(
-          scope,
-          loaded.current,
-          { ...loaded.task, state: transition("claimed", "expire") },
-          null,
-        );
-        await scope.event("lease.expired", row.concept_id, { owner: row.lease_owner });
-        await this.#maybeAutoComplete(scope, row.concept_id);
-      }
-      return rows.map((r) => r.concept_id);
-    });
+    return expireExpiredLeases(this.#changes);
   }
 
   async taskCreate(actor: string, input: TaskCreateInput): Promise<TaskCreateResult> {
@@ -258,7 +222,7 @@ export class TaskService {
       const result: TaskCreateResult = { id, state: "open", ready: true };
       if (blocked) {
         const next = { ...blocked.task, state: transition(blocked.effective, "block") };
-        await this.#putTask(scope, blocked.current, next, null);
+        await putTask(scope, blocked.current, next, null);
         await scope.event("task.blocked", blocked.current.row.id, {
           title: blocked.current.row.title,
           by: id,
@@ -307,7 +271,7 @@ export class TaskService {
       if (loaded.holder === actor) {
         await scope.setLease(id, lease); // re-claiming your own task renews the lease
       } else {
-        await this.#putTask(scope, loaded.current, { ...loaded.task, state: nextState }, lease);
+        await putTask(scope, loaded.current, { ...loaded.task, state: nextState }, lease);
       }
       await scope.event("task.claimed", id, {
         title: loaded.current.row.title,
@@ -508,12 +472,7 @@ export class TaskService {
       }
 
       if (!sameTask(loaded.task, next)) {
-        await this.#putTask(
-          scope,
-          loaded.current,
-          next,
-          next.state === "claimed" ? undefined : null,
-        );
+        await putTask(scope, loaded.current, next, next.state === "claimed" ? undefined : null);
       }
       if (extendedUntil !== undefined && next.state === "claimed") {
         await scope.setLease(id, { owner: actor, until: extendedUntil });
@@ -526,28 +485,22 @@ export class TaskService {
 
       result.state = next.state;
       const newlyFinished = isFinished(next.state) && !isFinished(effective);
-      const releasedToOpen = effective === "claimed" && next.state === "open";
       if (newlyFinished) {
-        const unblocked = await this.#onFinished(scope, id, next);
+        const unblocked = await onTaskFinished(scope, id, next);
         if (unblocked !== undefined) result.unblocked_parent = unblocked;
-      } else if (releasedToOpen) {
-        const auto = await this.#maybeAutoComplete(scope, id);
-        if (auto.completed) {
-          result.state = "done";
-          if (auto.unblocked !== undefined) result.unblocked_parent = auto.unblocked;
-        }
       } else if (parentChanged && isFinished(next.state) && next.parent !== undefined) {
-        await this.#maybeAutoComplete(scope, next.parent);
+        await maybeAutoComplete(scope, next.parent);
       }
       if (oldParent !== undefined) {
-        await this.#maybeAutoComplete(scope, oldParent);
+        await maybeAutoComplete(scope, oldParent);
       }
       return result;
     });
   }
 
-  /** Lists tasks with optional filters, evaluating live lease expiry on read. */
+  /** Lists tasks with optional filters, finalising any expired leases first. */
   async listTasks(query: ListTasksQuery = {}): Promise<TaskListItem[]> {
+    await expireExpiredLeases(this.#changes);
     return this.#changes.readOnly(async (db, now) => {
       const clauses: string[] = [];
       const params: SqlValue[] = [];
@@ -665,77 +618,6 @@ export class TaskService {
         return item;
       });
     });
-  }
-
-  /** Cascades after a task is done or cancelled. */
-  async #onFinished(scope: ChangeScope, id: string, task: TaskState): Promise<string | undefined> {
-    let unblocked: string | undefined;
-    if (task.blocks !== undefined) {
-      unblocked = await this.#unblock(scope, task.blocks, id);
-    }
-    if (task.parent !== undefined) {
-      await this.#maybeAutoComplete(scope, task.parent);
-    }
-    return unblocked;
-  }
-
-  /** Auto-completes an open parent when it has children and all of them are finished. */
-  async #maybeAutoComplete(
-    scope: ChangeScope,
-    parentId: string,
-  ): Promise<{ completed: boolean; unblocked?: string }> {
-    const parent = await loadTask(scope, parentId);
-    if (!canTransition(parent.effective, "auto_complete")) return { completed: false };
-    const children = await scope.tx.all<{ state: TaskStateName }>(
-      "SELECT state FROM tasks WHERE parent_id = ?",
-      [parentId],
-    );
-    if (children.length === 0 || children.some((c) => !isFinished(c.state))) {
-      return { completed: false };
-    }
-    const next: TaskState = {
-      ...parent.task,
-      state: transition(parent.effective, "auto_complete"),
-    };
-    await this.#putTask(scope, parent.current, next, null);
-    await scope.event("task.done", parentId, { title: parent.current.row.title, auto: true });
-    const unblocked = await this.#onFinished(scope, parentId, next);
-    return unblocked !== undefined ? { completed: true, unblocked } : { completed: true };
-  }
-
-  /** Returns a blocked task to open once every task blocking it is finished. */
-  async #unblock(scope: ChangeScope, waitingId: string, byId: string): Promise<string | undefined> {
-    const waiting = await scope.load(waitingId);
-    const waitingTask = waiting?.state.task;
-    if (!waiting || waitingTask?.state !== "blocked") return undefined;
-    const blockers = await scope.tx.all<{ state: TaskStateName }>(
-      "SELECT state FROM tasks WHERE blocks = ?",
-      [waitingId],
-    );
-    // A cancelled blocking task also releases the waiting task (see docs/spec.md).
-    if (blockers.some((b) => !isFinished(b.state))) return undefined;
-    await this.#putTask(
-      scope,
-      waiting,
-      { ...waitingTask, state: transition("blocked", "unblock") },
-      null,
-    );
-    await scope.event("task.unblocked", waitingId, { title: waiting.row.title, by: byId });
-    await this.#maybeAutoComplete(scope, waitingId);
-    return waitingId;
-  }
-
-  async #putTask(
-    scope: ChangeScope,
-    current: CurrentConcept,
-    task: TaskState,
-    lease: { owner: string; until: string } | null | undefined,
-  ): Promise<void> {
-    await scope.put(
-      current.row.id,
-      { ...current.state, task },
-      lease === undefined ? {} : { lease },
-    );
   }
 
   async #nextInQueue(

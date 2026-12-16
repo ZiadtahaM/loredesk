@@ -755,7 +755,9 @@ describe("REST API contract tests", () => {
     expect(diffOfDiff.id).toBe("company/diff");
     expect(diffOfDiff.patch).toContain("Version 2");
 
-    // When a parent concept `company` also exists, GET /company/diff returns the concept while ?from=&to= returns company's diff.
+    // When a parent concept `company` also exists:
+    // - GET /company/history still returns the concept `company/history`, while ?view=history returns `company`'s revisions.
+    // - GET /company/diff still returns the concept `company/diff`, while ?from=&to= and ?view=diff&from=&to= return `company`'s diff.
     await req(app, "PUT", "/api/v1/concepts/company", {
       actor: "human:patryk",
       body: { type: "Note", body: "Company v1" },
@@ -765,6 +767,31 @@ describe("REST API contract tests", () => {
       headers: { "if-match": '"1"' },
       body: { type: "Note", body: "Company v2" },
     });
+    const companyHistConcept = ConceptSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/history", { actor: "human:patryk" })
+      ).json(),
+    );
+    expect(companyHistConcept.id).toBe("company/history");
+
+    const companyHistViaView = ConceptHistoryOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company?view=history", { actor: "human:patryk" })
+      ).json(),
+    );
+    expect(companyHistViaView.id).toBe("company");
+    expect(companyHistViaView.revisions.map((r) => r.version)).toEqual([2, 1]);
+
+    const childHistViaView = ConceptHistoryOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/history?view=history", {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(childHistViaView.id).toBe("company/history");
+    expect(childHistViaView.revisions.map((r) => r.version)).toEqual([2, 1]);
+
     const companyDiffConcept = ConceptSchema.parse(
       await (
         await req(app, "GET", "/api/v1/concepts/company/diff", { actor: "human:patryk" })
@@ -781,44 +808,179 @@ describe("REST API contract tests", () => {
     expect(companyDiff.id).toBe("company");
     expect(companyDiff.patch).toContain("Company v2");
 
-    // Non-existent /history falls through to NOT_FOUND; non-existent /diff without from/to returns 400.
-    const missingHist = await req(app, "GET", "/api/v1/concepts/company/missing/history", {
-      actor: "human:patryk",
-    });
-    expect(missingHist.status).toBe(404);
-    const missingDiffParams = await req(app, "GET", "/api/v1/concepts/company/missing/diff", {
-      actor: "human:patryk",
-    });
-    expect(missingDiffParams.status).toBe(400);
+    const companyDiffViaView = DiffOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company?view=diff&from=1&to=2", {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(companyDiffViaView.id).toBe("company");
+    expect(companyDiffViaView.patch).toContain("Company v2");
 
-    // Live-leased unassigned task events appear in GET /api/v1/inbox for the lease holder.
+    const childDiffViaView = DiffOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/diff?view=diff&from=1&to=2", {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(childDiffViaView.id).toBe("company/diff");
+    expect(childDiffViaView.patch).toContain("Version 2");
+
+    // Non-existent /history and /diff without from/to both return 404 NOT_FOUND;
+    // existing concept without from/to returns 400 INVALID_INPUT.
+    for (const path of [
+      "/api/v1/concepts/company/missing/history",
+      "/api/v1/concepts/company/missing/diff",
+      "/api/v1/concepts/company/missing/diff?from=1",
+      "/api/v1/concepts/company/missing?view=diff",
+      "/api/v1/concepts/company/missing?view=history",
+    ]) {
+      const res = await req(app, "GET", path, { actor: "human:patryk" });
+      expect(res.status).toBe(404);
+      expect(ErrorEnvelopeSchema.parse(await res.json()).error.code).toBe("NOT_FOUND");
+    }
+
+    await req(app, "PUT", "/api/v1/concepts/company/plain", {
+      actor: "human:patryk",
+      body: { type: "Note", body: "Plain v1" },
+    });
+    const existingMissingDiffParams = await req(app, "GET", "/api/v1/concepts/company/plain/diff", {
+      actor: "human:patryk",
+    });
+    expect(existingMissingDiffParams.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await existingMissingDiffParams.json()).error.code).toBe(
+      "INVALID_INPUT",
+    );
+
+    const existingViewDiffMissingParams = await req(
+      app,
+      "GET",
+      "/api/v1/concepts/company?view=diff",
+      { actor: "human:patryk" },
+    );
+    expect(existingViewDiffMissingParams.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await existingViewDiffMissingParams.json()).error.code).toBe(
+      "INVALID_INPUT",
+    );
+
+    const badView = await req(app, "GET", "/api/v1/concepts/company?view=unknown", {
+      actor: "human:patryk",
+    });
+    expect(badView.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await badView.json()).error.code).toBe("INVALID_INPUT");
+
+    // Live-leased unassigned task events remain visible in GET /api/v1/inbox even after lease expiry + cleanup.
     const created = TaskCreateOutputSchema.parse(
       await (
         await req(app, "POST", "/api/v1/tasks", {
-          actor: "human:patryk",
+          actor: "human:qa",
           body: { title: "Leased inbox check", body: "Work this." },
         })
       ).json(),
     );
-    await req(app, "POST", "/api/v1/tasks/claim", {
-      actor: "agent:sales",
-      body: { id: created.id },
-    });
-    const cursor = OrientOutputSchema.parse(
-      await (await req(app, "GET", "/api/v1/orient", { actor: "agent:sales" })).json(),
+    const beforeClaimCursor = OrientOutputSchema.parse(
+      await (await req(app, "GET", "/api/v1/orient", { actor: "agent:lh2" })).json(),
     ).inbox_cursor;
+    await req(app, "POST", "/api/v1/tasks/claim", {
+      actor: "agent:lh2",
+      body: { id: created.id, lease_seconds: 1 },
+    });
     await req(app, "PATCH", `/api/v1/tasks/${created.id}`, {
-      actor: "human:patryk",
-      body: { comment: "Ping from REST" },
+      actor: "human:qa",
+      body: { comment: "Ping while leased" },
+    });
+    clock.advance(2_000);
+    await desk.tasks.expireLeases();
+    await req(app, "PATCH", `/api/v1/tasks/${created.id}`, {
+      actor: "human:qa",
+      body: { comment: "After expiry" },
     });
     const leasedInbox = InboxOutputSchema.parse(
       await (
-        await req(app, "GET", `/api/v1/inbox?since=${cursor}`, { actor: "agent:sales" })
+        await req(app, "GET", `/api/v1/inbox?since=${beforeClaimCursor}`, { actor: "agent:lh2" })
       ).json(),
     );
     expect(leasedInbox.events.map((e) => [e.kind, e.concept_id])).toEqual([
       ["task.commented", created.id],
+      ["lease.expired", created.id],
     ]);
+    expect(leasedInbox.events[0]?.summary).toContain("Ping while leased");
+    const bystanderInbox = InboxOutputSchema.parse(
+      await (
+        await req(app, "GET", `/api/v1/inbox?since=${beforeClaimCursor}`, { actor: "agent:other" })
+      ).json(),
+    );
+    expect(bystanderInbox.events).toEqual([]);
+
+    // Claimed parent: reassign/release stays open without result; lease expiry auto-completes on read.
+    await req(app, "POST", "/api/v1/projects", {
+      actor: "human:qa",
+      body: { slug: "parent-qa", title: "Parent QA", goal: "", kinds: ["story", "task"] },
+    });
+    const p1 = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "human:qa",
+          body: { title: "Parent 1", body: "", project: "projects/parent-qa", kind: "story" },
+        })
+      ).json(),
+    );
+    const ch1 = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "human:qa",
+          body: { title: "Child 1", body: "", parent: p1.id },
+        })
+      ).json(),
+    );
+    await req(app, "POST", "/api/v1/tasks/claim", { actor: "agent:lh2", body: { id: p1.id } });
+    await req(app, "POST", "/api/v1/tasks/claim", { actor: "human:qa", body: { id: ch1.id } });
+    await req(app, "PATCH", `/api/v1/tasks/${ch1.id}`, {
+      actor: "human:qa",
+      body: { state: "done", result: "Child done" },
+    });
+    const reassigned = TaskUpdateOutputSchema.parse(
+      await (
+        await req(app, "PATCH", `/api/v1/tasks/${p1.id}`, {
+          actor: "agent:lh2",
+          body: { reassign: "human:qa" },
+        })
+      ).json(),
+    );
+    expect(reassigned).toEqual({ id: p1.id, state: "open" });
+
+    // Lease expiry on a claimed parent whose children are finished auto-completes on GET without a write.
+    const p2 = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "human:qa",
+          body: { title: "Parent 2", body: "", project: "projects/parent-qa", kind: "story" },
+        })
+      ).json(),
+    );
+    const ch2 = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "human:qa",
+          body: { title: "Child 2", body: "", parent: p2.id },
+        })
+      ).json(),
+    );
+    await req(app, "POST", "/api/v1/tasks/claim", {
+      actor: "agent:lh2",
+      body: { id: p2.id, lease_seconds: 1 },
+    });
+    await req(app, "PATCH", `/api/v1/tasks/${ch2.id}`, {
+      actor: "human:qa",
+      body: { state: "cancelled" },
+    });
+    clock.advance(2_000);
+    const p2Read = ConceptSchema.parse(
+      await (await req(app, "GET", `/api/v1/concepts/${p2.id}`, { actor: "human:qa" })).json(),
+    );
+    expect(p2Read.task?.state).toBe("done");
   });
 
   it("enforces Bearer token auth in token mode and ignores x-loredesk-actor when Bearer is present", async () => {

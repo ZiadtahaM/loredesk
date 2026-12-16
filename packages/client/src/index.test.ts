@@ -171,4 +171,45 @@ describe("@loredesk/client", () => {
     const orient = await client.orient();
     expect(orient.actor).toBe("agent:sleeper");
   });
+
+  it("reaches history and diff of a concept even when child concepts named /history or /diff exist", async () => {
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const client = createClient({ baseUrl: server.url, actor: "human:patryk" });
+    await client.write({ id: "b", type: "Note", body: "b v1" });
+    await client.write({ id: "b", type: "Note", body: "b v2", expected_version: 1 });
+    await client.write({ id: "b/history", type: "Note", body: "child history v1" });
+    await client.write({
+      id: "b/history",
+      type: "Note",
+      body: "child history v2",
+      expected_version: 1,
+    });
+    await client.write({ id: "b/diff", type: "Note", body: "child diff v1" });
+    await client.write({ id: "b/diff", type: "Note", body: "child diff v2", expected_version: 1 });
+
+    expect((await client.readConcept("b/history")).body).toBe("child history v2");
+    expect((await client.readConcept("b/diff")).body).toBe("child diff v2");
+
+    const bHistory = await client.history("b");
+    expect(bHistory.id).toBe("b");
+    expect(bHistory.revisions.map((r) => r.version)).toEqual([2, 1]);
+
+    const childHistory = await client.history("b/history");
+    expect(childHistory.id).toBe("b/history");
+    expect(childHistory.revisions.map((r) => r.version)).toEqual([2, 1]);
+
+    const bDiff = await client.diff("b", 1, 2);
+    expect(bDiff.id).toBe("b");
+    expect(bDiff.patch).toContain("b v2");
+
+    const childDiff = await client.diff("b/diff", 1, 2);
+    expect(childDiff.id).toBe("b/diff");
+    expect(childDiff.patch).toContain("child diff v2");
+  });
 });

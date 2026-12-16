@@ -189,16 +189,16 @@ export class LoredeskClient {
   history(id: string): Promise<ConceptHistoryOutput> {
     return this.#json(
       "GET",
-      `/api/v1/concepts/${encodeConceptPath(id)}/history`,
+      `/api/v1/concepts/${encodeConceptPath(id)}?view=history`,
       ConceptHistoryOutputSchema,
     );
   }
 
   diff(id: string, from: number, to: number): Promise<DiffOutput> {
-    const params = new URLSearchParams({ from: String(from), to: String(to) });
+    const params = new URLSearchParams({ view: "diff", from: String(from), to: String(to) });
     return this.#json(
       "GET",
-      `/api/v1/concepts/${encodeConceptPath(id)}/diff?${params.toString()}`,
+      `/api/v1/concepts/${encodeConceptPath(id)}?${params.toString()}`,
       DiffOutputSchema,
     );
   }

@@ -194,7 +194,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // GET /api/v1/concepts/{id}, /api/v1/concepts/{id}/history, /api/v1/concepts/{id}/diff
+  // GET /api/v1/concepts/{id} (?view=history | ?view=diff&from=&to=), /api/v1/concepts/{id}/history, /api/v1/concepts/{id}/diff
   app.get("/api/v1/concepts/*", async (c) => {
     try {
       await actorOf(c);
@@ -204,6 +204,34 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       }
 
       const url = new URL(c.req.url);
+      const fullId = decodePathParam(rawTail);
+      const view = nonEmptyParam(url.searchParams.get("view"));
+
+      const serveDiff = async (id: string) => {
+        const from = parseIntParam("from", url.searchParams.get("from") ?? undefined);
+        const to = parseIntParam("to", url.searchParams.get("to") ?? undefined);
+        if (from === undefined || to === undefined || from < 1 || to < 1) {
+          // Verify concept has history first so missing concepts return 404 NOT_FOUND
+          // rather than 400 INVALID_INPUT when diff parameters are missing.
+          await desk.changes.history(id);
+          throw new TypeError("Query parameters 'from' and 'to' must be positive integers");
+        }
+        return c.json(await desk.changes.diff(id, from, to));
+      };
+
+      // Explicit ?view=history or ?view=diff always addresses the full concept id in the path,
+      // even when a child concept named `{id}/history` or `{id}/diff` exists.
+      if (view !== undefined) {
+        if (view === "history") {
+          const revisions = await desk.changes.history(fullId);
+          return c.json({ id: fullId, revisions });
+        }
+        if (view === "diff") {
+          return await serveDiff(fullId);
+        }
+        throw new TypeError(`Query parameter 'view' must be 'history' or 'diff', got '${view}'`);
+      }
+
       const hasReadParams = url.searchParams.has("as_of") || url.searchParams.has("with_backlinks");
       const hasDiffParams = url.searchParams.has("from") || url.searchParams.has("to");
       const hasHistorySuffix = rawTail.endsWith("/history") && rawTail.length > "/history".length;
@@ -225,15 +253,8 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       // Explicit diff query params (`from` / `to`) unambiguously select the diff sub-route.
       if (hasDiffSuffix && hasDiffParams) {
         const id = decodePathParam(rawTail.slice(0, -"/diff".length));
-        const from = parseIntParam("from", url.searchParams.get("from") ?? undefined);
-        const to = parseIntParam("to", url.searchParams.get("to") ?? undefined);
-        if (from === undefined || to === undefined || from < 1 || to < 1) {
-          throw new TypeError("Query parameters 'from' and 'to' must be positive integers");
-        }
-        return c.json(await desk.changes.diff(id, from, to));
+        return await serveDiff(id);
       }
-
-      const fullId = decodePathParam(rawTail);
 
       // Treat trailing /history or /diff as sub-routes only when the full path is not an existing concept.
       if ((hasHistorySuffix || hasDiffSuffix) && !hasReadParams) {
@@ -247,6 +268,8 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
           const revisions = await desk.changes.history(id);
           return c.json({ id, revisions });
         }
+        const id = decodePathParam(rawTail.slice(0, -"/diff".length));
+        await desk.changes.history(id);
         throw new TypeError("Query parameters 'from' and 'to' must be positive integers");
       }
 

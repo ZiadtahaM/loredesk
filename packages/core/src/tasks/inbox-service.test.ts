@@ -129,6 +129,58 @@ describe("inbox", () => {
     expect(afterExpiry.events.map((e) => [e.kind, e.concept_id, e.actor])).toEqual([
       ["lease.expired", unassigned.id, "system"],
     ]);
+
+    // Reading from a cursor before the claim after expiry still retains comments written during the live lease,
+    // without leaking post-expiry comments or leaking to actors who never held the lease.
+    const replayAfterExpiry = await inbox.inbox(AGENT, { since: orientView.inbox_cursor });
+    expect(replayAfterExpiry.events.map((e) => [e.kind, e.concept_id, e.actor])).toEqual([
+      ["task.commented", unassigned.id, HUMAN],
+      ["task.commented", unassigned.id, OTHER],
+      ["lease.expired", unassigned.id, "system"],
+    ]);
+    expect((await inbox.inbox("agent:never-held")).events).toEqual([]);
+  });
+
+  it("retains events from a short or extended lease when inbox is read after expiry", async () => {
+    const lh2 = "agent:lh2";
+    const qa = "human:qa";
+    const bystander = "agent:bystander";
+
+    const created = await tasks.taskCreate(qa, { title: "Short lease task", body: "" });
+    const beforeClaim = (await inbox.orient(lh2)).inbox_cursor;
+
+    // Claim with a 1-second lease, comment while live, then expire and read from beforeClaim.
+    await tasks.taskClaim(lh2, { id: created.id, lease_seconds: 1 });
+    await tasks.taskUpdate(qa, { id: created.id, comment: "Please check this before expiry" });
+    desk.clock.advance(2_000);
+    await tasks.expireLeases();
+    await tasks.taskUpdate(qa, { id: created.id, comment: "Too late, lease already expired" });
+
+    const lh2Inbox = await inbox.inbox(lh2, { since: beforeClaim });
+    expect(lh2Inbox.events.map((e) => [e.kind, e.concept_id, e.actor])).toEqual([
+      ["task.commented", created.id, qa],
+      ["lease.expired", created.id, "system"],
+    ]);
+    expect(lh2Inbox.events[0]?.summary).toContain("Please check this before expiry");
+    expect((await inbox.inbox(bystander, { since: beforeClaim })).events).toEqual([]);
+
+    // Extended lease: comments written during the extended window are also retained after expiry,
+    // even when inbox() itself triggers lease expiry without a separate write first.
+    const t2 = await tasks.taskCreate(qa, { title: "Extended lease task", body: "" });
+    const beforeSecond = (await inbox.orient(lh2)).inbox_cursor;
+    await tasks.taskClaim(lh2, { id: t2.id, lease_seconds: 5 });
+    await tasks.taskUpdate(lh2, { id: t2.id, extend_lease_seconds: 60 });
+    desk.clock.advance(10_000); // past original 5s, inside extended 65s lease
+    await tasks.taskUpdate(qa, { id: t2.id, comment: "Comment during extended window" });
+    desk.clock.advance(120_000); // past extended lease; no write or manual expireLeases()
+
+    const extendedInbox = await inbox.inbox(lh2, { since: beforeSecond });
+    expect(extendedInbox.events.map((e) => [e.kind, e.concept_id, e.actor])).toEqual([
+      ["task.commented", t2.id, qa],
+      ["lease.expired", t2.id, "system"],
+    ]);
+    expect(extendedInbox.events[0]?.summary).toContain("Comment during extended window");
+    expect((await inbox.inbox(bystander, { since: beforeSecond })).events).toEqual([]);
   });
 
   it("pages with limit and next_cursor", async () => {

@@ -14,6 +14,7 @@ import { formatChangeId, parseActorId, parseChangeId, validateConceptId } from "
 import { extractLinks } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
 import type { Storage } from "../storage/types.js";
+import { expireExpiredLeases } from "../tasks/lifecycle.js";
 import { isFinished } from "../tasks/state.js";
 import type { TaskFields, TaskStateName } from "../tasks/types.js";
 import { conceptAt, conceptsAt, type HistoricalConcept, resolveAsOf } from "./asof.js";
@@ -23,6 +24,7 @@ import {
   currentTaskFields,
   ensureActor,
   type Lease,
+  leaseLive,
   loadDependents,
   loadStructured,
   type ReadyTransition,
@@ -30,6 +32,7 @@ import {
   setLease,
   syncProject,
   syncTask,
+  type TaskRow,
 } from "./structured.js";
 import type {
   Concept,
@@ -268,6 +271,9 @@ export class ChangeService {
 
   /** Reads concepts by id, now or as_of a change, tag or date. */
   async read(input: ReadInput): Promise<ReadResult> {
+    if (input.as_of === undefined) {
+      await expireExpiredLeases(this);
+    }
     return readConcepts(this.#storage, input, this.#clock.now());
   }
 
@@ -890,13 +896,20 @@ async function appendEvent(
   conceptId: string | null,
   payload: Record<string, unknown>,
 ): Promise<void> {
-  await tx.run("INSERT INTO events (at, actor, kind, concept_id, payload) VALUES (?, ?, ?, ?, ?)", [
-    change.at,
-    change.actor,
-    kind,
-    conceptId,
-    JSON.stringify(payload),
-  ]);
+  let leaseOwner: string | null = null;
+  if (conceptId !== null && kind.startsWith("task.")) {
+    const task = await tx.get<Pick<TaskRow, "state" | "lease_owner" | "lease_until">>(
+      "SELECT state, lease_owner, lease_until FROM tasks WHERE concept_id = ?",
+      [conceptId],
+    );
+    if (task && leaseLive(task, change.at) && task.lease_owner !== null) {
+      leaseOwner = task.lease_owner;
+    }
+  }
+  await tx.run(
+    "INSERT INTO events (at, actor, kind, concept_id, payload, lease_owner) VALUES (?, ?, ?, ?, ?, ?)",
+    [change.at, change.actor, kind, conceptId, JSON.stringify(payload), leaseOwner],
+  );
 }
 
 async function emitReadyEvents(
