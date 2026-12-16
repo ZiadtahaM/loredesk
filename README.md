@@ -12,6 +12,12 @@ npx loredesk
 
 </div>
 
+<div align="center">
+
+![An agent asks. A person answers in the conversation.](docs/demo.gif)
+
+</div>
+
 ## Why
 
 Your agents forget everything between runs. Your company knowledge lives in five tools. And when an agent needs a decision from a human, it either guesses or stops.
