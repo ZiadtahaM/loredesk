@@ -88,6 +88,18 @@ export { loadBundledMigrations, type Migration, migrate } from "./storage/migrat
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";
 export type { RunResult, SqlValue, Storage } from "./storage/types.js";
+export {
+  DEFAULT_INBOX_LIMIT,
+  type InboxEvent,
+  type InboxInput,
+  type InboxResult,
+  InboxService,
+  MAX_INBOX_LIMIT,
+  type OrientResult,
+  type OrientSection,
+  summarizeEvent,
+  type TaskSummary,
+} from "./tasks/inbox-service.js";
 export { ProjectService, validateKinds } from "./tasks/project-service.js";
 export {
   canTransition,
@@ -96,6 +108,12 @@ export {
   type TaskAction,
   transition,
 } from "./tasks/state.js";
+export {
+  DEFAULT_LEASE_SECONDS,
+  MAX_LEASE_SECONDS,
+  type TaskClaimResult,
+  TaskService,
+} from "./tasks/task-service.js";
 export {
   canonicalProject,
   canonicalTask,
