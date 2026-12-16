@@ -23,7 +23,15 @@ importers:
 
   packages/cli: {}
 
-  packages/client: {}
+  packages/client:
+    dependencies:
+      '@loredesk/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@loredesk/server':
+        specifier: workspace:*
+        version: link:../server
 
   packages/core:
     dependencies:

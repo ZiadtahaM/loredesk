@@ -1,0 +1,276 @@
+import {
+  type Concept,
+  type ConceptHistoryOutput,
+  ConceptHistoryOutputSchema,
+  ConceptSchema,
+  type DiffOutput,
+  DiffOutputSchema,
+  ErrorEnvelopeSchema,
+  InboxOutputSchema,
+  type ListChangesOutput,
+  ListChangesOutputSchema,
+  type ListChangesQuery,
+  OrientOutputSchema,
+  ProjectCreateOutputSchema,
+  type RevertInput,
+  type RevertOutput,
+  RevertOutputSchema,
+  ScratchOutputSchema,
+  SearchOutputSchema,
+  type TagOutput,
+  TagOutputSchema,
+  TaskClaimOutputSchema,
+  TaskCreateOutputSchema,
+  TaskUpdateOutputSchema,
+  type ToolInput,
+  type ToolOutput,
+  WriteOutputSchema,
+} from "@loredesk/core";
+
+export interface LoredeskClientOptions {
+  /** Base URL of the Loredesk HTTP server, e.g. `http://localhost:4747`. */
+  baseUrl: string;
+  /** Actor header (`X-Loredesk-Actor`) for local single-user mode. */
+  actor?: string;
+  /** Bearer token (`Authorization: Bearer <token>`). */
+  token?: string;
+  /** Custom fetch implementation (defaults to global `fetch`). */
+  fetch?: typeof globalThis.fetch;
+}
+
+export class LoredeskClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details: Record<string, unknown> | undefined;
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "LoredeskClientError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export interface HealthResult {
+  ok: boolean;
+  db: string;
+}
+
+function encodeConceptPath(id: string): string {
+  return id
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+/**
+ * Typed REST client for Loredesk, validating every response directly against
+ * the shared zod schemas from `@loredesk/core`.
+ */
+export class LoredeskClient {
+  readonly #baseUrl: string;
+  readonly #actor: string | undefined;
+  readonly #token: string | undefined;
+  readonly #fetch: typeof globalThis.fetch;
+
+  constructor(options: LoredeskClientOptions) {
+    this.#baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.#actor = options.actor;
+    this.#token = options.token;
+    this.#fetch = options.fetch ?? globalThis.fetch;
+  }
+
+  /** Returns a copy of this client acting as another actor (same baseUrl and fetch). */
+  as(actor: string): LoredeskClient {
+    return new LoredeskClient({
+      baseUrl: this.#baseUrl,
+      actor,
+      fetch: this.#fetch,
+    });
+  }
+
+  async health(): Promise<HealthResult> {
+    const res = await this.#raw("GET", "/api/v1/health");
+    return (await res.json()) as HealthResult;
+  }
+
+  orient(): Promise<ToolOutput<"orient">> {
+    return this.#json("GET", "/api/v1/orient", OrientOutputSchema);
+  }
+
+  search(input: ToolInput<"search">): Promise<ToolOutput<"search">> {
+    const params = new URLSearchParams();
+    params.set("q", input.query);
+    if (input.type !== undefined) params.set("type", input.type);
+    if (input.tags !== undefined && input.tags.length > 0) params.set("tags", input.tags.join(","));
+    if (input.under !== undefined) params.set("under", input.under);
+    if (input.include_drafts !== undefined)
+      params.set("include_drafts", String(input.include_drafts));
+    if (input.limit !== undefined) params.set("limit", String(input.limit));
+    if (input.as_of !== undefined) params.set("as_of", input.as_of);
+    return this.#json("GET", `/api/v1/search?${params.toString()}`, SearchOutputSchema);
+  }
+
+  readConcept(
+    id: string,
+    options: { with_backlinks?: boolean; as_of?: string } = {},
+  ): Promise<Concept> {
+    const params = new URLSearchParams();
+    if (options.with_backlinks !== undefined) {
+      params.set("with_backlinks", String(options.with_backlinks));
+    }
+    if (options.as_of !== undefined) params.set("as_of", options.as_of);
+    const qs = params.toString();
+    const path = `/api/v1/concepts/${encodeConceptPath(id)}${qs ? `?${qs}` : ""}`;
+    return this.#json("GET", path, ConceptSchema) as Promise<Concept>;
+  }
+
+  write(input: ToolInput<"write">): Promise<ToolOutput<"write">> {
+    const { id, expected_version, ...body } = input;
+    const headers: Record<string, string> = {};
+    if (expected_version !== undefined) {
+      headers["if-match"] = `"${expected_version}"`;
+    }
+    return this.#json("PUT", `/api/v1/concepts/${encodeConceptPath(id)}`, WriteOutputSchema, {
+      body,
+      headers,
+    });
+  }
+
+  projectCreate(input: ToolInput<"project_create">): Promise<ToolOutput<"project_create">> {
+    return this.#json("POST", "/api/v1/projects", ProjectCreateOutputSchema, { body: input });
+  }
+
+  taskCreate(input: ToolInput<"task_create">): Promise<ToolOutput<"task_create">> {
+    return this.#json("POST", "/api/v1/tasks", TaskCreateOutputSchema, { body: input });
+  }
+
+  taskClaim(input: ToolInput<"task_claim"> = {}): Promise<ToolOutput<"task_claim">> {
+    return this.#json("POST", "/api/v1/tasks/claim", TaskClaimOutputSchema, { body: input });
+  }
+
+  taskUpdate(input: ToolInput<"task_update">): Promise<ToolOutput<"task_update">> {
+    const { id, ...body } = input;
+    return this.#json("PATCH", `/api/v1/tasks/${encodeConceptPath(id)}`, TaskUpdateOutputSchema, {
+      body,
+    });
+  }
+
+  inbox(input: ToolInput<"inbox"> = {}): Promise<ToolOutput<"inbox">> {
+    const params = new URLSearchParams();
+    if (input.since !== undefined) params.set("since", String(input.since));
+    if (input.limit !== undefined) params.set("limit", String(input.limit));
+    const qs = params.toString();
+    return this.#json("GET", `/api/v1/inbox${qs ? `?${qs}` : ""}`, InboxOutputSchema);
+  }
+
+  scratch(input: ToolInput<"scratch">): Promise<ToolOutput<"scratch">> {
+    return this.#json("POST", "/api/v1/scratch", ScratchOutputSchema, { body: input });
+  }
+
+  history(id: string): Promise<ConceptHistoryOutput> {
+    return this.#json(
+      "GET",
+      `/api/v1/concepts/${encodeConceptPath(id)}/history`,
+      ConceptHistoryOutputSchema,
+    );
+  }
+
+  diff(id: string, from: number, to: number): Promise<DiffOutput> {
+    const params = new URLSearchParams({ from: String(from), to: String(to) });
+    return this.#json(
+      "GET",
+      `/api/v1/concepts/${encodeConceptPath(id)}/diff?${params.toString()}`,
+      DiffOutputSchema,
+    );
+  }
+
+  changes(query: ListChangesQuery = {}): Promise<ListChangesOutput> {
+    const params = new URLSearchParams();
+    if (query.actor !== undefined) params.set("actor", query.actor);
+    if (query.kind !== undefined) params.set("kind", query.kind);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return this.#json("GET", `/api/v1/changes${qs ? `?${qs}` : ""}`, ListChangesOutputSchema);
+  }
+
+  revert(changeId: string, options: RevertInput = {}): Promise<RevertOutput> {
+    return this.#json(
+      "POST",
+      `/api/v1/changes/${encodeURIComponent(changeId)}/revert`,
+      RevertOutputSchema,
+      { body: options },
+    );
+  }
+
+  tag(name: string): Promise<TagOutput> {
+    return this.#json("POST", "/api/v1/tags", TagOutputSchema, { body: { name } });
+  }
+
+  async exportTarGz(
+    options: { as_of?: string; include_drafts?: boolean } = {},
+  ): Promise<Uint8Array> {
+    const params = new URLSearchParams();
+    if (options.as_of !== undefined) params.set("as_of", options.as_of);
+    if (options.include_drafts !== undefined) {
+      params.set("include_drafts", String(options.include_drafts));
+    }
+    const qs = params.toString();
+    const res = await this.#raw("GET", `/api/v1/export${qs ? `?${qs}` : ""}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async #json<T>(
+    method: string,
+    path: string,
+    schema: { parse(data: unknown): T },
+    options: { body?: unknown; headers?: Record<string, string> } = {},
+  ): Promise<T> {
+    const res = await this.#raw(method, path, options);
+    const data = (await res.json()) as unknown;
+    return schema.parse(data);
+  }
+
+  async #raw(
+    method: string,
+    path: string,
+    options: { body?: unknown; headers?: Record<string, string> } = {},
+  ): Promise<Response> {
+    const headers: Record<string, string> = { ...options.headers };
+    if (this.#token !== undefined) {
+      headers.authorization = `Bearer ${this.#token}`;
+    } else if (this.#actor !== undefined) {
+      headers["x-loredesk-actor"] = this.#actor;
+    }
+
+    const init: RequestInit = { method, headers };
+    if (options.body !== undefined) {
+      headers["content-type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+
+    const res = await this.#fetch(`${this.#baseUrl}${path}`, init);
+    if (!res.ok) {
+      let code = "HTTP_ERROR";
+      let message = `HTTP ${res.status} ${res.statusText}`;
+      let details: Record<string, unknown> | undefined;
+      try {
+        const parsed = ErrorEnvelopeSchema.safeParse(await res.json());
+        if (parsed.success) {
+          code = parsed.data.error.code;
+          message = parsed.data.error.message;
+          details = parsed.data.error.details;
+        }
+      } catch {
+        // Non-JSON error body
+      }
+      throw new LoredeskClientError(res.status, code, message, details);
+    }
+    return res;
+  }
+}
+
+export function createClient(options: LoredeskClientOptions): LoredeskClient {
+  return new LoredeskClient(options);
+}

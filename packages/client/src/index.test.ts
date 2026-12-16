@@ -1,8 +1,141 @@
-import { describe, expect, it } from "vitest";
-import { packageName } from "./index.js";
+import { gunzipSync } from "node:zlib";
+import { createFakeClock } from "@loredesk/core";
+import { startNodeServer } from "@loredesk/server";
+import { afterEach, describe, expect, it } from "vitest";
+import { createClient, type LoredeskClientError } from "./index.js";
 
 describe("@loredesk/client", () => {
-  it("loads the package entry point", () => {
-    expect(packageName).toBe("@loredesk/client");
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("drives the full Loredesk REST API with typed contracts", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const sales = createClient({ baseUrl: server.url, actor: "agent:sales" });
+    const patryk = sales.as("human:patryk");
+
+    expect(await sales.health()).toEqual({ ok: true, db: ":memory:" });
+
+    // Write + update (If-Match) + conflict
+    const w1 = await sales.write({
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing",
+      tags: ["sales"],
+      body: "Up to 10% discount.",
+    });
+    expect(w1.version).toBe(1);
+
+    await expect(
+      sales.write({
+        id: "company/pricing",
+        type: "Policy",
+        body: "Stale update",
+        expected_version: 99,
+      }),
+    ).rejects.toMatchObject({
+      name: "LoredeskClientError",
+      status: 409,
+      code: "VERSION_CONFLICT",
+      details: { id: "company/pricing", current_version: 1 },
+    } satisfies Partial<LoredeskClientError>);
+
+    const w2 = await sales.write({
+      id: "company/pricing",
+      type: "Policy",
+      body: "Up to 10% discount without approval.",
+      expected_version: 1,
+      log: "clarify rule",
+    });
+    expect(w2.version).toBe(2);
+
+    // Read, search, history, diff, tag, changes, revert
+    const concept = await sales.readConcept("company/pricing", { with_backlinks: true });
+    expect(concept.version).toBe(2);
+    expect(concept.backlinks).toEqual([]);
+
+    const hits = await sales.search({ query: "discount", type: "Policy", tags: ["sales"] });
+    expect(hits.hits.map((h) => h.id)).toEqual(["company/pricing"]);
+
+    const hist = await sales.history("company/pricing");
+    expect(hist.revisions.map((r) => r.version)).toEqual([2, 1]);
+
+    const diff = await sales.diff("company/pricing", 1, 2);
+    expect(diff.patch).toContain("without approval");
+
+    const tag = await patryk.tag("v1-pricing");
+    expect(tag).toEqual({ name: "v1-pricing", change: "c-2" });
+
+    // Project, tasks, scratch, claim, block/unblock, inbox, orient
+    const proj = await sales.projectCreate({
+      slug: "acme",
+      title: "ACME",
+      goal: "Close deal",
+      kinds: ["epic", "task"],
+    });
+    expect(proj.id).toBe("projects/acme");
+
+    const t1 = await sales.taskCreate({
+      title: "Send quote",
+      body: "Use [pricing](../company/pricing.md).",
+      project: "projects/acme",
+      assignee: "agent:sales",
+    });
+    await sales.scratch({ op: "set", key: "draft", value: { pct: 12 }, task: t1.id });
+    const claimed = await sales.taskClaim({ project: "projects/acme", kind: "task" });
+    expect(claimed.task.id).toBe(t1.id);
+    expect(claimed.context.map((c) => c.id)).toEqual(["company/pricing"]);
+    expect(claimed.scratch).toEqual({ draft: { pct: 12 } });
+
+    const orientBefore = await sales.orient();
+    const ask = await sales.taskCreate({
+      title: "Approve 12%",
+      body: "Yes or no?",
+      assignee: "human:patryk",
+      blocks: t1.id,
+    });
+    expect(ask.blocked_parent).toBe(t1.id);
+
+    await patryk.taskClaim({ id: ask.id });
+    const done = await patryk.taskUpdate({ id: ask.id, state: "done", result: "Yes" });
+    expect(done.unblocked_parent).toBe(t1.id);
+
+    const inbox = await sales.inbox({ since: orientBefore.inbox_cursor });
+    expect(inbox.events.some((e) => e.kind === "task.unblocked")).toBe(true);
+
+    const changes = await patryk.changes({ actor: "agent:sales", kind: "write" });
+    expect(changes.changes.map((c) => c.id)).toEqual(["c-2", "c-1"]);
+
+    const rev = await patryk.revert("c-2");
+    expect(rev.reverted[0]?.version).toBe(3);
+
+    // Export tar.gz
+    const tgz = await patryk.exportTarGz({ as_of: "v1-pricing" });
+    const tar = gunzipSync(tgz).toString("utf8");
+    expect(tar).toContain("index.md");
+    expect(tar).toContain("company/pricing.md");
+    expect(tar).toContain("without approval");
+  });
+
+  it("authenticates with bearer token", async () => {
+    const server = await startNodeServer({ dbPath: ":memory:", port: 0, writeDiscovery: false });
+    cleanups.push(() => server.close());
+
+    const actor = await server.desk.actors.addActor("agent:sleeper", { withToken: true });
+    const client = createClient({ baseUrl: server.url, token: actor.token ?? "" });
+    const orient = await client.orient();
+    expect(orient.actor).toBe("agent:sleeper");
   });
 });
