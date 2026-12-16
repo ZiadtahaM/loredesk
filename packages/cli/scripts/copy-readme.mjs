@@ -16,6 +16,8 @@ const replacements = [
     'srcset="https://raw.githubusercontent.com/loredesk/loredesk/main/docs/loredesk-icon-indigo.svg"',
   ],
   ["](docs/demo.gif)", "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/demo.gif)"],
+  ["](docs/ui-my-tasks.png)", "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/ui-my-tasks.png)"],
+  ["](docs/ui-graph.png)", "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/ui-graph.png)"],
   ["](docs/spec.md)", "](https://github.com/loredesk/loredesk/blob/main/docs/spec.md)"],
 ];
 

@@ -94,6 +94,12 @@ Tasks can be assigned to `agent:*` or `human:*`. Claiming is leased, so two agen
 
 Loredesk does not run agents and does not call an LLM. There are no API keys. Agents connect over MCP (stdio and HTTP) or the REST API.
 
+The web UI is optional. The same loop is available from the agent, over MCP or the REST API.
+
+![My tasks: an agent is waiting for a human decision on the ACME discount.](docs/ui-my-tasks.png)
+
+![Knowledge graph of concepts and the tasks linked to them.](docs/ui-graph.png)
+
 ## Specification
 
 The full product specification, including the data model, MCP tools, REST API, and CLI, is in [docs/spec.md](docs/spec.md).
