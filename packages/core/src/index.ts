@@ -53,6 +53,28 @@ export {
 } from "./ids.js";
 export { type ExtractedLink, extractLinks, resolveLinkTarget } from "./links.js";
 export { foldDiacritics } from "./search/fold.js";
+export {
+  makeSnippet,
+  normalizeText,
+  parseQuery,
+  reciprocalRankFusion,
+  stemPrefix,
+  trigramCoverage,
+} from "./search/query.js";
+export {
+  DEFAULT_SEARCH_LIMIT,
+  ftsTrigramRetriever,
+  ftsWordRetriever,
+  MAX_SEARCH_LIMIT,
+  memoryRetrievers,
+  type RetrievalRequest,
+  type Retriever,
+  type SearchFilters,
+  type SearchHit,
+  type SearchInput,
+  type SearchResult,
+  SearchService,
+} from "./search/search-service.js";
 export { loadBundledMigrations, type Migration, migrate } from "./storage/migrate.js";
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";

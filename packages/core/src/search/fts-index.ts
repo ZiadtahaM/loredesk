@@ -12,7 +12,7 @@ export interface IndexedFields {
 export const FTS_COLUMNS = ["id", "title", "description", "tags", "body"] as const;
 
 /** Full-text tables fed by ChangeService. Only ChangeService calls this. */
-export const FTS_TABLES: readonly string[] = ["concepts_fts"];
+export const FTS_TABLES: readonly string[] = ["concepts_fts", "concepts_fts_tri"];
 
 /** Replaces (or with null, removes) a concept in every full-text index. */
 export async function indexConcept(

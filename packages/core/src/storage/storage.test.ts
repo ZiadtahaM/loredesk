@@ -156,4 +156,26 @@ describe("migrations", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("003 backfills the trigram index for concepts written before it", async () => {
+    const s = memory();
+    const all = await loadBundledMigrations();
+    const now = createFakeClock().now;
+    await migrate(
+      s,
+      all.filter((m) => m.id < "003"),
+      now,
+    );
+    await s.run(
+      "INSERT INTO concepts (id, type, title, tags, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ["company/pricing", "Policy", "Pricing", '["sales"]', "Discounts", "t", "t"],
+    );
+    await s.run("INSERT INTO concept_search (concept_id) VALUES ('company/pricing')");
+    expect(await migrate(s, all, now)).toEqual(["003_search_trigram"]);
+    const hits = await s.all<{ concept_id: string }>(
+      `SELECT cs.concept_id FROM concepts_fts_tri f JOIN concept_search cs ON cs.rid = f.rowid
+       WHERE concepts_fts_tri MATCH 'scount'`,
+    );
+    expect(hits.map((h) => h.concept_id)).toEqual(["company/pricing"]);
+  });
 });

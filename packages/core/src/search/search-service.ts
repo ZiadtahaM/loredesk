@@ -1,0 +1,338 @@
+import { conceptsAt, type HistoricalConcept, resolveAsOf } from "../concepts/asof.js";
+import type { ConceptStatus } from "../frontmatter.js";
+import type { SqlValue, Storage } from "../storage/types.js";
+import {
+  makeSnippet,
+  normalizeText,
+  parseQuery,
+  reciprocalRankFusion,
+  stemPrefix,
+  TRIGRAM_MIN_COVERAGE,
+  trigramCoverage,
+  trigramMatchExpression,
+  wordMatchExpression,
+} from "./query.js";
+
+export const DEFAULT_SEARCH_LIMIT = 10;
+export const MAX_SEARCH_LIMIT = 50;
+/** Candidates each retriever contributes to the fusion. */
+const CANDIDATES = 100;
+/** Title and description weigh more than body (id, title, description, tags, body). */
+const FIELD_WEIGHTS = [2, 10, 5, 3, 1] as const;
+const BM25_WEIGHTS = FIELD_WEIGHTS.join(", ");
+
+/** README `search` input, plus as_of. */
+export interface SearchInput {
+  query: string;
+  type?: string;
+  tags?: string[];
+  under?: string;
+  include_drafts?: boolean;
+  limit?: number;
+  /** Change id (c-193), tag name or ISO date. */
+  as_of?: string;
+}
+
+export interface SearchHit {
+  id: string;
+  type: string;
+  title?: string;
+  description?: string;
+  snippet: string;
+  score: number;
+}
+
+export interface SearchResult {
+  hits: SearchHit[];
+}
+
+export interface SearchFilters {
+  statuses: ConceptStatus[];
+  type?: string;
+  tags: string[];
+  under?: string;
+}
+
+export interface RetrievalRequest {
+  query: string;
+  /** Normalised query terms. */
+  terms: string[];
+  filters: SearchFilters;
+  limit: number;
+}
+
+/**
+ * One ranked candidate list for the fusion. v0.2 adds a vector retriever here
+ * without touching callers.
+ */
+export interface Retriever {
+  readonly name: string;
+  /** Concept ids, best first. */
+  retrieve(request: RetrievalRequest): Promise<string[]>;
+}
+
+interface Doc {
+  id: string;
+  type: string;
+  title: string | null;
+  description: string | null;
+  tags: string;
+  body: string;
+  status: ConceptStatus;
+}
+
+function filterSql(filters: SearchFilters): { sql: string; params: SqlValue[] } {
+  const clauses = [`c.status IN (${filters.statuses.map(() => "?").join(", ")})`];
+  const params: SqlValue[] = [...filters.statuses];
+  if (filters.type !== undefined) {
+    clauses.push("c.type = ?");
+    params.push(filters.type);
+  }
+  for (const tag of filters.tags) {
+    clauses.push("EXISTS (SELECT 1 FROM json_each(c.tags) WHERE json_each.value = ?)");
+    params.push(tag);
+  }
+  if (filters.under !== undefined) {
+    clauses.push("(c.id = ? OR substr(c.id, 1, ?) = ?)");
+    params.push(filters.under, filters.under.length + 1, `${filters.under}/`);
+  }
+  return { sql: clauses.join(" AND "), params };
+}
+
+function matchesFilters(
+  doc: { id: string; type: string; tags: string[]; status: ConceptStatus },
+  f: SearchFilters,
+): boolean {
+  return (
+    f.statuses.includes(doc.status) &&
+    (f.type === undefined || doc.type === f.type) &&
+    f.tags.every((t) => doc.tags.includes(t)) &&
+    (f.under === undefined || doc.id === f.under || doc.id.startsWith(`${f.under}/`))
+  );
+}
+
+function docText(doc: {
+  id: string;
+  title?: string | null;
+  description?: string | null;
+  tags: string[];
+  body: string;
+}): string[] {
+  return [doc.id, doc.title ?? "", doc.description ?? "", doc.tags.join(" "), doc.body].map(
+    normalizeText,
+  );
+}
+
+/** Whole-word index (unicode61, diacritics removed) with stem prefixes for inflection. */
+export function ftsWordRetriever(storage: Storage): Retriever {
+  return {
+    name: "fts-word",
+    async retrieve({ terms, filters, limit }) {
+      const match = wordMatchExpression(terms);
+      if (match === undefined) return [];
+      const where = filterSql(filters);
+      const rows = await storage.all<{ id: string }>(
+        `SELECT c.id FROM concepts_fts f
+         JOIN concept_search cs ON cs.rid = f.rowid
+         JOIN concepts c ON c.id = cs.concept_id
+         WHERE concepts_fts MATCH ? AND ${where.sql}
+         ORDER BY bm25(concepts_fts, ${BM25_WEIGHTS}), c.id LIMIT ?`,
+        [match, ...where.params, limit],
+      );
+      return rows.map((r) => r.id);
+    },
+  };
+}
+
+/** Trigram index for partial words and typos; weak matches are dropped. */
+export function ftsTrigramRetriever(storage: Storage): Retriever {
+  return {
+    name: "fts-trigram",
+    async retrieve({ terms, filters, limit }) {
+      const long = terms.filter((t) => [...t].length >= 3);
+      const match = trigramMatchExpression(long);
+      if (match === undefined) return [];
+      const where = filterSql(filters);
+      const rows = await storage.all<Doc>(
+        `SELECT c.id, c.title, c.description, c.tags, c.body FROM concepts_fts_tri f
+         JOIN concept_search cs ON cs.rid = f.rowid
+         JOIN concepts c ON c.id = cs.concept_id
+         WHERE concepts_fts_tri MATCH ? AND ${where.sql}
+         ORDER BY bm25(concepts_fts_tri, ${BM25_WEIGHTS}), c.id LIMIT ?`,
+        [match, ...where.params, limit * 2],
+      );
+      return rows
+        .filter((row) => {
+          const text = docText({ ...row, tags: JSON.parse(row.tags) as string[] }).join("\n");
+          return trigramCoverage(long, text) >= TRIGRAM_MIN_COVERAGE;
+        })
+        .slice(0, limit)
+        .map((r) => r.id);
+    },
+  };
+}
+
+/**
+ * The same two retrievers over concepts held in memory, for search `as_of` a
+ * past state (the FTS indexes only cover the current state).
+ */
+export function memoryRetrievers(concepts: readonly HistoricalConcept[]): Retriever[] {
+  const docs = concepts.map((c) => ({
+    id: c.id,
+    type: c.state.type,
+    tags: c.state.tags,
+    status: c.state.status,
+    fields: docText({
+      id: c.id,
+      title: c.state.title ?? null,
+      description: c.state.description ?? null,
+      tags: c.state.tags,
+      body: c.state.body,
+    }),
+  }));
+  const rank = (scored: { id: string; score: number }[], limit: number) =>
+    scored
+      .filter((s) => s.score > 0)
+      .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+      .slice(0, limit)
+      .map((s) => s.id);
+  return [
+    {
+      name: "memory-word",
+      async retrieve({ terms, filters, limit }) {
+        const scored = docs
+          .filter((d) => matchesFilters(d, filters))
+          .map((d) => {
+            let score = 0;
+            d.fields.forEach((field, i) => {
+              const tokens = field.split(/[^\p{L}\p{N}]+/u);
+              for (const term of terms) {
+                const stem = stemPrefix(term);
+                for (const token of tokens) {
+                  if (token === term) score += 2 * (FIELD_WEIGHTS[i] ?? 1);
+                  else if (stem !== undefined && token.startsWith(stem))
+                    score += FIELD_WEIGHTS[i] ?? 1;
+                }
+              }
+            });
+            return { id: d.id, score };
+          });
+        return rank(scored, limit);
+      },
+    },
+    {
+      name: "memory-trigram",
+      async retrieve({ terms, filters, limit }) {
+        const long = terms.filter((t) => [...t].length >= 3);
+        if (long.length === 0) return [];
+        const scored = docs
+          .filter((d) => matchesFilters(d, filters))
+          .map((d) => {
+            if (trigramCoverage(long, d.fields.join("\n")) < TRIGRAM_MIN_COVERAGE)
+              return { id: d.id, score: 0 };
+            const score = d.fields.reduce(
+              (sum, field, i) => sum + trigramCoverage(long, field) * (FIELD_WEIGHTS[i] ?? 1),
+              0,
+            );
+            return { id: d.id, score };
+          });
+        return rank(scored, limit);
+      },
+    },
+  ];
+}
+
+/**
+ * Lexical search over two indexes (whole words and trigrams) fused with
+ * Reciprocal Rank Fusion. Read-only, so it is not part of ChangeService.
+ */
+export class SearchService {
+  readonly #storage: Storage;
+  readonly #retrievers: Retriever[];
+
+  constructor(options: { storage: Storage; extraRetrievers?: Retriever[] }) {
+    this.#storage = options.storage;
+    this.#retrievers = [
+      ftsWordRetriever(options.storage),
+      ftsTrigramRetriever(options.storage),
+      ...(options.extraRetrievers ?? []),
+    ];
+  }
+
+  async search(input: SearchInput): Promise<SearchResult> {
+    const terms = parseQuery(input.query);
+    if (terms.length === 0) return { hits: [] };
+    const limit = Math.min(
+      Math.max(Math.trunc(input.limit ?? DEFAULT_SEARCH_LIMIT), 1),
+      MAX_SEARCH_LIMIT,
+    );
+    // ASSUMPTION: archived concepts never appear in search; include_drafts adds drafts.
+    const filters: SearchFilters = {
+      statuses: input.include_drafts ? ["published", "draft"] : ["published"],
+      tags: input.tags ?? [],
+    };
+    if (input.type !== undefined) filters.type = input.type;
+    // ASSUMPTION: under matches the concept with that id and everything below it.
+    if (input.under !== undefined) filters.under = input.under.replace(/\/+$/, "");
+    const request: RetrievalRequest = { query: input.query, terms, filters, limit: CANDIDATES };
+
+    let retrievers = this.#retrievers;
+    let lookup: (
+      ids: string[],
+    ) => Promise<Map<string, { type: string; title?: string; description?: string; body: string }>>;
+    if (input.as_of !== undefined) {
+      const changeId = await resolveAsOf(this.#storage, input.as_of);
+      const past = await conceptsAt(this.#storage, changeId);
+      retrievers = memoryRetrievers(past);
+      const byId = new Map(past.map((c) => [c.id, c.state]));
+      lookup = async () => byId;
+    } else {
+      lookup = (ids) => this.#currentDocs(ids);
+    }
+
+    const lists = await Promise.all(retrievers.map((r) => r.retrieve(request)));
+    const fused = [...reciprocalRankFusion(lists)]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, limit);
+    const docs = await lookup(fused.map(([id]) => id));
+    const hits: SearchHit[] = [];
+    for (const [id, score] of fused) {
+      const doc = docs.get(id);
+      if (!doc) continue;
+      const hit: SearchHit = {
+        id,
+        type: doc.type,
+        snippet: makeSnippet(terms, doc.body, doc.description),
+        score: Math.round(score * 1e6) / 1e6,
+      };
+      if (doc.title !== undefined) hit.title = doc.title;
+      if (doc.description !== undefined) hit.description = doc.description;
+      hits.push(hit);
+    }
+    return { hits };
+  }
+
+  async #currentDocs(
+    ids: string[],
+  ): Promise<Map<string, { type: string; title?: string; description?: string; body: string }>> {
+    const out = new Map<
+      string,
+      { type: string; title?: string; description?: string; body: string }
+    >();
+    if (ids.length === 0) return out;
+    const rows = await this.#storage.all<Doc>(
+      `SELECT id, type, title, description, body FROM concepts WHERE id IN (${ids.map(() => "?").join(", ")})`,
+      ids,
+    );
+    for (const row of rows) {
+      const doc: { type: string; title?: string; description?: string; body: string } = {
+        type: row.type,
+        body: row.body,
+      };
+      if (row.title !== null) doc.title = row.title;
+      if (row.description !== null) doc.description = row.description;
+      out.set(row.id, doc);
+    }
+    return out;
+  }
+}
