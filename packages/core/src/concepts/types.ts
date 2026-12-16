@@ -1,4 +1,5 @@
 import type { ConceptStatus } from "../frontmatter.js";
+import type { ProjectFields, ProjectState, TaskFields, TaskState } from "../tasks/types.js";
 
 /** Content of one concept revision: OKF fields, Loredesk status and the body. */
 export interface ConceptState {
@@ -11,9 +12,13 @@ export interface ConceptState {
   extra: Record<string, unknown>;
   status: ConceptStatus;
   body: string;
+  /** Structured side of type: Project. */
+  project?: ProjectState;
+  /** Structured side of type: Task. */
+  task?: TaskState;
 }
 
-/** README `read` output (task/project fields arrive with M2). */
+/** README `read` output. */
 export interface Concept {
   id: string;
   type: string;
@@ -30,6 +35,8 @@ export interface Concept {
   updated_at: string;
   links: string[];
   backlinks?: string[];
+  task?: TaskFields;
+  project?: ProjectFields;
 }
 
 /** README `write` input. */

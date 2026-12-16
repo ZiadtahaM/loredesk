@@ -3,6 +3,12 @@ import { deflateRawSync, gunzipSync, gzipSync, inflateRawSync } from "node:zlib"
 import { diffChars } from "diff";
 import type { ConceptStatus } from "../frontmatter.js";
 import type { Storage } from "../storage/types.js";
+import {
+  canonicalProject,
+  canonicalTask,
+  type ProjectState,
+  type TaskState,
+} from "../tasks/types.js";
 import type { ConceptState } from "./types.js";
 
 /** A full body is stored on every SNAPSHOT_EVERY-th version; deltas in between. */
@@ -25,6 +31,8 @@ export function canonicalState(state: ConceptState): ConceptState {
   if (state.description !== undefined) out.description = state.description;
   if (state.resource !== undefined) out.resource = state.resource;
   if (state.timestamp !== undefined) out.timestamp = state.timestamp;
+  if (state.project !== undefined) out.project = canonicalProject(state.project);
+  if (state.task !== undefined) out.task = canonicalTask(state.task);
   return out;
 }
 
@@ -42,6 +50,8 @@ export function encodeMeta(state: ConceptMeta): string {
   if (state.tags.length > 0) out.tags = state.tags;
   if (Object.keys(state.extra).length > 0) out.extra = state.extra;
   if (state.status !== "published") out.status = state.status;
+  if (state.project !== undefined) out.project = canonicalProject(state.project);
+  if (state.task !== undefined) out.task = canonicalTask(state.task);
   return JSON.stringify(out);
 }
 
@@ -56,6 +66,8 @@ export function decodeMeta(json: string): ConceptMeta & { body?: string } {
   for (const key of ["title", "description", "resource", "timestamp", "body"] as const) {
     if (typeof raw[key] === "string") meta[key] = raw[key];
   }
+  if (raw.project !== undefined) meta.project = raw.project as ProjectState;
+  if (raw.task !== undefined) meta.task = raw.task as TaskState;
   return meta;
 }
 

@@ -1,0 +1,163 @@
+export const TASK_STATES = ["open", "claimed", "blocked", "done", "cancelled"] as const;
+export type TaskStateName = (typeof TASK_STATES)[number];
+
+export const PROJECT_STATES = ["active", "done", "archived"] as const;
+export type ProjectStateName = (typeof PROJECT_STATES)[number];
+
+/** Default hierarchy when a project does not set one (and for tasks without a project). */
+export const DEFAULT_KINDS: readonly string[] = ["task"];
+
+export interface TaskRef {
+  type: string;
+  url?: string;
+  name?: string;
+}
+
+/** Versioned task fields: part of the concept revision, exported in `task:`. */
+export interface TaskState {
+  kind: string;
+  state: TaskStateName;
+  assignee?: string;
+  created_by: string;
+  project?: string;
+  parent?: string;
+  blocks?: string;
+  depends_on: string[];
+  priority: number;
+  due?: string;
+  remind_at?: string;
+  recur?: string;
+  refs: TaskRef[];
+  result?: string;
+}
+
+export interface TaskRollup {
+  total: number;
+  by_state: Record<TaskStateName, number>;
+  /** Done children as a share of children that were not cancelled, 0-100. */
+  percent_done: number;
+}
+
+/** README `TaskFields`: versioned fields plus derived and operational ones. */
+export interface TaskFields extends TaskState {
+  /** Every dependency is done or cancelled (maintained by ChangeService). */
+  ready: boolean;
+  lease_owner?: string;
+  lease_until?: string;
+  /** Present on tasks that have children. */
+  children?: TaskRollup;
+}
+
+/** Versioned project fields, exported in `project:`. README `ProjectFields`. */
+export interface ProjectState {
+  state: ProjectStateName;
+  owner?: string;
+  /** Ordered hierarchy, highest rank first, e.g. ["epic", "story", "task"]. */
+  kinds: string[];
+}
+
+export type ProjectFields = ProjectState;
+
+/** Fixed key order and no undefined values, so equal task states serialise identically. */
+export function canonicalTask(task: TaskState): TaskState {
+  const out: TaskState = {
+    kind: task.kind,
+    state: task.state,
+    created_by: task.created_by,
+    depends_on: [...task.depends_on],
+    priority: task.priority,
+    refs: task.refs.map((r) => {
+      const ref: TaskRef = { type: r.type };
+      if (r.url !== undefined) ref.url = r.url;
+      if (r.name !== undefined) ref.name = r.name;
+      return ref;
+    }),
+  };
+  for (const key of [
+    "assignee",
+    "project",
+    "parent",
+    "blocks",
+    "due",
+    "remind_at",
+    "recur",
+    "result",
+  ] as const) {
+    const value = task[key];
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+export function canonicalProject(project: ProjectState): ProjectState {
+  const out: ProjectState = { state: project.state, kinds: [...project.kinds] };
+  if (project.owner !== undefined) out.owner = project.owner;
+  return out;
+}
+
+// --- Service inputs and outputs (README MCP contracts) ---
+
+export interface ProjectCreateInput {
+  slug: string;
+  title: string;
+  /** Markdown body. */
+  goal: string;
+  owner?: string;
+  tags?: string[];
+  kinds?: string[];
+}
+
+export interface ProjectCreateResult {
+  id: string;
+  version: number;
+}
+
+export interface TaskCreateInput {
+  title: string;
+  body: string;
+  assignee?: string;
+  project?: string;
+  kind?: string;
+  parent?: string;
+  depends_on?: string[];
+  blocks?: string;
+  refs?: TaskRef[];
+  priority?: number;
+  due?: string;
+  tags?: string[];
+  remind_at?: string;
+  recur?: string;
+}
+
+export interface TaskCreateResult {
+  id: string;
+  state: "open";
+  ready: boolean;
+  blocked_parent?: string;
+}
+
+export interface TaskClaimInput {
+  id?: string;
+  project?: string;
+  kind?: string;
+  lease_seconds?: number;
+}
+
+export interface TaskUpdateInput {
+  id: string;
+  state?: "open" | "done" | "cancelled";
+  result?: string;
+  comment?: string;
+  reassign?: string;
+  parent?: string | null;
+  depends_on_add?: string[];
+  depends_on_remove?: string[];
+  refs_add?: TaskRef[];
+  extend_lease_seconds?: number;
+}
+
+export interface TaskUpdateResult {
+  id: string;
+  state: TaskStateName;
+  unblocked_parent?: string;
+}

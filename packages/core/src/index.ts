@@ -5,8 +5,17 @@ export {
   type HistoricalConcept,
   resolveAsOf,
 } from "./concepts/asof.js";
-export { type ChangeKind, ChangeService } from "./concepts/change-service.js";
+export {
+  type ChangeContext,
+  type ChangeKind,
+  type ChangeScope,
+  ChangeService,
+  type CurrentConcept,
+  type PutOptions,
+  readConcepts,
+} from "./concepts/change-service.js";
 export { SNAPSHOT_EVERY } from "./concepts/revisions.js";
+export type { Lease } from "./concepts/structured.js";
 export type {
   Concept,
   ConceptState,
@@ -79,3 +88,33 @@ export { loadBundledMigrations, type Migration, migrate } from "./storage/migrat
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";
 export type { RunResult, SqlValue, Storage } from "./storage/types.js";
+export { ProjectService, validateKinds } from "./tasks/project-service.js";
+export {
+  canTransition,
+  isFinished,
+  TASK_TRANSITIONS,
+  type TaskAction,
+  transition,
+} from "./tasks/state.js";
+export {
+  canonicalProject,
+  canonicalTask,
+  DEFAULT_KINDS,
+  PROJECT_STATES,
+  type ProjectCreateInput,
+  type ProjectCreateResult,
+  type ProjectFields,
+  type ProjectState,
+  type ProjectStateName,
+  TASK_STATES,
+  type TaskClaimInput,
+  type TaskCreateInput,
+  type TaskCreateResult,
+  type TaskFields,
+  type TaskRef,
+  type TaskRollup,
+  type TaskState,
+  type TaskStateName,
+  type TaskUpdateInput,
+  type TaskUpdateResult,
+} from "./tasks/types.js";

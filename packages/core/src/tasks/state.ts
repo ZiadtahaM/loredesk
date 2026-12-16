@@ -1,0 +1,46 @@
+import { LoredeskError } from "../errors.js";
+import type { TaskStateName } from "./types.js";
+
+export type TaskAction = "claim" | "release" | "expire" | "block" | "unblock" | "done" | "cancel";
+
+/**
+ * The task state machine: the only place that decides which transitions exist.
+ * Missing entries are invalid transitions.
+ */
+export const TASK_TRANSITIONS: Readonly<
+  Record<TaskStateName, Readonly<Partial<Record<TaskAction, TaskStateName>>>>
+> = {
+  open: { claim: "claimed", block: "blocked", done: "done", cancel: "cancelled" },
+  claimed: {
+    claim: "claimed",
+    release: "open",
+    expire: "open",
+    block: "blocked",
+    done: "done",
+    cancel: "cancelled",
+  },
+  blocked: { block: "blocked", unblock: "open", cancel: "cancelled" },
+  done: {},
+  cancelled: {},
+};
+
+export function canTransition(from: TaskStateName, action: TaskAction): boolean {
+  return TASK_TRANSITIONS[from][action] !== undefined;
+}
+
+/** Returns the next state or throws INVALID_TRANSITION. */
+export function transition(from: TaskStateName, action: TaskAction): TaskStateName {
+  const to = TASK_TRANSITIONS[from][action];
+  if (to === undefined) {
+    throw new LoredeskError("INVALID_TRANSITION", `Cannot ${action} a task that is ${from}`, {
+      from,
+      action,
+    });
+  }
+  return to;
+}
+
+/** Done and cancelled tasks are finished: they satisfy dependencies and blockers. */
+export function isFinished(state: TaskStateName): boolean {
+  return state === "done" || state === "cancelled";
+}

@@ -6,8 +6,19 @@ import { formatChangeId, parseActorId, parseChangeId, validateConceptId } from "
 import { extractLinks } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
 import type { Storage } from "../storage/types.js";
+import { isFinished } from "../tasks/state.js";
+import type { TaskFields } from "../tasks/types.js";
 import { conceptAt, conceptsAt, resolveAsOf } from "./asof.js";
 import { appendRevision, decodeMeta, loadRevisionState, sameState } from "./revisions.js";
+import {
+  currentTaskFields,
+  ensureActor,
+  type Lease,
+  loadStructured,
+  setLease,
+  syncProject,
+  syncTask,
+} from "./structured.js";
 import type {
   Concept,
   ConceptState,
@@ -47,8 +58,34 @@ export interface ConceptRow {
 
 export interface ChangeContext {
   id: number;
-  actor: string;
+  /** null for system changes such as lease expiry. */
+  actor: string | null;
   at: string;
+}
+
+export interface CurrentConcept {
+  row: ConceptRow;
+  state: ConceptState;
+}
+
+export interface PutOptions {
+  /** Task lease: undefined keeps it, null clears it. */
+  lease?: Lease | null;
+}
+
+/** Unit of work handed to domain services (tasks, projects) by ChangeService.transact. */
+export interface ChangeScope {
+  readonly tx: Storage;
+  readonly actor: string | null;
+  readonly now: string;
+  load(id: string): Promise<CurrentConcept | undefined>;
+  /** Writes a concept state (null = tombstone); the change opens on the first put. */
+  put(id: string, next: ConceptState | null, options?: PutOptions): Promise<number>;
+  setLease(id: string, lease: Lease | null): Promise<void>;
+  event(kind: string, conceptId: string | null, payload: Record<string, unknown>): Promise<void>;
+  read(input: ReadInput): Promise<ReadResult>;
+  /** The change opened so far, if any. */
+  change(): string | undefined;
 }
 
 const TAG_NAME = /^[a-z0-9][a-z0-9._-]*$/;
@@ -90,6 +127,7 @@ export function conceptFromState(
   if (state.resource !== undefined) concept.resource = state.resource;
   if (state.timestamp !== undefined) concept.timestamp = state.timestamp;
   if (meta.author !== null) concept.author = meta.author;
+  if (state.project !== undefined) concept.project = state.project;
   return concept;
 }
 
@@ -208,76 +246,47 @@ export class ChangeService {
     });
   }
 
-  /** Reads concepts by id, now or `as_of` a change, tag or date. */
+  /** Reads concepts by id, now or as_of a change, tag or date. */
   async read(input: ReadInput): Promise<ReadResult> {
-    const ids = uniqueInOrder(input.ids);
-    if (input.as_of !== undefined)
-      return this.#readAsOf(ids, input.as_of, input.with_backlinks === true);
-    const concepts: Concept[] = [];
-    const missing: string[] = [];
-    for (const id of ids) {
-      const row = await getRow(this.#storage, id);
-      if (!row) {
-        missing.push(id);
-        continue;
-      }
-      const links = await this.#storage.all<{ dst: string }>(
-        "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
-        [id],
-      );
-      const concept = conceptFromState(
-        id,
-        stateFromRow(row),
-        row,
-        uniqueInOrder(links.map((l) => l.dst)),
-      );
-      if (input.with_backlinks) {
-        const back = await this.#storage.all<{ src: string }>(
-          "SELECT DISTINCT src FROM links WHERE dst = ? ORDER BY src",
-          [id],
-        );
-        concept.backlinks = back.map((b) => b.src);
-      }
-      concepts.push(concept);
-    }
-    return { concepts, missing };
+    return readConcepts(this.#storage, input, this.#clock.now());
   }
 
-  async #readAsOf(ids: string[], asOf: string, withBacklinks: boolean): Promise<ReadResult> {
-    const db = this.#storage;
-    const changeId = await resolveAsOf(db, asOf);
-    let backlinks: Map<string, Set<string>> | undefined;
-    if (withBacklinks) {
-      backlinks = new Map();
-      for (const c of await conceptsAt(db, changeId)) {
-        for (const link of extractLinks(c.state.body, c.id)) {
-          let set = backlinks.get(link.dst);
-          if (!set) {
-            set = new Set();
-            backlinks.set(link.dst, set);
-          }
-          set.add(c.id);
-        }
-      }
-    }
-    const concepts: Concept[] = [];
-    const missing: string[] = [];
-    for (const id of ids) {
-      const found = await conceptAt(db, id, changeId);
-      if (!found) {
-        missing.push(id);
-        continue;
-      }
-      const concept = conceptFromState(
-        id,
-        found.state,
-        { author: found.author, version: found.version, updated_at: found.at },
-        uniqueInOrder(extractLinks(found.state.body, id).map((l) => l.dst)),
-      );
-      if (backlinks) concept.backlinks = [...(backlinks.get(id) ?? [])].sort();
-      concepts.push(concept);
-    }
-    return { concepts, missing };
+  /**
+   * Runs domain mutations (projects, tasks) in one transaction. The change row is
+   * created on the first put, so a pure comment or lease update writes no revision.
+   */
+  async transact<T>(
+    actor: string | null,
+    kind: ChangeKind,
+    message: string | null,
+    fn: (scope: ChangeScope) => Promise<T>,
+  ): Promise<T> {
+    if (actor !== null) parseActorId(actor);
+    return this.#storage.transaction(async (tx) => {
+      const now = this.#clock.now();
+      if (actor !== null) await ensureActor(tx, actor, now);
+      let change: ChangeContext | undefined;
+      const scope: ChangeScope = {
+        tx,
+        actor,
+        now,
+        load: async (id) => {
+          const row = await getRow(tx, id);
+          return row ? { row, state: await loadState(tx, row) } : undefined;
+        },
+        put: async (id, next, options = {}) => {
+          validateConceptId(id);
+          change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+          return putConcept(tx, change, id, next, await getRow(tx, id), options);
+        },
+        setLease: (id, lease) => setLease(tx, id, lease, now),
+        event: (eventKind, conceptId, payload) =>
+          appendEvent(tx, change ?? { id: 0, actor, at: now }, eventKind, conceptId, payload),
+        read: (input) => readConcepts(tx, input, now),
+        change: () => (change ? formatChangeId(change.id) : undefined),
+      };
+      return fn(scope);
+    });
   }
 
   /** Revisions of one concept, newest first. */
@@ -399,9 +408,8 @@ export class ChangeService {
       let change: ChangeContext | undefined;
       for (const item of wanted) {
         const current = await getRow(tx, item.id);
-        if (
-          item.state === null ? !current : current && sameState(stateFromRow(current), item.state)
-        ) {
+        const currentState = current ? await loadState(tx, current) : undefined;
+        if (item.state === null ? !current : currentState && sameState(currentState, item.state)) {
           continue;
         }
         change ??= await openChange(
@@ -485,7 +493,7 @@ async function planWrite(tx: Storage, input: WriteInput): Promise<PlannedWrite> 
       current_version: null,
     });
   }
-  const previous = current ? stateFromRow(current) : undefined;
+  const previous = current ? await loadState(tx, current) : undefined;
   // ASSUMPTION: on update, omitted optional fields keep their current values
   // (patch semantics); type and body are always given. New concepts are published.
   const next: ConceptState = {
@@ -500,6 +508,9 @@ async function planWrite(tx: Storage, input: WriteInput): Promise<PlannedWrite> 
     if (value !== undefined) next[key] = value;
   }
   if (previous?.timestamp !== undefined) next.timestamp = previous.timestamp;
+  // ASSUMPTION: write() edits knowledge fields only; task and project fields are kept.
+  if (previous?.project !== undefined) next.project = previous.project;
+  if (previous?.task !== undefined) next.task = previous.task;
   return { input, current, next, noop: previous !== undefined && sameState(previous, next) };
 }
 
@@ -532,27 +543,106 @@ async function getRow(db: Storage, id: string): Promise<ConceptRow | undefined> 
   return db.get<ConceptRow>("SELECT * FROM concepts WHERE id = ?", [id]);
 }
 
-async function ensureActor(tx: Storage, actor: string, at: string): Promise<void> {
-  const ref = parseActorId(actor);
-  // Local single-user mode: actors are created on first use.
-  await tx.run("INSERT OR IGNORE INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
-    ref.id,
-    ref.kind,
-    ref.slug,
-    at,
-  ]);
+/** Current state of a concept row, including its task and project fields. */
+export async function loadState(db: Storage, row: ConceptRow): Promise<ConceptState> {
+  return { ...stateFromRow(row), ...(await loadStructured(db, row.id)) };
+}
+
+/** Historical task fields: ready is judged against dependencies as of the same change. */
+async function historicalTaskFields(
+  db: Storage,
+  task: NonNullable<ConceptState["task"]>,
+  changeId: number,
+): Promise<TaskFields> {
+  let ready = true;
+  for (const dep of task.depends_on) {
+    const past = await conceptAt(db, dep, changeId);
+    const state = past?.state.task?.state;
+    if (state !== undefined && !isFinished(state)) ready = false;
+  }
+  // ASSUMPTION: leases are operational and not versioned, so as_of reads show none.
+  return { ...task, ready };
+}
+
+/** README read: current state, or as_of a change, tag or date. */
+export async function readConcepts(
+  db: Storage,
+  input: ReadInput,
+  now: string,
+): Promise<ReadResult> {
+  const ids = uniqueInOrder(input.ids);
+  const concepts: Concept[] = [];
+  const missing: string[] = [];
+  if (input.as_of !== undefined) {
+    const changeId = await resolveAsOf(db, input.as_of);
+    let backlinks: Map<string, Set<string>> | undefined;
+    if (input.with_backlinks) {
+      backlinks = new Map();
+      for (const c of await conceptsAt(db, changeId)) {
+        for (const link of extractLinks(c.state.body, c.id)) {
+          let set = backlinks.get(link.dst);
+          if (!set) {
+            set = new Set();
+            backlinks.set(link.dst, set);
+          }
+          set.add(c.id);
+        }
+      }
+    }
+    for (const id of ids) {
+      const found = await conceptAt(db, id, changeId);
+      if (!found) {
+        missing.push(id);
+        continue;
+      }
+      const concept = conceptFromState(
+        id,
+        found.state,
+        { author: found.author, version: found.version, updated_at: found.at },
+        uniqueInOrder(extractLinks(found.state.body, id).map((l) => l.dst)),
+      );
+      if (found.state.task)
+        concept.task = await historicalTaskFields(db, found.state.task, changeId);
+      if (backlinks) concept.backlinks = [...(backlinks.get(id) ?? [])].sort();
+      concepts.push(concept);
+    }
+    return { concepts, missing };
+  }
+  for (const id of ids) {
+    const row = await getRow(db, id);
+    if (!row) {
+      missing.push(id);
+      continue;
+    }
+    const state = await loadState(db, row);
+    const links = await db.all<{ dst: string }>(
+      "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
+      [id],
+    );
+    const concept = conceptFromState(id, state, row, uniqueInOrder(links.map((l) => l.dst)));
+    if (state.task) concept.task = await currentTaskFields(db, id, state.task, now);
+    if (input.with_backlinks) {
+      const back = await db.all<{ src: string }>(
+        "SELECT DISTINCT src FROM links WHERE dst = ? ORDER BY src",
+        [id],
+      );
+      concept.backlinks = back.map((b) => b.src);
+    }
+    concepts.push(concept);
+  }
+  return { concepts, missing };
 }
 
 export async function openChange(
   tx: Storage,
   clock: Clock,
-  actor: string,
+  actor: string | null,
   kind: ChangeKind,
   message: string | null,
   reverts: number | null,
 ): Promise<ChangeContext> {
   const at = clock.now();
-  await ensureActor(tx, actor, at);
+  if (actor !== null) await ensureActor(tx, actor, at);
   const { lastInsertRowid } = await tx.run(
     "INSERT INTO changes (at, actor, kind, message, reverts) VALUES (?, ?, ?, ?, ?)",
     [at, actor, kind, message, reverts],
@@ -586,6 +676,7 @@ export async function putConcept(
   id: string,
   next: ConceptState | null,
   current: ConceptRow | undefined,
+  options: PutOptions = {},
 ): Promise<number> {
   let version: number;
   if (current) version = current.version + 1;
@@ -646,6 +737,8 @@ export async function putConcept(
     ]);
   }
   await indexConcept(tx, id, next);
+  await syncProject(tx, id, next.project, change.at);
+  await syncTask(tx, id, next.task, options.lease, change.at);
 
   await appendEvent(tx, change, "concept.written", id, {
     change: formatChangeId(change.id),
