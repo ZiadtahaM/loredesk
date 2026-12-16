@@ -1,5 +1,8 @@
 # Loredesk v0.1 – build plan
 
+Note (2026-12-16): the product specification lives in `docs/spec.md`. `README.md` is the marketing page and quickstart. Where this plan says the README must stay true or be updated for a contract, that means `docs/spec.md`.
+
+
 Goal of v0.1: `npx loredesk` works end to end, for a personal, a business and a dev desk. An agent in Claude Code can orient, search, read, write versioned knowledge, create projects and tasks for agents or humans, claim them, block on a human and pick up the answer from its inbox. A human can do their part in the web UI. Everything round-trips to a valid OKF bundle.
 
 Out of scope for v0.1: sleep mode, webhooks, multi-user tokens, cloud. The schema for those arrives with v0.2 migrations.

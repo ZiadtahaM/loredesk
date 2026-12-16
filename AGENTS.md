@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Instructions for coding agents (Claude Code, Codex, Cursor, …) working on Loredesk.
-Read this file fully before the first change in a session. `README.md` is the product spec: data model, MCP contracts, REST, CLI. When code and README disagree, the README wins unless a task says otherwise. If you change a contract, update the README in the same change.
+Read this file fully before the first change in a session. `docs/spec.md` is the product spec: data model, MCP contracts, REST, CLI. `README.md` is the marketing page and quickstart. When code and the spec disagree, `docs/spec.md` wins unless a task says otherwise. If you change a contract, update `docs/spec.md` in the same change.
 
 ---
 
@@ -66,14 +66,14 @@ pnpm check            # typecheck + lint + test + e2e  ← run before saying you
 You have these feedback loops; use them instead of guessing:
 
 - **Unit/service tests** in `packages/core` for every service method, using an in-memory DB (`:memory:`).
-- **Contract tests**: for each MCP tool, a test calls it through a real MCP client against an in-process server and asserts on the zod output schema and error codes from the README.
+- **Contract tests**: for each MCP tool, a test calls it through a real MCP client against an in-process server and asserts on the zod output schema and error codes from `docs/spec.md`.
 - **OKF golden tests**: `import fixtures/okf/<name>` → `export` → structural diff must be empty (frontmatter keys, bodies, file set; `index.md`/`log.md` regenerated are compared separately).
 - **Concurrency tests**: two actors racing `task_claim` on one task → exactly one wins; `write` with stale `expected_version` → `VERSION_CONFLICT`.
 - **History tests**: write → write → revert → `read(as_of)` returns each state correctly; revert of a multi-concept change restores all of them.
 - **e2e**: `pnpm e2e` packs the npm tarball, runs `npx` from it in a temp dir, imports a fixture, drives the MCP stdio server with a scripted client, exports, and checks the bundle.
 - **UI**: run `pnpm dev` and check pages with a browser tool (Playwright MCP if available); no snapshot tests for UI in v0.1.
 
-A task is done only when `pnpm check` passes and the README matches the behaviour.
+A task is done only when `pnpm check` passes and `docs/spec.md` matches the behaviour.
 
 ## Domain conventions
 
@@ -81,7 +81,7 @@ A task is done only when `pnpm check` passes and the README matches the behaviou
 - **Actor ids**: `agent:<slug>` or `human:<slug>`.
 - **Change ids** are shown as `c-<n>`; task ids `tasks/t-<6 chars base32>`; project ids `projects/<slug>`.
 - **Time**: ISO 8601 UTC strings everywhere. Inject a `Clock` into services; never call `Date.now()` directly in core (tests control time, leases depend on it).
-- **Errors**: throw `LoredeskError(code, message, details?)`. Codes are the ones in the README (`NOT_FOUND`, `VERSION_CONFLICT`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `FORBIDDEN`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`). Adding a code means updating the README.
+- **Errors**: throw `LoredeskError(code, message, details?)`. Codes are the ones in `docs/spec.md` (`NOT_FOUND`, `VERSION_CONFLICT`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `FORBIDDEN`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`). Adding a code means updating `docs/spec.md`.
 - **Task state machine** lives in `core/src/tasks/state.ts` as a single transition table. No state checks scattered elsewhere.
 - **Three task relations, never merged:** `parent_id` = structure (roll-up), `task_deps` = order (ready queue), `blocks` = someone waiting for an answer. `tasks.ready` is derived data: update it only inside `ChangeService` in the same transaction as the change that affects it.
 - **Permissions (v0.2):** every query path goes through one `visibleTo(actor)` filter. Hidden concepts return `NOT_FOUND`, never `FORBIDDEN`.
@@ -92,7 +92,7 @@ A task is done only when `pnpm check` passes and the README matches the behaviou
 
 - Do not add an ORM.
 - Do not add a vector database or embeddings in core (roadmap item, will be a plugin).
-- Do not make the MCP tool list longer than the README says. Fewer, sharper tools.
+- Do not make the MCP tool list longer than `docs/spec.md` says. Fewer, sharper tools.
 - Do not write Markdown files to disk except in `export`.
 - Do not log concept bodies or tokens.
 - Do not introduce `git` as a runtime dependency.
@@ -106,4 +106,4 @@ A task is done only when `pnpm check` passes and the README matches the behaviou
 
 ## When you are unsure
 
-Prefer the smallest change that satisfies the README. If the README is ambiguous, write down the assumption in the PR description and in a `// ASSUMPTION:` comment next to the code, then continue.
+Prefer the smallest change that satisfies `docs/spec.md`. If the spec is ambiguous, write down the assumption in the PR description and in a `// ASSUMPTION:` comment next to the code, then continue.
