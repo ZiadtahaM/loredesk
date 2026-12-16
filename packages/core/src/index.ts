@@ -1,13 +1,26 @@
 export { type Clock, createFakeClock, type FakeClock, systemClock } from "./clock.js";
 export {
-  type ChangeKind,
-  ChangeService,
-} from "./concepts/change-service.js";
+  conceptAt,
+  conceptsAt,
+  type HistoricalConcept,
+  resolveAsOf,
+} from "./concepts/asof.js";
+export { type ChangeKind, ChangeService } from "./concepts/change-service.js";
+export { SNAPSHOT_EVERY } from "./concepts/revisions.js";
 export type {
   Concept,
   ConceptState,
+  DeleteInput,
+  DeleteResult,
+  DiffResult,
+  FieldChange,
+  HistoryEntry,
   ReadInput,
   ReadResult,
+  RevertResult,
+  TagResult,
+  WriteBatchOptions,
+  WriteBatchResult,
   WriteInput,
   WriteResult,
 } from "./concepts/types.js";

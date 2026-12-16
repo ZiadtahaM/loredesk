@@ -1,23 +1,34 @@
+import { createTwoFilesPatch } from "diff";
 import type { Clock } from "../clock.js";
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
-import { formatChangeId, parseActorId, validateConceptId } from "../ids.js";
+import { formatChangeId, parseActorId, parseChangeId, validateConceptId } from "../ids.js";
 import { extractLinks } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
 import type { Storage } from "../storage/types.js";
-import { appendRevision, sameState } from "./revisions.js";
+import { conceptAt, conceptsAt, resolveAsOf } from "./asof.js";
+import { appendRevision, decodeMeta, loadRevisionState, sameState } from "./revisions.js";
 import type {
   Concept,
   ConceptState,
+  DeleteInput,
+  DeleteResult,
+  DiffResult,
+  FieldChange,
+  HistoryEntry,
   ReadInput,
   ReadResult,
+  RevertResult,
+  TagResult,
+  WriteBatchOptions,
+  WriteBatchResult,
   WriteInput,
   WriteResult,
 } from "./types.js";
 
 export type ChangeKind = "write" | "import" | "revert" | "sleep" | "task";
 
-interface ConceptRow {
+export interface ConceptRow {
   id: string;
   type: string;
   title: string | null;
@@ -34,11 +45,13 @@ interface ConceptRow {
   updated_at: string;
 }
 
-interface ChangeContext {
+export interface ChangeContext {
   id: number;
   actor: string;
   at: string;
 }
+
+const TAG_NAME = /^[a-z0-9][a-z0-9._-]*$/;
 
 export function stateFromRow(row: ConceptRow): ConceptState {
   const state: ConceptState = {
@@ -84,9 +97,16 @@ function uniqueInOrder(values: Iterable<string>): string[] {
   return [...new Set(values)];
 }
 
+interface PlannedWrite {
+  input: WriteInput;
+  current: ConceptRow | undefined;
+  next: ConceptState;
+  noop: boolean;
+}
+
 /**
- * The only writer of concepts, concept_revisions, changes, links, the FTS index
- * and events. Every mutation is one transaction that records a change.
+ * The only writer of concepts, concept_revisions, changes, links, tags, the FTS
+ * index and events. Every mutation is one transaction that records a change.
  */
 export class ChangeService {
   readonly #storage: Storage;
@@ -99,74 +119,100 @@ export class ChangeService {
 
   /** Create (no expected_version) or update (expected_version = current) a concept. */
   async write(actor: string, input: WriteInput): Promise<WriteResult> {
+    const { results } = await this.writeBatch(
+      actor,
+      [input],
+      input.log === undefined ? {} : { log: input.log },
+    );
+    const [result] = results;
+    if (!result) throw new Error("writeBatch returned no result");
+    return result;
+  }
+
+  /** Several writes as one change (an import, for example). All or nothing. */
+  async writeBatch(
+    actor: string,
+    inputs: readonly WriteInput[],
+    options: WriteBatchOptions = {},
+  ): Promise<WriteBatchResult> {
     // Input shapes are validated by the zod contracts; core checks domain rules.
+    parseActorId(actor);
+    const seen = new Set<string>();
+    for (const input of inputs) {
+      validateConceptId(input.id);
+      if (seen.has(input.id)) {
+        throw new LoredeskError("INVALID_ID", `${input.id} appears twice in one change`, {
+          id: input.id,
+        });
+      }
+      seen.add(input.id);
+    }
+    return this.#storage.transaction(async (tx) => {
+      const plans: PlannedWrite[] = [];
+      for (const input of inputs) plans.push(await planWrite(tx, input));
+      const changed = plans.filter((p) => !p.noop);
+      let change: ChangeContext | undefined;
+      if (changed.length > 0) {
+        const message = options.log ?? (inputs.length === 1 ? inputs[0]?.log : undefined) ?? null;
+        change = await openChange(tx, this.#clock, actor, options.kind ?? "write", message, null);
+        for (const plan of changed) {
+          await putConcept(tx, change, plan.input.id, plan.next, plan.current);
+        }
+      }
+      const results: WriteResult[] = [];
+      for (const plan of plans) {
+        const row = await getRow(tx, plan.input.id);
+        if (!row) throw new Error(`${plan.input.id} vanished during write`);
+        let changeId = change?.id;
+        if (plan.noop || changeId === undefined) {
+          // ASSUMPTION: a write that changes nothing creates no change and no version.
+          const rev = await tx.get<{ change_id: number }>(
+            "SELECT change_id FROM concept_revisions WHERE concept_id = ? AND version = ?",
+            [row.id, row.version],
+          );
+          changeId = rev?.change_id ?? 0;
+        }
+        results.push({
+          id: row.id,
+          version: row.version,
+          status: row.status,
+          broken_links: await brokenLinks(tx, row.id),
+          change: formatChangeId(changeId),
+        });
+      }
+      const out: WriteBatchResult = { results };
+      if (change) out.change = formatChangeId(change.id);
+      return out;
+    });
+  }
+
+  /** Deletes a concept as a tombstone revision; revert brings it back. */
+  async delete(actor: string, input: DeleteInput): Promise<DeleteResult> {
     validateConceptId(input.id);
     parseActorId(actor);
     return this.#storage.transaction(async (tx) => {
       const current = await getRow(tx, input.id);
-      if (current && input.expected_version !== current.version) {
+      if (!current)
+        throw new LoredeskError("NOT_FOUND", `${input.id} does not exist`, { id: input.id });
+      // ASSUMPTION: expected_version is optional for deletes; when given it must match.
+      if (input.expected_version !== undefined && input.expected_version !== current.version) {
         throw new LoredeskError(
           "VERSION_CONFLICT",
-          input.expected_version === undefined
-            ? `${input.id} already exists; pass expected_version to update it`
-            : `${input.id} is at version ${current.version}, not ${input.expected_version}`,
+          `${input.id} is at version ${current.version}, not ${input.expected_version}`,
           { id: input.id, current_version: current.version },
         );
       }
-      if (!current && input.expected_version !== undefined) {
-        // ASSUMPTION: updating a concept that does not exist (never created or deleted)
-        // is a conflict, not an implicit create: the caller's view is stale.
-        throw new LoredeskError("VERSION_CONFLICT", `${input.id} does not exist`, {
-          id: input.id,
-          current_version: null,
-        });
-      }
-      const previous = current ? stateFromRow(current) : undefined;
-      // ASSUMPTION: on update, omitted optional fields keep their current values
-      // (patch semantics); type and body are always given. New concepts are published.
-      const next: ConceptState = {
-        type: input.type,
-        tags: input.tags ?? previous?.tags ?? [],
-        extra: input.extra ?? previous?.extra ?? {},
-        status: input.status ?? previous?.status ?? "published",
-        body: input.body,
-      };
-      for (const key of ["title", "description", "resource"] as const) {
-        const value = input[key] ?? previous?.[key];
-        if (value !== undefined) next[key] = value;
-      }
-      if (previous?.timestamp !== undefined) next.timestamp = previous.timestamp;
-
-      if (current && previous && sameState(previous, next)) {
-        // ASSUMPTION: a write that changes nothing creates no change and no version.
-        const change = await tx.get<{ change_id: number }>(
-          "SELECT change_id FROM concept_revisions WHERE concept_id = ? AND version = ?",
-          [input.id, current.version],
-        );
-        return {
-          id: input.id,
-          version: current.version,
-          status: current.status,
-          broken_links: await brokenLinks(tx, input.id),
-          change: formatChangeId(change?.change_id ?? 0),
-        };
-      }
-
       const change = await openChange(tx, this.#clock, actor, "write", input.log ?? null, null);
-      const version = await putConcept(tx, change, input.id, next, current);
-      return {
-        id: input.id,
-        version,
-        status: next.status,
-        broken_links: await brokenLinks(tx, input.id),
-        change: formatChangeId(change.id),
-      };
+      const version = await putConcept(tx, change, input.id, null, current);
+      return { id: input.id, version, change: formatChangeId(change.id) };
     });
   }
 
-  /** Reads concepts by id. Unknown or deleted ids are listed in `missing`. */
+  /** Reads concepts by id, now or `as_of` a change, tag or date. */
   async read(input: ReadInput): Promise<ReadResult> {
     const ids = uniqueInOrder(input.ids);
+    if (input.as_of !== undefined)
+      return this.#readAsOf(ids, input.as_of, input.with_backlinks === true);
     const concepts: Concept[] = [];
     const missing: string[] = [];
     for (const id of ids) {
@@ -196,6 +242,290 @@ export class ChangeService {
     }
     return { concepts, missing };
   }
+
+  async #readAsOf(ids: string[], asOf: string, withBacklinks: boolean): Promise<ReadResult> {
+    const db = this.#storage;
+    const changeId = await resolveAsOf(db, asOf);
+    let backlinks: Map<string, Set<string>> | undefined;
+    if (withBacklinks) {
+      backlinks = new Map();
+      for (const c of await conceptsAt(db, changeId)) {
+        for (const link of extractLinks(c.state.body, c.id)) {
+          let set = backlinks.get(link.dst);
+          if (!set) {
+            set = new Set();
+            backlinks.set(link.dst, set);
+          }
+          set.add(c.id);
+        }
+      }
+    }
+    const concepts: Concept[] = [];
+    const missing: string[] = [];
+    for (const id of ids) {
+      const found = await conceptAt(db, id, changeId);
+      if (!found) {
+        missing.push(id);
+        continue;
+      }
+      const concept = conceptFromState(
+        id,
+        found.state,
+        { author: found.author, version: found.version, updated_at: found.at },
+        uniqueInOrder(extractLinks(found.state.body, id).map((l) => l.dst)),
+      );
+      if (backlinks) concept.backlinks = [...(backlinks.get(id) ?? [])].sort();
+      concepts.push(concept);
+    }
+    return { concepts, missing };
+  }
+
+  /** Revisions of one concept, newest first. */
+  async history(id: string): Promise<HistoryEntry[]> {
+    const rows = await this.#storage.all<{
+      version: number;
+      change_id: number;
+      snapshot: string | null;
+      at: string;
+      actor: string | null;
+      kind: string;
+      message: string | null;
+    }>(
+      `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor, c.kind, c.message
+       FROM concept_revisions r JOIN changes c ON c.id = r.change_id
+       WHERE r.concept_id = ? ORDER BY r.version DESC`,
+      [id],
+    );
+    if (rows.length === 0) throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
+    return rows.map((row) => {
+      const entry: HistoryEntry = {
+        version: row.version,
+        change: formatChangeId(row.change_id),
+        at: row.at,
+        kind: row.kind,
+        deleted: row.snapshot === null,
+      };
+      if (row.actor !== null) entry.actor = row.actor;
+      if (row.message !== null) entry.message = row.message;
+      if (row.snapshot !== null) {
+        const meta = decodeMeta(row.snapshot);
+        entry.status = meta.status;
+        if (meta.title !== undefined) entry.title = meta.title;
+      }
+      return entry;
+    });
+  }
+
+  /** Frontmatter changes and a unified body diff between two versions. */
+  async diff(id: string, from: number, to: number): Promise<DiffResult> {
+    const [a, b] = await Promise.all([
+      loadRevisionState(this.#storage, id, from),
+      loadRevisionState(this.#storage, id, to),
+    ]);
+    if (a === undefined || b === undefined) {
+      throw new LoredeskError("NOT_FOUND", `${id} has no version ${a === undefined ? from : to}`, {
+        id,
+        from,
+        to,
+      });
+    }
+    const bodyA = a?.body ?? "";
+    const bodyB = b?.body ?? "";
+    return {
+      id,
+      from,
+      to,
+      frontmatter: frontmatterChanges(a, b),
+      patch:
+        bodyA === bodyB ? "" : createTwoFilesPatch(`${id}@${from}`, `${id}@${to}`, bodyA, bodyB),
+    };
+  }
+
+  /**
+   * Undoes a whole change (`c-193`) or restores one concept version (`id@4`),
+   * as a new revert change. Nothing is lost: the reverted states stay in history.
+   */
+  async revert(
+    actor: string,
+    target: string,
+    options: { log?: string } = {},
+  ): Promise<RevertResult> {
+    parseActorId(actor);
+    const changeId = parseChangeId(target);
+    const at = /^(.+)@(\d+)$/.exec(target);
+    if (changeId === undefined && !at) {
+      throw new LoredeskError(
+        "INVALID_ID",
+        "Revert target must be c-<n> or <concept id>@<version>",
+        {
+          target,
+        },
+      );
+    }
+    return this.#storage.transaction(async (tx) => {
+      const wanted: { id: string; state: ConceptState | null }[] = [];
+      const overwritten: string[] = [];
+      let reverts: number | null = null;
+      if (changeId !== undefined) {
+        const exists = await tx.get("SELECT id FROM changes WHERE id = ?", [changeId]);
+        if (!exists)
+          throw new LoredeskError("NOT_FOUND", `Change ${target} does not exist`, { target });
+        reverts = changeId;
+        const touched = await tx.all<{ concept_id: string; version: number }>(
+          "SELECT concept_id, version FROM concept_revisions WHERE change_id = ? ORDER BY concept_id",
+          [changeId],
+        );
+        for (const t of touched) {
+          const before =
+            t.version > 1 ? await loadRevisionState(tx, t.concept_id, t.version - 1) : undefined;
+          wanted.push({ id: t.concept_id, state: before ?? null });
+          const latest = await tx.get<{ v: number }>(
+            "SELECT MAX(version) AS v FROM concept_revisions WHERE concept_id = ?",
+            [t.concept_id],
+          );
+          // ASSUMPTION: later edits are overwritten (and reported); they stay in history.
+          if ((latest?.v ?? 0) > t.version) overwritten.push(t.concept_id);
+        }
+      } else if (at?.[1] && at[2]) {
+        const id = at[1];
+        validateConceptId(id);
+        const state = await loadRevisionState(tx, id, Number.parseInt(at[2], 10));
+        if (state === undefined)
+          throw new LoredeskError("NOT_FOUND", `${target} does not exist`, { target });
+        wanted.push({ id, state });
+      }
+
+      const reverted: RevertResult["reverted"] = [];
+      let change: ChangeContext | undefined;
+      for (const item of wanted) {
+        const current = await getRow(tx, item.id);
+        if (
+          item.state === null ? !current : current && sameState(stateFromRow(current), item.state)
+        ) {
+          continue;
+        }
+        change ??= await openChange(
+          tx,
+          this.#clock,
+          actor,
+          "revert",
+          options.log ?? `revert ${target}`,
+          reverts,
+        );
+        const version = await putConcept(tx, change, item.id, item.state, current);
+        reverted.push({ id: item.id, version, deleted: item.state === null });
+      }
+      const result: RevertResult = { reverted, overwritten };
+      if (change) {
+        result.change = formatChangeId(change.id);
+        await appendEvent(tx, change, "change.reverted", null, {
+          change: result.change,
+          target,
+          concepts: reverted.map((r) => r.id),
+        });
+      }
+      return result;
+    });
+  }
+
+  /** Names the current state (the latest change). */
+  async tag(actor: string, name: string): Promise<TagResult> {
+    parseActorId(actor);
+    // Tags must not look like change ids or dates, so as_of stays unambiguous.
+    if (
+      !TAG_NAME.test(name) ||
+      name.length > 100 ||
+      parseChangeId(name) !== undefined ||
+      /^\d{4}-\d{2}-\d{2}/.test(name)
+    ) {
+      throw new LoredeskError(
+        "INVALID_ID",
+        "Tag must match [a-z0-9][a-z0-9._-]* and not look like c-<n> or a date",
+        {
+          name,
+        },
+      );
+    }
+    return this.#storage.transaction(async (tx) => {
+      const latest = await tx.get<{ id: number | null }>("SELECT MAX(id) AS id FROM changes");
+      if (!latest?.id) throw new LoredeskError("NOT_FOUND", "There are no changes to tag yet");
+      const existing = await tx.get("SELECT name FROM tags WHERE name = ?", [name]);
+      // ASSUMPTION: tags are immutable; there is no dedicated error code, so INVALID_ID.
+      if (existing) throw new LoredeskError("INVALID_ID", `Tag ${name} already exists`, { name });
+      await tx.run(
+        "INSERT INTO tags (name, change_id, created_by, created_at) VALUES (?, ?, ?, ?)",
+        [name, latest.id, actor, this.#clock.now()],
+      );
+      return { name, change: formatChangeId(latest.id) };
+    });
+  }
+
+  /** Resolves as_of (change id, tag or ISO date) to a change number. */
+  resolveAsOf(asOf: string): Promise<number> {
+    return resolveAsOf(this.#storage, asOf);
+  }
+}
+
+async function planWrite(tx: Storage, input: WriteInput): Promise<PlannedWrite> {
+  const current = await getRow(tx, input.id);
+  if (current && input.expected_version !== current.version) {
+    throw new LoredeskError(
+      "VERSION_CONFLICT",
+      input.expected_version === undefined
+        ? `${input.id} already exists; pass expected_version to update it`
+        : `${input.id} is at version ${current.version}, not ${input.expected_version}`,
+      { id: input.id, current_version: current.version },
+    );
+  }
+  if (!current && input.expected_version !== undefined) {
+    // ASSUMPTION: updating a concept that does not exist (never created or deleted)
+    // is a conflict, not an implicit create: the caller's view is stale.
+    throw new LoredeskError("VERSION_CONFLICT", `${input.id} does not exist`, {
+      id: input.id,
+      current_version: null,
+    });
+  }
+  const previous = current ? stateFromRow(current) : undefined;
+  // ASSUMPTION: on update, omitted optional fields keep their current values
+  // (patch semantics); type and body are always given. New concepts are published.
+  const next: ConceptState = {
+    type: input.type,
+    tags: input.tags ?? previous?.tags ?? [],
+    extra: input.extra ?? previous?.extra ?? {},
+    status: input.status ?? previous?.status ?? "published",
+    body: input.body,
+  };
+  for (const key of ["title", "description", "resource"] as const) {
+    const value = input[key] ?? previous?.[key];
+    if (value !== undefined) next[key] = value;
+  }
+  if (previous?.timestamp !== undefined) next.timestamp = previous.timestamp;
+  return { input, current, next, noop: previous !== undefined && sameState(previous, next) };
+}
+
+function frontmatterChanges(a: ConceptState | null, b: ConceptState | null): FieldChange[] {
+  const changes: FieldChange[] = [];
+  const push = (field: string, from: unknown, to: unknown) => {
+    if (JSON.stringify(from) === JSON.stringify(to)) return;
+    const change: FieldChange = { field };
+    if (from !== undefined) change.from = from;
+    if (to !== undefined) change.to = to;
+    changes.push(change);
+  };
+  for (const field of [
+    "type",
+    "title",
+    "description",
+    "resource",
+    "timestamp",
+    "tags",
+    "status",
+  ] as const) {
+    push(field, a?.[field], b?.[field]);
+  }
+  const keys = uniqueInOrder([...Object.keys(a?.extra ?? {}), ...Object.keys(b?.extra ?? {})]);
+  for (const key of keys) push(`extra.${key}`, a?.extra[key], b?.extra[key]);
+  return changes;
 }
 
 async function getRow(db: Storage, id: string): Promise<ConceptRow | undefined> {
@@ -266,11 +596,12 @@ export async function putConcept(
     );
     version = (max?.v ?? 0) + 1;
   }
-  await appendRevision(tx, id, version, change.id, next);
+  await appendRevision(tx, id, version, change.id, next, current?.body);
 
   if (next === null) {
     await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links cascade
     await indexConcept(tx, id, null);
+    // ASSUMPTION: README has no concept.deleted event; a delete is concept.written with deleted: true.
     await appendEvent(tx, change, "concept.written", id, {
       change: formatChangeId(change.id),
       version,
