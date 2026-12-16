@@ -1,0 +1,269 @@
+import type {
+  ActorSummary,
+  ChangeSummary,
+  Concept,
+  ConceptListItem,
+  DiffOutput,
+  EventItem,
+  GraphOutput,
+  HistoryEntry,
+  OrientOutput,
+  ProjectCreateInput,
+  ProjectSummary,
+  RevertOutput,
+  SearchOutput,
+  TaskClaimOutput,
+  TaskCreateInput,
+  TaskListItem,
+  TaskStateName,
+  TaskUpdateInput,
+  TaskUpdateOutput,
+  WriteConceptInput,
+  WriteConceptOutput,
+} from "./types.js";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details: Record<string, unknown> | undefined;
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function encodeConceptPath(id: string): string {
+  return id
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+export interface ApiClient {
+  readonly actor: string;
+  orient(): Promise<OrientOutput>;
+  search(params: {
+    query: string;
+    type?: string;
+    under?: string;
+    include_drafts?: boolean;
+    limit?: number;
+  }): Promise<SearchOutput>;
+  listConcepts(params?: {
+    under?: string;
+    type?: string;
+    status?: string;
+    include_archived?: boolean;
+    limit?: number;
+  }): Promise<{ concepts: ConceptListItem[] }>;
+  readConcept(id: string, opts?: { with_backlinks?: boolean; as_of?: string }): Promise<Concept>;
+  writeConcept(input: WriteConceptInput): Promise<WriteConceptOutput>;
+  history(id: string): Promise<{ id: string; revisions: HistoryEntry[] }>;
+  diff(id: string, from: number, to: number): Promise<DiffOutput>;
+  revert(target: string, log?: string): Promise<RevertOutput>;
+  listChanges(params?: { limit?: number }): Promise<{ changes: ChangeSummary[] }>;
+  listProjects(): Promise<{ projects: ProjectSummary[] }>;
+  createProject(input: ProjectCreateInput): Promise<{ id: string; version: number }>;
+  listTasks(params?: {
+    project?: string;
+    assignee?: string;
+    state?: TaskStateName;
+    kind?: string;
+    limit?: number;
+  }): Promise<{ tasks: TaskListItem[] }>;
+  createTask(input: TaskCreateInput): Promise<{ id: string; state: "open"; ready: boolean }>;
+  claimTask(input: { id?: string; project?: string; kind?: string }): Promise<TaskClaimOutput>;
+  updateTask(id: string, input: TaskUpdateInput): Promise<TaskUpdateOutput>;
+  listEvents(params?: {
+    concept_id?: string;
+    kind?: string;
+    limit?: number;
+  }): Promise<{ events: EventItem[] }>;
+  listActors(): Promise<{ actors: ActorSummary[] }>;
+  graph(params?: {
+    center?: string;
+    depth?: number;
+    as_of?: string;
+    folders?: string[];
+    types?: string[];
+    include_archived?: boolean;
+    limit?: number;
+  }): Promise<GraphOutput>;
+}
+
+export function createApiClient(actor: string, baseUrl = ""): ApiClient {
+  const prefix = baseUrl.replace(/\/+$/, "");
+
+  async function request<T>(
+    method: string,
+    path: string,
+    options: { body?: unknown; headers?: Record<string, string> } = {},
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      "x-loredesk-actor": actor,
+      ...options.headers,
+    };
+    const init: RequestInit = { method, headers };
+    if (options.body !== undefined) {
+      headers["content-type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+    const res = await fetch(`${prefix}${path}`, init);
+    if (!res.ok) {
+      let code = "HTTP_ERROR";
+      let message = `HTTP ${res.status} ${res.statusText}`;
+      let details: Record<string, unknown> | undefined;
+      try {
+        const parsed = (await res.json()) as {
+          error?: { code?: string; message?: string; details?: Record<string, unknown> };
+        };
+        if (parsed.error?.code && parsed.error.message) {
+          code = parsed.error.code;
+          message = parsed.error.message;
+          details = parsed.error.details;
+        }
+      } catch {
+        // Non-JSON response
+      }
+      throw new ApiError(res.status, code, message, details);
+    }
+    return (await res.json()) as T;
+  }
+
+  return {
+    actor,
+
+    orient: () => request<OrientOutput>("GET", "/api/v1/orient"),
+
+    search: (params) => {
+      const qs = new URLSearchParams({ q: params.query });
+      if (params.type) qs.set("type", params.type);
+      if (params.under) qs.set("under", params.under);
+      if (params.include_drafts !== undefined) {
+        qs.set("include_drafts", String(params.include_drafts));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      return request<SearchOutput>("GET", `/api/v1/search?${qs.toString()}`);
+    },
+
+    listConcepts: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.under) qs.set("under", params.under);
+      if (params.type) qs.set("type", params.type);
+      if (params.status) qs.set("status", params.status);
+      if (params.include_archived !== undefined) {
+        qs.set("include_archived", String(params.include_archived));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<{ concepts: ConceptListItem[] }>("GET", `/api/v1/concepts${q ? `?${q}` : ""}`);
+    },
+
+    readConcept: (id, opts = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.with_backlinks) qs.set("with_backlinks", "true");
+      if (opts.as_of) qs.set("as_of", opts.as_of);
+      const q = qs.toString();
+      return request<Concept>(
+        "GET",
+        `/api/v1/concepts/${encodeConceptPath(id)}${q ? `?${q}` : ""}`,
+      );
+    },
+
+    writeConcept: (input) => {
+      const { id, expected_version, ...body } = input;
+      const headers: Record<string, string> = {};
+      if (expected_version !== undefined) {
+        headers["if-match"] = `"${expected_version}"`;
+      }
+      return request<WriteConceptOutput>("PUT", `/api/v1/concepts/${encodeConceptPath(id)}`, {
+        body,
+        headers,
+      });
+    },
+
+    history: (id) =>
+      request<{ id: string; revisions: HistoryEntry[] }>(
+        "GET",
+        `/api/v1/concepts/${encodeConceptPath(id)}/history`,
+      ),
+
+    diff: (id, from, to) =>
+      request<DiffOutput>(
+        "GET",
+        `/api/v1/concepts/${encodeConceptPath(id)}/diff?from=${from}&to=${to}`,
+      ),
+
+    revert: (target, log) =>
+      request<RevertOutput>("POST", `/api/v1/changes/${encodeConceptPath(target)}/revert`, {
+        body: log ? { log } : {},
+      }),
+
+    listChanges: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<{ changes: ChangeSummary[] }>("GET", `/api/v1/changes${q ? `?${q}` : ""}`);
+    },
+
+    listProjects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/v1/projects"),
+
+    createProject: (input) =>
+      request<{ id: string; version: number }>("POST", "/api/v1/projects", { body: input }),
+
+    listTasks: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.project) qs.set("project", params.project);
+      if (params.assignee) qs.set("assignee", params.assignee);
+      if (params.state) qs.set("state", params.state);
+      if (params.kind) qs.set("kind", params.kind);
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<{ tasks: TaskListItem[] }>("GET", `/api/v1/tasks${q ? `?${q}` : ""}`);
+    },
+
+    createTask: (input) =>
+      request<{ id: string; state: "open"; ready: boolean }>("POST", "/api/v1/tasks", {
+        body: input,
+      }),
+
+    claimTask: (input) => request<TaskClaimOutput>("POST", "/api/v1/tasks/claim", { body: input }),
+
+    updateTask: (id, input) =>
+      request<TaskUpdateOutput>("PATCH", `/api/v1/tasks/${encodeConceptPath(id)}`, { body: input }),
+
+    listEvents: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.concept_id) qs.set("concept_id", params.concept_id);
+      if (params.kind) qs.set("kind", params.kind);
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<{ events: EventItem[] }>("GET", `/api/v1/events${q ? `?${q}` : ""}`);
+    },
+
+    listActors: () => request<{ actors: ActorSummary[] }>("GET", "/api/v1/actors"),
+
+    graph: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.center) qs.set("center", params.center);
+      if (params.depth !== undefined) qs.set("depth", String(params.depth));
+      if (params.as_of) qs.set("as_of", params.as_of);
+      if (params.folders && params.folders.length > 0) {
+        qs.set("folders", params.folders.map((f) => (f === "" ? "(root)" : f)).join(","));
+      }
+      if (params.types && params.types.length > 0) {
+        qs.set("types", params.types.join(","));
+      }
+      if (params.include_archived !== undefined) {
+        qs.set("include_archived", String(params.include_archived));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<GraphOutput>("GET", `/api/v1/graph${q ? `?${q}` : ""}`);
+    },
+  };
+}

@@ -12,6 +12,19 @@
     ".": "./src/index.ts"
   },
   "scripts": {
+    "dev": "vite",
+    "build": "vite build",
     "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "graphology": "^0.26.0",
+    "mdast-util-from-markdown": "^2.1.0",
+    "preact": "^11.3.0",
+    "sigma": "^4.1.1"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.10.6",
+    "@types/mdast": "^4.0.4",
+    "vite": "^8.4.4"
   }
 }

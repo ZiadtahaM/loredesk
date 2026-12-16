@@ -1,0 +1,138 @@
+export type Route =
+  | { page: "home"; query: string; folder: string }
+  | { page: "concept"; id: string; edit: boolean }
+  | { page: "tasks"; selected?: string }
+  | { page: "projects" }
+  | { page: "project"; slug: string; id: string }
+  | { page: "graph"; limit?: number; asOf?: string };
+
+function decodeSegments(raw: string): string {
+  return raw
+    .split("/")
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    })
+    .join("/");
+}
+
+function encodeSegments(id: string): string {
+  return id
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+export function parseRoute(pathname: string, search: string): Route {
+  const params = new URLSearchParams(search);
+  const clean = pathname.replace(/\/+$/, "") || "/";
+
+  if (clean === "/tasks") {
+    const selected = params.get("selected") ?? undefined;
+    return selected ? { page: "tasks", selected } : { page: "tasks" };
+  }
+
+  if (clean === "/projects") {
+    return { page: "projects" };
+  }
+
+  if (clean.startsWith("/projects/")) {
+    const slug = decodeSegments(clean.slice("/projects/".length));
+    if (slug !== "") {
+      return { page: "project", slug, id: `projects/${slug}` };
+    }
+    return { page: "projects" };
+  }
+
+  if (clean === "/graph") {
+    const rawLimit = params.get("limit");
+    const limit = rawLimit && /^\d+$/.test(rawLimit) ? Number.parseInt(rawLimit, 10) : undefined;
+    const asOf = params.get("as_of") ?? undefined;
+    const out: Route = { page: "graph" };
+    if (limit !== undefined) out.limit = limit;
+    if (asOf) out.asOf = asOf;
+    return out;
+  }
+
+  if (clean.startsWith("/concepts/")) {
+    const id = decodeSegments(clean.slice("/concepts/".length));
+    if (id !== "") {
+      return { page: "concept", id, edit: params.get("edit") === "1" };
+    }
+  }
+
+  return {
+    page: "home",
+    query: params.get("q") ?? "",
+    folder: params.get("under") ?? "",
+  };
+}
+
+export function conceptHref(id: string, opts?: { edit?: boolean }): string {
+  const base = `/concepts/${encodeSegments(id)}`;
+  return opts?.edit ? `${base}?edit=1` : base;
+}
+
+export function projectHref(projectId: string): string {
+  const slug = projectId.startsWith("projects/") ? projectId.slice("projects/".length) : projectId;
+  return `/projects/${encodeSegments(slug)}`;
+}
+
+export function tasksHref(selectedTaskId?: string): string {
+  return selectedTaskId ? `/tasks?selected=${encodeURIComponent(selectedTaskId)}` : "/tasks";
+}
+
+export function navigateTo(path: string, replace = false): void {
+  if (replace) {
+    window.history.replaceState(null, "", path);
+  } else {
+    window.history.pushState(null, "", path);
+  }
+  window.dispatchEvent(new PopStateEvent("popstate"));
+}
+
+/**
+ * Resolves a relative Markdown link from `fromConceptId` to a Loredesk concept id,
+ * or returns undefined for external URLs and pure anchor links.
+ */
+export function resolveMarkdownConceptLink(
+  href: string,
+  fromConceptId?: string,
+): string | undefined {
+  const trimmed = href.trim();
+  if (
+    trimmed === "" ||
+    trimmed.startsWith("#") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
+    trimmed.startsWith("//")
+  ) {
+    return undefined;
+  }
+  const withoutFragment = trimmed.split("#")[0]?.split("?")[0] ?? "";
+  if (withoutFragment === "") return undefined;
+
+  const baseParts = fromConceptId ? fromConceptId.split("/").slice(0, -1) : [];
+  const rawParts = withoutFragment.startsWith("/")
+    ? withoutFragment.slice(1).split("/")
+    : [...baseParts, ...withoutFragment.split("/")];
+
+  const resolved: string[] = [];
+  for (const part of rawParts) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      resolved.pop();
+    } else {
+      resolved.push(part);
+    }
+  }
+  if (resolved.length === 0) return undefined;
+  const last = resolved[resolved.length - 1];
+  if (last?.endsWith(".md")) {
+    resolved[resolved.length - 1] = last.slice(0, -3);
+  }
+  const id = resolved.join("/");
+  return id === "" ? undefined : id;
+}
