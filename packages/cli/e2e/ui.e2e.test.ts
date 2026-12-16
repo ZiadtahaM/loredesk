@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@loredesk/client";
@@ -39,6 +39,22 @@ function findChromeExecutable(): string | undefined {
     if (existsSync(candidate)) return candidate;
   }
   return undefined;
+}
+
+async function getBrowserStorageItem(
+  page: { evaluate: <T, A>(fn: (arg: A) => T, arg: A) => Promise<T> },
+  kind: "sessionStorage" | "localStorage",
+  key: string,
+): Promise<string | null> {
+  return page.evaluate(
+    ({ storageKind, storageKey }) => {
+      const storage = (
+        globalThis as unknown as Record<string, { getItem: (k: string) => string | null }>
+      )[storageKind];
+      return storage ? storage.getItem(storageKey) : null;
+    },
+    { storageKind: kind, storageKey: key },
+  );
 }
 
 const chromeExecutable = findChromeExecutable();
@@ -157,6 +173,7 @@ describeUi("loredesk Web UI browser e2e", () => {
     // (a) Open root URL without ?as and without login: app renders cleanly with nav and heading
     await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
     await page.getByRole("heading", { level: 1, name: "Knowledge" }).waitFor({ state: "visible" });
+    expect(await page.getByLabel("Actor token").count()).toBe(0);
     const primaryNav = page.getByRole("navigation", { name: "Primary navigation" });
     await primaryNav.getByRole("link", { name: /My tasks/ }).waitFor({ state: "visible" });
     await primaryNav.getByRole("link", { name: "Knowledge" }).waitFor({ state: "visible" });
@@ -232,6 +249,138 @@ describeUi("loredesk Web UI browser e2e", () => {
     await page.getByText(`update task ${humanTask.id}`).waitFor({ state: "visible" });
     await page.getByText(`create task: ${humanTaskTitle}`).waitFor({ state: "visible" });
     await page.getByText(writeLog).waitFor({ state: "visible" });
+
+    expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
+  }, 60_000);
+
+  it("prompts for a Bearer token in --require-token mode, rejects invalid tokens, loads desk data with a valid token, and supports sign out", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-token-e2e-work-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "business-token.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+
+    const actorOut = runNpx(
+      packed.tarball,
+      ["actor", "add", "human:owner", "--print-token", "--db", dbPath, "--json"],
+      { cwd: workDir, env: packed.npxEnv },
+    );
+    const actorJson = JSON.parse(actorOut) as { id: string; token?: string };
+    expect(actorJson.id).toBe("human:owner");
+    expect(actorJson.token).toMatch(/^ld_/);
+    const validToken = actorJson.token as string;
+
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+      extraArgs: ["--require-token"],
+    });
+    testCleanups.push(() => server.stop());
+    expect(server.banner).toContain("Auth:     token (Bearer token required)");
+
+    const shotsDir = process.env.LOREDESK_E2E_SHOTS_DIR?.trim();
+    if (shotsDir) {
+      await mkdir(shotsDir, { recursive: true });
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    // (a) Opening the UI without a stored token shows the token prompt and zero desk data
+    await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    await page
+      .getByRole("heading", { level: 1, name: "Sign in with an actor token" })
+      .waitFor({ state: "visible" });
+    await page.getByLabel("Actor token").waitFor({ state: "visible" });
+    expect(await page.getByRole("navigation", { name: "Primary navigation" }).count()).toBe(0);
+    expect(await page.getByRole("heading", { level: 1, name: "Knowledge" }).count()).toBe(0);
+    expect(await page.getByText("Pricing and Discount Policy").count()).toBe(0);
+    // Initial load only calls /api/v1/health so there should be no 401 console errors yet
+    expect(consoleErrors).toEqual([]);
+
+    if (shotsDir) {
+      await page.screenshot({ path: join(shotsDir, "token-prompt.png"), fullPage: true });
+    }
+
+    // (b) Entering an invalid token shows an unauthorized error and keeps desk data hidden
+    await page.getByLabel("Actor token").fill("ld_invalid_token_value");
+    await page.getByRole("button", { name: "Continue" }).click();
+    const errorAlert = page.getByRole("alert");
+    await errorAlert.waitFor({ state: "visible" });
+    expect(await errorAlert.textContent()).toMatch(/Unauthorized/i);
+    expect(await page.getByRole("navigation", { name: "Primary navigation" }).count()).toBe(0);
+    expect(await getBrowserStorageItem(page, "sessionStorage", "loredesk.token")).toBeNull();
+
+    // Clear expected 401 console error from the intentional invalid-token attempt
+    consoleErrors.length = 0;
+
+    // (c) Entering the valid token loads desk data as the authenticated actor
+    await page.getByLabel("Actor token").fill(validToken);
+    await page.getByRole("button", { name: "Continue" }).click();
+
+    await page.getByRole("heading", { level: 1, name: "Knowledge" }).waitFor({ state: "visible" });
+    await page.getByText("Acting as human:owner").waitFor({ state: "visible" });
+    await page.getByText("Loredesk · token").waitFor({ state: "visible" });
+    // Wait for template folders and open tasks to render before capturing screenshot
+    await page.getByText("company/", { exact: true }).first().waitFor({ state: "visible" });
+    await page.getByText("Approve 12% discount for ACME").first().waitFor({ state: "visible" });
+
+    if (shotsDir) {
+      await page.screenshot({ path: join(shotsDir, "token-loaded.png"), fullPage: true });
+    }
+
+    // Token is kept only in sessionStorage — never in the URL or localStorage
+    expect(page.url()).not.toContain(validToken);
+    expect(await getBrowserStorageItem(page, "sessionStorage", "loredesk.token")).toBe(validToken);
+    expect(await getBrowserStorageItem(page, "localStorage", "loredesk.token")).toBeNull();
+
+    // Actor switcher is disabled/hidden in token mode
+    expect(await page.getByTitle("Switch acting actor").count()).toBe(0);
+
+    // Navigate to My tasks and verify template task loads under Bearer auth
+    await page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("link", { name: /My tasks/ })
+      .click();
+    await page.getByRole("heading", { level: 1, name: "My tasks" }).waitFor({ state: "visible" });
+    await page.getByText("Approve 12% discount for ACME").first().waitFor({ state: "visible" });
+    expect(page.url()).not.toContain(validToken);
+
+    // Navigate to a concept page and verify template concept renders
+    await page.goto(`${server.url}/concepts/company/pricing-policy`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page
+      .getByRole("heading", { level: 1, name: "Pricing and Discount Policy" })
+      .waitFor({ state: "visible" });
+    await page.getByText(/Up to 10% off list price/).waitFor({ state: "visible" });
+    expect(page.url()).not.toContain(validToken);
+
+    // Sign out clears sessionStorage and returns to the token entry screen
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page
+      .getByRole("heading", { level: 1, name: "Sign in with an actor token" })
+      .waitFor({ state: "visible" });
+    expect(await getBrowserStorageItem(page, "sessionStorage", "loredesk.token")).toBeNull();
+    expect(await page.getByRole("navigation", { name: "Primary navigation" }).count()).toBe(0);
 
     expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);

@@ -190,8 +190,8 @@ describe("loredesk token auth mode e2e (packed CLI)", () => {
     // Static SPA shell (GET /) is served without requiring Authorization (HTTP 200 HTML),
     // because registerStaticUi does not enforce token auth on static assets. However, all
     // data endpoints (/api/v1/* except /api/v1/health) still reject unauthenticated requests
-    // with 401 UNAUTHORIZED (and the v0.1 Web UI API client does not prompt for a Bearer token),
-    // so no desk content is accessible without a valid token.
+    // with 401 UNAUTHORIZED, so no desk content is accessible without a valid token
+    // (the browser UI prompts for a Bearer token before fetching desk data).
     const uiRes = await fetch(`${server.url}/`);
     expect(uiRes.status).toBe(200);
     expect(uiRes.headers.get("content-type")).toContain("text/html");

@@ -104,18 +104,42 @@ export interface ApiClient {
   }): Promise<GraphOutput>;
 }
 
-export function createApiClient(actor: string, baseUrl = ""): ApiClient {
-  const prefix = baseUrl.replace(/\/+$/, "");
+export interface CreateApiClientOptions {
+  /** Acting actor id (sent as `x-loredesk-actor` only when no Bearer token is set). */
+  actor?: string;
+  /** Actor Bearer token; when set, sent as `Authorization: Bearer <token>` and `x-loredesk-actor` is omitted. */
+  token?: string;
+  /** Optional API base URL prefix (defaults to same origin). */
+  baseUrl?: string;
+  /** Invoked whenever any API response returns HTTP 401 (`UNAUTHORIZED`). */
+  onUnauthorized?: (error: ApiError) => void;
+}
+
+export function createApiClient(
+  actorOrOptions: string | CreateApiClientOptions,
+  baseUrl = "",
+): ApiClient {
+  const opts: CreateApiClientOptions =
+    typeof actorOrOptions === "string" ? { actor: actorOrOptions, baseUrl } : actorOrOptions;
+  const actor = opts.actor ?? "";
+  const token = opts.token?.trim() || undefined;
+  const prefix = (opts.baseUrl ?? "").replace(/\/+$/, "");
+  const onUnauthorized = opts.onUnauthorized;
 
   async function request<T>(
     method: string,
     path: string,
     options: { body?: unknown; headers?: Record<string, string> } = {},
   ): Promise<T> {
-    const headers: Record<string, string> = {
-      "x-loredesk-actor": actor,
-      ...options.headers,
-    };
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.authorization = `Bearer ${token}`;
+    } else if (actor) {
+      headers["x-loredesk-actor"] = actor;
+    }
+    if (options.headers) {
+      Object.assign(headers, options.headers);
+    }
     const init: RequestInit = { method, headers };
     if (options.body !== undefined) {
       headers["content-type"] = "application/json";
@@ -138,7 +162,11 @@ export function createApiClient(actor: string, baseUrl = ""): ApiClient {
       } catch {
         // Non-JSON response
       }
-      throw new ApiError(res.status, code, message, details);
+      const err = new ApiError(res.status, code, message, details);
+      if (res.status === 401 || code === "UNAUTHORIZED") {
+        onUnauthorized?.(err);
+      }
+      throw err;
     }
     return (await res.json()) as T;
   }

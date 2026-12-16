@@ -5,6 +5,7 @@ import {
   IconHistory,
   IconInbox,
   IconKnowledge,
+  IconLogOut,
   IconMoon,
   IconProjects,
   IconSearch,
@@ -12,7 +13,8 @@ import {
   LoredeskLogo,
 } from "./components/Icons.js";
 import { Link } from "./components/Link.js";
-import { createApiClient } from "./lib/api.js";
+import { TokenLoginScreen } from "./components/TokenLoginScreen.js";
+import { ApiError, createApiClient } from "./lib/api.js";
 import {
   actorDisplayName,
   actorInitials,
@@ -32,9 +34,48 @@ import { ProjectsPage } from "./pages/ProjectsPage.js";
 
 const ACTOR_STORAGE_KEY = "loredesk.actor";
 const THEME_STORAGE_KEY = "loredesk.theme";
+const TOKEN_STORAGE_KEY = "loredesk.token";
 const DEFAULT_ACTOR = "human:local";
 
 type ThemeMode = "light" | "dark";
+
+type AuthState =
+  | { status: "checking" }
+  | { status: "error"; message: string }
+  | { status: "local"; deskName: string }
+  | { status: "token_prompt"; deskName: string; error?: string }
+  | {
+      status: "token_ready";
+      deskName: string;
+      token: string;
+      actor: string;
+      openTaskCount: number;
+    };
+
+function readSessionToken(): string | null {
+  try {
+    const raw = window.sessionStorage.getItem(TOKEN_STORAGE_KEY)?.trim();
+    return raw ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionToken(token: string): void {
+  try {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
+function clearSessionToken(): void {
+  try {
+    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
 
 function resolveInitialActor(): string {
   try {
@@ -99,20 +140,39 @@ function deriveAgentStatuses(
   });
 }
 
-export function App() {
+interface DeskShellProps {
+  authMode: "local" | "token";
+  deskName: string;
+  token?: string;
+  tokenActor?: string;
+  initialOpenTaskCount?: number;
+  theme: ThemeMode;
+  onToggleTheme: () => void;
+  onUnauthorized?: (err: ApiError) => void;
+  onSignOut?: () => void;
+}
+
+function DeskShell({
+  authMode,
+  deskName,
+  token,
+  tokenActor,
+  initialOpenTaskCount = 0,
+  theme,
+  onToggleTheme,
+  onUnauthorized,
+  onSignOut,
+}: DeskShellProps) {
   const [route, setRoute] = useState<Route>(() =>
     parseRoute(window.location.pathname, window.location.search),
   );
-  const [actor, setActor] = useState<string>(resolveInitialActor);
-  const [actorInput, setActorInput] = useState<string>(actor);
+  const [localActor, setLocalActor] = useState<string>(resolveInitialActor);
+  const [actorInput, setActorInput] = useState<string>(localActor);
   const [showActorPopover, setShowActorPopover] = useState(false);
-  const [theme, setTheme] = useState<ThemeMode>(resolveInitialTheme);
 
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [shellTasks, setShellTasks] = useState<TaskListItem[]>([]);
-  const [openTaskCount, setOpenTaskCount] = useState<number>(0);
-  const [deskName, setDeskName] = useState<string>("Loredesk");
-  const [authMode, setAuthMode] = useState<string>("local");
+  const [openTaskCount, setOpenTaskCount] = useState<number>(initialOpenTaskCount);
 
   const [globalSearch, setGlobalSearch] = useState("");
   const [showShortcuts, setShowShortcuts] = useState(false);
@@ -121,24 +181,18 @@ export function App() {
   const actorFooterRef = useRef<HTMLDivElement>(null);
   const gPrefixRef = useRef<number>(0);
 
-  const api = useMemo(() => createApiClient(actor), [actor]);
+  const actor = authMode === "token" ? (tokenActor ?? "") : localActor;
 
-  // Apply data-theme attribute on <html>
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next: ThemeMode = prev === "dark" ? "light" : "dark";
-      try {
-        window.localStorage.setItem(THEME_STORAGE_KEY, next);
-      } catch {
-        // Ignore
-      }
-      return next;
-    });
-  }, []);
+  const api = useMemo(() => {
+    if (authMode === "token") {
+      return createApiClient({
+        actor,
+        ...(token !== undefined ? { token } : {}),
+        ...(onUnauthorized !== undefined ? { onUnauthorized } : {}),
+      });
+    }
+    return createApiClient({ actor: localActor });
+  }, [authMode, actor, localActor, token, onUnauthorized]);
 
   useEffect(() => {
     const sync = () => setRoute(parseRoute(window.location.pathname, window.location.search));
@@ -170,13 +224,6 @@ export function App() {
     api
       .listTasks({ limit: 200 })
       .then((res) => setShellTasks(res.tasks))
-      .catch(() => {});
-    api
-      .health()
-      .then((res) => {
-        setDeskName(deriveDeskName(res.db));
-        setAuthMode(res.auth);
-      })
       .catch(() => {});
   }, [api]);
 
@@ -249,7 +296,7 @@ export function App() {
   const applyActor = (value: string) => {
     const trimmed = value.trim();
     if (isValidActorId(trimmed)) {
-      setActor(trimmed);
+      setLocalActor(trimmed);
       setActorInput(trimmed);
       setShowActorPopover(false);
       try {
@@ -370,7 +417,7 @@ export function App() {
         )}
 
         <div class="sidebar-footer" ref={actorFooterRef}>
-          {showActorPopover && (
+          {authMode === "local" && showActorPopover && (
             <div class="actor-popover" role="dialog" aria-label="Switch acting actor">
               <div class="field-label">Acting as</div>
               <form
@@ -426,28 +473,41 @@ export function App() {
           )}
 
           <div class="sidebar-actor-row">
-            <button
-              type="button"
-              class="sidebar-actor-btn"
-              title="Switch acting actor"
-              onClick={() => {
-                setActorInput(actor);
-                setShowActorPopover((v) => !v);
-              }}
-            >
-              <span class="actor-avatar">{currentInitials}</span>
-              <span class="actor-meta">
-                <span class="actor-name">{currentDisplayName}</span>
-                <span class="actor-id-sub">{actor}</span>
-              </span>
-            </button>
+            {authMode === "local" ? (
+              <button
+                type="button"
+                class="sidebar-actor-btn"
+                title="Switch acting actor"
+                onClick={() => {
+                  setActorInput(actor);
+                  setShowActorPopover((v) => !v);
+                }}
+              >
+                <span class="actor-avatar">{currentInitials}</span>
+                <span class="actor-meta">
+                  <span class="actor-name">{currentDisplayName}</span>
+                  <span class="actor-id-sub">{actor}</span>
+                </span>
+              </button>
+            ) : (
+              <div
+                class="sidebar-actor-static"
+                title={`Authenticated as ${actor} via Bearer token`}
+              >
+                <span class="actor-avatar">{currentInitials}</span>
+                <span class="actor-meta">
+                  <span class="actor-name">{currentDisplayName}</span>
+                  <span class="actor-id-sub">{actor}</span>
+                </span>
+              </div>
+            )}
 
             <button
               type="button"
               class="sidebar-icon-btn"
               title={isDark ? "Light theme" : "Dark theme"}
               aria-label={isDark ? "Light theme" : "Dark theme"}
-              onClick={toggleTheme}
+              onClick={onToggleTheme}
             >
               {isDark ? <IconSun /> : <IconMoon />}
             </button>
@@ -462,6 +522,18 @@ export function App() {
               ?
             </button>
           </div>
+
+          {authMode === "token" && onSignOut && (
+            <button
+              type="button"
+              class="sidebar-signout-btn"
+              title="Sign out or switch actor token"
+              onClick={onSignOut}
+            >
+              <IconLogOut size={13} />
+              <span>Sign out</span>
+            </button>
+          )}
         </div>
       </aside>
 
@@ -545,5 +617,222 @@ export function App() {
         </div>
       )}
     </div>
+  );
+}
+
+export function App() {
+  const [theme, setTheme] = useState<ThemeMode>(resolveInitialTheme);
+  const [authState, setAuthState] = useState<AuthState>({ status: "checking" });
+  const [verifyingToken, setVerifyingToken] = useState(false);
+  const initSeqRef = useRef(0);
+
+  // Apply data-theme attribute on <html>
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: ThemeMode = prev === "dark" ? "light" : "dark";
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const checkHealthAndSession = useCallback(async () => {
+    const seq = ++initSeqRef.current;
+    setAuthState({ status: "checking" });
+    try {
+      const health = await createApiClient({}).health();
+      if (initSeqRef.current !== seq) return;
+      const deskName = deriveDeskName(health.db);
+      if (health.auth !== "token") {
+        setAuthState({ status: "local", deskName });
+        return;
+      }
+
+      const savedToken = readSessionToken();
+      if (!savedToken) {
+        setAuthState({ status: "token_prompt", deskName });
+        return;
+      }
+
+      try {
+        const orient = await createApiClient({ token: savedToken }).orient();
+        if (initSeqRef.current !== seq) return;
+        setAuthState({
+          status: "token_ready",
+          deskName,
+          token: savedToken,
+          actor: orient.actor,
+          openTaskCount: orient.my_open_tasks.length,
+        });
+      } catch (err: unknown) {
+        if (initSeqRef.current !== seq) return;
+        clearSessionToken();
+        const message =
+          err instanceof ApiError && (err.status === 401 || err.code === "UNAUTHORIZED")
+            ? "Unauthorized: your saved token is invalid or revoked. Enter a valid actor token."
+            : err instanceof Error
+              ? err.message
+              : "Could not verify saved token.";
+        setAuthState({ status: "token_prompt", deskName, error: message });
+      }
+    } catch (err: unknown) {
+      if (initSeqRef.current !== seq) return;
+      setAuthState({
+        status: "error",
+        message: err instanceof Error ? err.message : "Could not reach Loredesk server.",
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkHealthAndSession();
+    return () => {
+      initSeqRef.current += 1;
+    };
+  }, [checkHealthAndSession]);
+
+  const handleTokenSubmit = useCallback(
+    async (rawToken: string) => {
+      const token = rawToken.trim();
+      if (!token) return;
+      const deskName =
+        authState.status === "token_prompt" || authState.status === "token_ready"
+          ? authState.deskName
+          : "Loredesk";
+      setVerifyingToken(true);
+      try {
+        const orient = await createApiClient({ token }).orient();
+        writeSessionToken(token);
+        setAuthState({
+          status: "token_ready",
+          deskName,
+          token,
+          actor: orient.actor,
+          openTaskCount: orient.my_open_tasks.length,
+        });
+      } catch (err: unknown) {
+        clearSessionToken();
+        const message =
+          err instanceof ApiError && (err.status === 401 || err.code === "UNAUTHORIZED")
+            ? `Unauthorized: ${err.message}. Check your actor token and try again.`
+            : err instanceof Error
+              ? err.message
+              : "Could not verify token.";
+        setAuthState({ status: "token_prompt", deskName, error: message });
+      } finally {
+        setVerifyingToken(false);
+      }
+    },
+    [authState],
+  );
+
+  const handleUnauthorized = useCallback((failedToken: string, err: ApiError) => {
+    setAuthState((prev) => {
+      if (prev.status !== "token_ready" || prev.token !== failedToken) {
+        return prev;
+      }
+      clearSessionToken();
+      return {
+        status: "token_prompt",
+        deskName: prev.deskName,
+        error: `Unauthorized: ${err.message}. Enter a valid actor token.`,
+      };
+    });
+  }, []);
+
+  const handleSignOut = useCallback(() => {
+    clearSessionToken();
+    setAuthState((prev) => ({
+      status: "token_prompt",
+      deskName:
+        prev.status === "token_ready" || prev.status === "token_prompt"
+          ? prev.deskName
+          : "Loredesk",
+    }));
+  }, []);
+
+  const isDark = theme === "dark";
+
+  if (authState.status === "checking") {
+    return (
+      <div class="auth-gate">
+        <div class="auth-loading" role="status" aria-live="polite">
+          <LoredeskLogo size={28} />
+          <span class="muted">Connecting to Loredesk…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState.status === "error") {
+    return (
+      <div class="auth-gate">
+        <div class="auth-card card stack" style={{ gap: "14px" }}>
+          <div class="auth-brand">
+            <LoredeskLogo size={32} />
+            <div class="auth-brand-text">
+              <span class="auth-desk-name">Loredesk</span>
+              <span class="auth-desk-sub">Connection error</span>
+            </div>
+          </div>
+          <div class="banner banner-error" role="alert">
+            {authState.message}
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary btn-block"
+            onClick={() => void checkHealthAndSession()}
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState.status === "token_prompt") {
+    return (
+      <TokenLoginScreen
+        deskName={authState.deskName}
+        error={authState.error ?? null}
+        submitting={verifyingToken}
+        isDark={isDark}
+        onToggleTheme={toggleTheme}
+        onSubmit={(token) => void handleTokenSubmit(token)}
+      />
+    );
+  }
+
+  if (authState.status === "token_ready") {
+    const activeToken = authState.token;
+    return (
+      <DeskShell
+        authMode="token"
+        deskName={authState.deskName}
+        token={activeToken}
+        tokenActor={authState.actor}
+        initialOpenTaskCount={authState.openTaskCount}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onUnauthorized={(err) => handleUnauthorized(activeToken, err)}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  return (
+    <DeskShell
+      authMode="local"
+      deskName={authState.deskName}
+      theme={theme}
+      onToggleTheme={toggleTheme}
+    />
   );
 }
