@@ -3,6 +3,7 @@ import { leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js"
 import type { Concept } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
+import { loadTaskScratch } from "../scratch/scratch-service.js";
 import type { SqlValue } from "../storage/types.js";
 import { canTransition, isFinished, type TaskAction, transition } from "./state.js";
 import {
@@ -315,10 +316,11 @@ export class TaskService {
       // Linked concepts in link order; broken links and the task itself are skipped.
       const linked = concept.links.filter((dst) => dst !== id);
       const context = (await scope.read({ ids: linked })).concepts.slice(0, MAX_CLAIM_CONTEXT);
+      const scratch = await loadTaskScratch(scope.tx, actor, id, scope.now);
       return {
         task: concept as Concept & { task: TaskFields },
         context,
-        scratch: {},
+        scratch,
       };
     });
   }

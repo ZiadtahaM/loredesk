@@ -1,0 +1,427 @@
+import type { Clock } from "../clock.js";
+import { ensureActor } from "../concepts/structured.js";
+import { LoredeskError } from "../errors.js";
+import { parseActorId } from "../ids.js";
+import type { Storage } from "../storage/types.js";
+
+export const SCRATCH_SCOPES = ["agent", "task"] as const;
+export type ScratchScope = (typeof SCRATCH_SCOPES)[number];
+
+export const SCRATCH_OPS = ["get", "set", "list", "delete"] as const;
+export type ScratchOp = (typeof SCRATCH_OPS)[number];
+
+/** Default TTL for agent-scoped scratch entries: 7 days. */
+export const DEFAULT_SCRATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Default byte quota per actor across all scopes: 1 MiB. */
+export const DEFAULT_SCRATCH_MAX_BYTES = 1024 * 1024;
+/** Default key count quota per actor across all scopes. */
+export const DEFAULT_SCRATCH_MAX_KEYS = 500;
+/** Maximum length of a scratch key. */
+export const MAX_SCRATCH_KEY_LENGTH = 200;
+/** Default interval for periodic expiry sweeps: 5 minutes. */
+export const DEFAULT_SCRATCH_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+
+export interface ScratchInput {
+  op: ScratchOp;
+  /** Required for get, set and delete. */
+  key?: string;
+  /** JSON-serialisable value, required for set. */
+  value?: unknown;
+  /** Duration string such as "2d", "12h", "30m". Agent scope only. */
+  ttl?: string;
+  /** Task concept id; switches to task scope. */
+  task?: string;
+}
+
+export interface ScratchKeySummary {
+  key: string;
+  updated_at: string;
+  expires_at?: string;
+}
+
+export interface ScratchUsage {
+  bytes: number;
+  keys: number;
+  max_bytes: number;
+  max_keys: number;
+}
+
+export interface ScratchResult {
+  key?: string;
+  value?: unknown;
+  expires_at?: string;
+  keys?: ScratchKeySummary[];
+  usage: ScratchUsage;
+}
+
+export interface ScratchServiceOptions {
+  storage: Storage;
+  clock: Clock;
+  maxBytes?: number;
+  maxKeys?: number;
+  defaultTtlMs?: number;
+}
+
+export interface ScratchSweepOptions {
+  intervalMs?: number;
+  onError?: (error: unknown) => void;
+}
+
+const TTL_UNITS: Record<string, number> = {
+  s: 1000,
+  m: 60 * 1000,
+  h: 60 * 60 * 1000,
+  d: 24 * 60 * 60 * 1000,
+  w: 7 * 24 * 60 * 60 * 1000,
+};
+const TTL_FULL = /^(\d+(?:s|m|h|d|w))+$/;
+const TTL_PART = /(\d+)(s|m|h|d|w)/g;
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8Bytes(value: string): number {
+  return UTF8_ENCODER.encode(value).byteLength;
+}
+
+/** Parses a duration string like "2d", "12h", "30m", "1d12h" into milliseconds. */
+export function parseTtl(ttl: string): number {
+  if (typeof ttl !== "string" || !TTL_FULL.test(ttl)) {
+    throw new TypeError(`Invalid scratch ttl: '${String(ttl)}'`);
+  }
+  let total = 0;
+  for (const match of ttl.matchAll(TTL_PART)) {
+    const amount = Number.parseInt(match[1] ?? "0", 10);
+    const unit = match[2] ?? "";
+    const factor = TTL_UNITS[unit];
+    if (!Number.isSafeInteger(amount) || factor === undefined) {
+      throw new TypeError(`Invalid scratch ttl: '${ttl}'`);
+    }
+    total += amount * factor;
+    if (!Number.isSafeInteger(total)) {
+      throw new TypeError(`Scratch ttl is too large: '${ttl}'`);
+    }
+  }
+  if (total <= 0) {
+    throw new TypeError(`Scratch ttl must be positive: '${ttl}'`);
+  }
+  return total;
+}
+
+/** Validates a scratch key. Throws INVALID_ID when missing, empty or too long. */
+export function validateScratchKey(key: unknown): string {
+  if (
+    typeof key !== "string" ||
+    key.length === 0 ||
+    key.length > MAX_SCRATCH_KEY_LENGTH ||
+    key.includes("\0")
+  ) {
+    throw new LoredeskError(
+      "INVALID_ID",
+      `Scratch key must be a non-empty string of at most ${MAX_SCRATCH_KEY_LENGTH} characters`,
+      { key },
+    );
+  }
+  return key;
+}
+
+function serializeValue(value: unknown): string {
+  if (value === undefined) {
+    throw new TypeError("Scratch value is required for set");
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    throw new TypeError("Scratch value must be JSON-serialisable");
+  }
+  return serialized;
+}
+
+function addMs(iso: string, ms: number): string {
+  const date = new Date(Date.parse(iso) + ms);
+  if (Number.isNaN(date.getTime())) {
+    throw new TypeError(`Scratch ttl overflowed date range: ${ms}ms`);
+  }
+  return date.toISOString();
+}
+
+interface UsageRow {
+  keys: number;
+  bytes: number;
+}
+
+async function queryUsage(
+  db: Storage,
+  actor: string,
+  maxBytes: number,
+  maxKeys: number,
+): Promise<ScratchUsage> {
+  // ASSUMPTION: quota bytes count UTF-8 bytes of both key and JSON-serialised value
+  // across both scopes (agent + task) for the actor.
+  const row = await db.get<UsageRow>(
+    `SELECT COUNT(*) AS keys,
+            COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) AS bytes
+     FROM scratch
+     WHERE actor = ?`,
+    [actor],
+  );
+  return {
+    bytes: row?.bytes ?? 0,
+    keys: row?.keys ?? 0,
+    max_bytes: maxBytes,
+    max_keys: maxKeys,
+  };
+}
+
+/** Reads an actor's non-expired task-scoped scratch as a key/value map (for task_claim). */
+export async function loadTaskScratch(
+  db: Storage,
+  actor: string,
+  taskId: string,
+  now: string,
+): Promise<Record<string, unknown>> {
+  const rows = await db.all<{ key: string; value: string }>(
+    `SELECT key, value FROM scratch
+     WHERE actor = ? AND scope = 'task' AND task_id = ?
+       AND (expires_at IS NULL OR expires_at > ?)
+     ORDER BY key`,
+    [actor, taskId, now],
+  );
+  const out: Record<string, unknown> = {};
+  for (const row of rows) {
+    // Define as own property so keys like "__proto__" cannot mutate the prototype.
+    Object.defineProperty(out, row.key, {
+      value: JSON.parse(row.value) as unknown,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+/**
+ * Private short-term memory per actor (agent and task scopes).
+ * Outside OKF and not versioned; does not write through ChangeService.
+ */
+export class ScratchService {
+  readonly #storage: Storage;
+  readonly #clock: Clock;
+  readonly #maxBytes: number;
+  readonly #maxKeys: number;
+  readonly #defaultTtlMs: number;
+
+  constructor(options: ScratchServiceOptions) {
+    this.#storage = options.storage;
+    this.#clock = options.clock;
+    this.#maxBytes = options.maxBytes ?? DEFAULT_SCRATCH_MAX_BYTES;
+    this.#maxKeys = options.maxKeys ?? DEFAULT_SCRATCH_MAX_KEYS;
+    this.#defaultTtlMs = options.defaultTtlMs ?? DEFAULT_SCRATCH_TTL_MS;
+  }
+
+  /** Performs get, set, list or delete on the caller's own scratchpad. */
+  async scratch(actor: string, input: ScratchInput): Promise<ScratchResult> {
+    parseActorId(actor);
+    const scope: ScratchScope = input.task !== undefined ? "task" : "agent";
+    const taskId = input.task ?? "";
+
+    // Purge expired rows for this actor before opening the transaction so the
+    // cleanup still persists when get/delete throws NOT_FOUND or set hits SCRATCH_QUOTA.
+    await this.#storage.run(
+      "DELETE FROM scratch WHERE actor = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+      [actor, this.#clock.now()],
+    );
+
+    return this.#storage.transaction(async (tx) => {
+      const now = this.#clock.now();
+      await tx.run(
+        "DELETE FROM scratch WHERE actor = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+        [actor, now],
+      );
+
+      switch (input.op) {
+        case "get": {
+          const key = validateScratchKey(input.key);
+          const row = await tx.get<{ key: string; value: string; expires_at: string | null }>(
+            `SELECT key, value, expires_at FROM scratch
+             WHERE actor = ? AND scope = ? AND task_id = ? AND key = ?`,
+            [actor, scope, taskId, key],
+          );
+          if (!row) {
+            throw new LoredeskError("NOT_FOUND", `Scratch key '${key}' not found`, {
+              key,
+              scope,
+              ...(input.task !== undefined ? { task: input.task } : {}),
+            });
+          }
+          const usage = await queryUsage(tx, actor, this.#maxBytes, this.#maxKeys);
+          const result: ScratchResult = {
+            key: row.key,
+            value: JSON.parse(row.value) as unknown,
+            usage,
+          };
+          if (row.expires_at !== null) result.expires_at = row.expires_at;
+          return result;
+        }
+
+        case "set": {
+          const key = validateScratchKey(input.key);
+          const serialized = serializeValue(input.value);
+          if (scope === "task") {
+            if (input.ttl !== undefined) {
+              throw new TypeError("ttl is only supported in agent scope");
+            }
+            const exists = await tx.get<{ ok: number }>(
+              "SELECT 1 AS ok FROM tasks WHERE concept_id = ?",
+              [taskId],
+            );
+            if (!exists) {
+              throw new LoredeskError("NOT_FOUND", `Task ${taskId} does not exist`, { id: taskId });
+            }
+          }
+
+          const expiresAt =
+            scope === "agent"
+              ? addMs(now, input.ttl !== undefined ? parseTtl(input.ttl) : this.#defaultTtlMs)
+              : null;
+
+          const current = await queryUsage(tx, actor, this.#maxBytes, this.#maxKeys);
+          const existing = await tx.get<{ bytes: number }>(
+            `SELECT LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB)) AS bytes
+             FROM scratch
+             WHERE actor = ? AND scope = ? AND task_id = ? AND key = ?`,
+            [actor, scope, taskId, key],
+          );
+          const newRowBytes = utf8Bytes(key) + utf8Bytes(serialized);
+          const nextKeys = existing ? current.keys : current.keys + 1;
+          const nextBytes = current.bytes - (existing?.bytes ?? 0) + newRowBytes;
+
+          if (nextKeys > this.#maxKeys) {
+            throw new LoredeskError(
+              "SCRATCH_QUOTA",
+              `Scratch key limit exceeded (${nextKeys} > ${this.#maxKeys})`,
+              {
+                keys: current.keys,
+                max_keys: this.#maxKeys,
+                bytes: current.bytes,
+                max_bytes: this.#maxBytes,
+              },
+            );
+          }
+          if (nextBytes > this.#maxBytes) {
+            throw new LoredeskError(
+              "SCRATCH_QUOTA",
+              `Scratch byte limit exceeded (${nextBytes} > ${this.#maxBytes})`,
+              {
+                keys: current.keys,
+                max_keys: this.#maxKeys,
+                bytes: current.bytes,
+                max_bytes: this.#maxBytes,
+                requested_bytes: nextBytes,
+              },
+            );
+          }
+
+          await ensureActor(tx, actor, now);
+          await tx.run(
+            `INSERT INTO scratch (actor, scope, task_id, key, value, expires_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (actor, scope, task_id, key) DO UPDATE SET
+               value = excluded.value,
+               expires_at = excluded.expires_at,
+               updated_at = excluded.updated_at`,
+            [actor, scope, taskId, key, serialized, expiresAt, now],
+          );
+
+          const result: ScratchResult = {
+            key,
+            value: JSON.parse(serialized) as unknown,
+            usage: {
+              bytes: nextBytes,
+              keys: nextKeys,
+              max_bytes: this.#maxBytes,
+              max_keys: this.#maxKeys,
+            },
+          };
+          if (expiresAt !== null) result.expires_at = expiresAt;
+          return result;
+        }
+
+        case "list": {
+          // ASSUMPTION: list on a deleted/unknown task returns an empty key list
+          // (or any remaining keys so an actor can always inspect and free quota).
+          const rows = await tx.all<{
+            key: string;
+            updated_at: string;
+            expires_at: string | null;
+          }>(
+            `SELECT key, updated_at, expires_at FROM scratch
+             WHERE actor = ? AND scope = ? AND task_id = ?
+             ORDER BY key`,
+            [actor, scope, taskId],
+          );
+          const keys: ScratchKeySummary[] = rows.map((row) => {
+            const summary: ScratchKeySummary = { key: row.key, updated_at: row.updated_at };
+            if (row.expires_at !== null) summary.expires_at = row.expires_at;
+            return summary;
+          });
+          const usage = await queryUsage(tx, actor, this.#maxBytes, this.#maxKeys);
+          return { keys, usage };
+        }
+
+        case "delete": {
+          const key = validateScratchKey(input.key);
+          const res = await tx.run(
+            `DELETE FROM scratch
+             WHERE actor = ? AND scope = ? AND task_id = ? AND key = ?`,
+            [actor, scope, taskId, key],
+          );
+          if (res.changes === 0) {
+            throw new LoredeskError("NOT_FOUND", `Scratch key '${key}' not found`, {
+              key,
+              scope,
+              ...(input.task !== undefined ? { task: input.task } : {}),
+            });
+          }
+          const usage = await queryUsage(tx, actor, this.#maxBytes, this.#maxKeys);
+          return { key, usage };
+        }
+      }
+    });
+  }
+
+  /** Deletes all expired scratch rows across all actors. Returns the count removed. */
+  async sweep(): Promise<number> {
+    const res = await this.#storage.run(
+      "DELETE FROM scratch WHERE expires_at IS NOT NULL AND expires_at <= ?",
+      [this.#clock.now()],
+    );
+    return res.changes;
+  }
+
+  /**
+   * Runs `sweep()` periodically on an unreffed interval. Returns a stop function.
+   * Overlapping sweeps are skipped while an earlier sweep is still in flight.
+   */
+  startSweep(options: ScratchSweepOptions = {}): () => void {
+    const intervalMs = Math.max(
+      1,
+      Math.trunc(options.intervalMs ?? DEFAULT_SCRATCH_SWEEP_INTERVAL_MS),
+    );
+    let running = false;
+    let stopped = false;
+    const timer = setInterval(() => {
+      if (running || stopped) return;
+      running = true;
+      void this.sweep()
+        .catch((error) => {
+          if (!stopped) options.onError?.(error);
+        })
+        .finally(() => {
+          running = false;
+        });
+    }, intervalMs);
+    timer.unref?.();
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }
+}

@@ -421,13 +421,14 @@ CREATE TABLE events (
 CREATE TABLE scratch (
   actor       TEXT NOT NULL REFERENCES actors(id),
   scope       TEXT NOT NULL CHECK (scope IN ('agent','task')),
-  task_id     TEXT NOT NULL DEFAULT '' ,        -- '' for agent scope
+  task_id     TEXT NOT NULL DEFAULT '',         -- '' for agent scope
   key         TEXT NOT NULL,
   value       TEXT NOT NULL,                    -- JSON
   expires_at  TEXT,                             -- null = lives with the task
   updated_at  TEXT NOT NULL,
   PRIMARY KEY (actor, scope, task_id, key)
 );
+CREATE INDEX scratch_expires ON scratch(expires_at) WHERE expires_at IS NOT NULL;
 
 CREATE TABLE webhooks (
   id          TEXT PRIMARY KEY,

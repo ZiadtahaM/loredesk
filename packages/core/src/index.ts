@@ -64,6 +64,27 @@ export {
   validateSlug,
 } from "./ids.js";
 export { type ExtractedLink, extractLinks, resolveLinkTarget } from "./links.js";
+export {
+  DEFAULT_SCRATCH_MAX_BYTES,
+  DEFAULT_SCRATCH_MAX_KEYS,
+  DEFAULT_SCRATCH_SWEEP_INTERVAL_MS,
+  DEFAULT_SCRATCH_TTL_MS,
+  loadTaskScratch,
+  MAX_SCRATCH_KEY_LENGTH,
+  parseTtl,
+  SCRATCH_OPS,
+  SCRATCH_SCOPES,
+  type ScratchInput,
+  type ScratchKeySummary,
+  type ScratchOp,
+  type ScratchResult,
+  type ScratchScope,
+  ScratchService,
+  type ScratchServiceOptions,
+  type ScratchSweepOptions,
+  type ScratchUsage,
+  validateScratchKey,
+} from "./scratch/scratch-service.js";
 export { foldDiacritics } from "./search/fold.js";
 export {
   makeSnippet,

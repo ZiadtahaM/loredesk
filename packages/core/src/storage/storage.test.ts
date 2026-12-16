@@ -109,6 +109,7 @@ describe("migrations", () => {
       "tasks",
       "task_deps",
       "events",
+      "scratch",
     ]) {
       expect(tables).toContain(t);
     }
