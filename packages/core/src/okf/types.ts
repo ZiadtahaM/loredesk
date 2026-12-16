@@ -1,6 +1,7 @@
 import type { ConceptStatus } from "../frontmatter.js";
 
 export const DEFAULT_CONCEPT_TYPE = "Concept";
+export const OKF_VERSION = "0.1";
 
 /** One file to import, with a bundle-relative POSIX path (e.g. "company/pricing.md"). */
 export interface BundleFile {
@@ -58,4 +59,48 @@ export interface ImportResult {
   skipped: string[];
   /** Non-fatal issues collected during import, including broken links. */
   warnings: ImportWarning[];
+}
+
+export interface RenderBundleOptions {
+  /** Export the desk as it was at a change id (c-193), tag name, or ISO date. */
+  asOf?: string;
+  /** Include concepts with status "draft". Default: false. */
+  includeDrafts?: boolean;
+  /** Descriptions for folder sections in index.md, keyed by folder path (e.g. "references"). */
+  sectionDescriptions?: Record<string, string>;
+  /** Title for root index.md. Default: "Knowledge Index". */
+  title?: string;
+  /** Optional intro description for root index.md. */
+  description?: string;
+  /** Clock used for current lease-expiry checks when exporting tasks. Default: systemClock. */
+  clock?: { now(): string };
+}
+
+export interface RenderedBundle {
+  /** Relative POSIX path → UTF-8 file content (includes index.md and log.md). */
+  files: Map<string, string>;
+  /** Number of concept files (excluding index.md and log.md). */
+  concepts: number;
+  /** Number of events written to log.md. */
+  events: number;
+  /** Resolved change id (e.g. "c-3") when asOf matched a change. */
+  asOfChange?: string;
+}
+
+export interface ExportBundleOptions extends RenderBundleOptions {
+  /** Directory to write the exported OKF bundle into (created if needed). */
+  dir: string;
+}
+
+export interface ExportBundleResult {
+  /** Destination directory. */
+  dir: string;
+  /** Number of concept files written (excluding index.md and log.md). */
+  concepts: number;
+  /** Relative POSIX paths of all written files (sorted, including index.md and log.md). */
+  files: string[];
+  /** Number of events written to log.md. */
+  events: number;
+  /** Resolved change id (e.g. "c-3") when asOf matched a change. */
+  asOfChange?: string;
 }
