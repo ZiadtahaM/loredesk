@@ -8,10 +8,16 @@ import { SigmaGraph } from "./SigmaGraph.js";
 export interface LocalGraphPanelProps {
   api: ApiClient;
   conceptId: string;
+  isDark?: boolean;
   onNavigate: (conceptId: string) => void;
 }
 
-export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelProps) {
+export function LocalGraphPanel({
+  api,
+  conceptId,
+  isDark = false,
+  onNavigate,
+}: LocalGraphPanelProps) {
   const [depth, setDepth] = useState<1 | 2>(1);
   const [data, setData] = useState<GraphOutput | null>(null);
   const [loading, setLoading] = useState(true);
@@ -39,11 +45,11 @@ export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelP
 
   const graph = useMemo(() => {
     if (!data) return null;
-    return buildLocalGraph(data, conceptId);
-  }, [data, conceptId]);
+    return buildLocalGraph(data, conceptId, { compact: true, isDark });
+  }, [data, conceptId, isDark]);
 
   return (
-    <div class="card stack" style={{ gap: "10px" }}>
+    <div class="card stack" style={{ gap: "8px", padding: "12px" }}>
       <div class="space-between">
         <strong>Local graph</strong>
         <div class="row" style={{ gap: "4px" }}>
@@ -64,7 +70,7 @@ export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelP
         </div>
       </div>
 
-      <div class="local-graph-box">
+      <div class={`local-graph-box${depth === 2 ? " local-graph-box-2hop" : ""}`}>
         {loading && !graph ? (
           <div class="muted" style={{ padding: "12px", fontSize: "12px" }}>
             Loading local graph...
@@ -77,9 +83,11 @@ export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelP
           <SigmaGraph
             graph={graph}
             renderLabels
+            compactLabels
             labelRenderedSizeThreshold={0}
             selectedNodeId={conceptId}
             dimUnmatched={false}
+            isDark={isDark}
             onClickNode={(nodeId) => {
               if (nodeId !== conceptId) onNavigate(nodeId);
             }}
@@ -88,7 +96,11 @@ export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelP
       </div>
 
       <div class="space-between muted" style={{ fontSize: "11px" }}>
-        <span>{data ? `${data.nodes.length} node(s) · ${data.edges.length} link(s)` : "—"}</span>
+        <span>
+          {data
+            ? `${data.nodes.length} ${data.nodes.length === 1 ? "node" : "nodes"} · ${data.edges.length} ${data.edges.length === 1 ? "link" : "links"}`
+            : "—"}
+        </span>
         <Link href="/graph">Open in Explore →</Link>
       </div>
     </div>

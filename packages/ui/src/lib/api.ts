@@ -6,12 +6,14 @@ import type {
   DiffOutput,
   EventItem,
   GraphOutput,
+  HealthOutput,
   HistoryEntry,
   OrientOutput,
   ProjectCreateInput,
   ProjectSummary,
   RevertOutput,
   SearchOutput,
+  TagOutput,
   TaskClaimOutput,
   TaskCreateInput,
   TaskListItem,
@@ -45,6 +47,7 @@ function encodeConceptPath(id: string): string {
 
 export interface ApiClient {
   readonly actor: string;
+  health(): Promise<HealthOutput>;
   orient(): Promise<OrientOutput>;
   search(params: {
     query: string;
@@ -66,9 +69,12 @@ export interface ApiClient {
   diff(id: string, from: number, to: number): Promise<DiffOutput>;
   revert(target: string, log?: string): Promise<RevertOutput>;
   listChanges(params?: {
+    actor?: string;
+    kind?: string;
     limit?: number;
     before?: string;
   }): Promise<{ changes: ChangeSummary[]; next_cursor?: string }>;
+  createTag(name: string): Promise<TagOutput>;
   listProjects(): Promise<{ projects: ProjectSummary[] }>;
   createProject(input: ProjectCreateInput): Promise<{ id: string; version: number }>;
   listTasks(params?: {
@@ -140,6 +146,8 @@ export function createApiClient(actor: string, baseUrl = ""): ApiClient {
   return {
     actor,
 
+    health: () => request<HealthOutput>("GET", "/api/v1/health"),
+
     orient: () => request<OrientOutput>("GET", "/api/v1/orient"),
 
     search: (params) => {
@@ -208,6 +216,8 @@ export function createApiClient(actor: string, baseUrl = ""): ApiClient {
 
     listChanges: (params = {}) => {
       const qs = new URLSearchParams();
+      if (params.actor) qs.set("actor", params.actor);
+      if (params.kind) qs.set("kind", params.kind);
       if (params.limit !== undefined) qs.set("limit", String(params.limit));
       if (params.before !== undefined) qs.set("before", params.before);
       const q = qs.toString();
@@ -216,6 +226,8 @@ export function createApiClient(actor: string, baseUrl = ""): ApiClient {
         `/api/v1/changes${q ? `?${q}` : ""}`,
       );
     },
+
+    createTag: (name) => request<TagOutput>("POST", "/api/v1/tags", { body: { name } }),
 
     listProjects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/v1/projects"),
 

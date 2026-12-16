@@ -1,10 +1,18 @@
 export type Route =
   | { page: "home"; query: string; folder: string }
-  | { page: "concept"; id: string; edit: boolean }
+  | { page: "concept"; id: string; edit: boolean; asOf?: string }
   | { page: "tasks"; selected?: string }
   | { page: "projects" }
   | { page: "project"; slug: string; id: string }
-  | { page: "graph"; limit?: number; asOf?: string };
+  | {
+      page: "graph";
+      limit?: number;
+      asOf?: string;
+      center?: string;
+      depth?: number;
+      select?: string;
+    }
+  | { page: "history" };
 
 function decodeSegments(raw: string): string {
   return raw
@@ -51,16 +59,30 @@ export function parseRoute(pathname: string, search: string): Route {
     const rawLimit = params.get("limit");
     const limit = rawLimit && /^\d+$/.test(rawLimit) ? Number.parseInt(rawLimit, 10) : undefined;
     const asOf = params.get("as_of") ?? undefined;
+    const center = params.get("center") ?? undefined;
+    const select = params.get("select") ?? undefined;
+    const rawDepth = params.get("depth");
+    const depth = rawDepth && /^[123]$/.test(rawDepth) ? Number.parseInt(rawDepth, 10) : undefined;
     const out: Route = { page: "graph" };
     if (limit !== undefined) out.limit = limit;
     if (asOf) out.asOf = asOf;
+    if (center) out.center = center;
+    if (depth !== undefined) out.depth = depth;
+    if (select) out.select = select;
     return out;
+  }
+
+  if (clean === "/history") {
+    return { page: "history" };
   }
 
   if (clean.startsWith("/concepts/")) {
     const id = decodeSegments(clean.slice("/concepts/".length));
     if (id !== "") {
-      return { page: "concept", id, edit: params.get("edit") === "1" };
+      const asOf = params.get("as_of") ?? undefined;
+      const out: Route = { page: "concept", id, edit: params.get("edit") === "1" };
+      if (asOf) out.asOf = asOf;
+      return out;
     }
   }
 
@@ -83,6 +105,21 @@ export function projectHref(projectId: string): string {
 
 export function tasksHref(selectedTaskId?: string): string {
   return selectedTaskId ? `/tasks?selected=${encodeURIComponent(selectedTaskId)}` : "/tasks";
+}
+
+export function graphHref(opts?: {
+  center?: string;
+  depth?: number;
+  asOf?: string;
+  select?: string;
+}): string {
+  const qs = new URLSearchParams();
+  if (opts?.center) qs.set("center", opts.center);
+  if (opts?.depth !== undefined) qs.set("depth", String(opts.depth));
+  if (opts?.asOf) qs.set("as_of", opts.asOf);
+  if (opts?.select) qs.set("select", opts.select);
+  const q = qs.toString();
+  return q ? `/graph?${q}` : "/graph";
 }
 
 export function navigateTo(path: string, replace = false): void {

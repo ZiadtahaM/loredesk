@@ -3,6 +3,10 @@ import type { GraphNode, GraphOutput } from "./types.js";
 
 export interface SigmaNodeAttributes {
   label: string;
+  title?: string;
+  showLabel?: boolean;
+  /** Numeric priority score from the active size metric for label collision ordering. */
+  metricScore?: number;
   x: number;
   y: number;
   size: number;
@@ -17,6 +21,669 @@ export interface SigmaNodeAttributes {
   degree: number;
   orphan: boolean;
   isCenter?: boolean;
+  isHub?: boolean;
+  /** Hop distance from center in local graphs (0 = center, 1 = 1-hop, 2+ = outer). */
+  hop?: number;
+}
+
+export interface LabelVariant {
+  label: string;
+  lines: string[];
+  textWidth: number;
+  textHeight: number;
+  truncated?: boolean;
+}
+
+export interface LabelCandidate {
+  id: string;
+  label: string;
+  /** Optional pre-wrapped lines for multi-line rendering. */
+  lines?: string[];
+  /** Optional ordered fallback variants from fullest (preferred) to shortest ellipsized form. */
+  variants?: readonly LabelVariant[];
+  /** Viewport X coordinate in CSS pixels. */
+  x: number;
+  /** Viewport Y coordinate in CSS pixels. */
+  y: number;
+  /** Rendered node radius in CSS pixels (including any selection/hover ring). */
+  nodeRadius: number;
+  /** Measured label text width in CSS pixels. */
+  textWidth: number;
+  /** Label text height in CSS pixels. */
+  textHeight: number;
+  /** Higher value wins collisions (e.g. hovered > selected > neighbors > cluster hubs). */
+  priority: number;
+  /** Whether to try alternate slots (above/right/left) when the default below slot collides. */
+  allowOffset?: boolean;
+  /** When set, prefer outward radial 8-compass slots away from this origin (for radial local graphs). */
+  radialOrigin?: { x: number; y: number };
+  /** Always place even if colliding (reserved for the actively hovered node). */
+  force?: boolean;
+  /** Whether the label should render in bold/accented weight (selected or hovered). */
+  emphasized?: boolean;
+  /** Render in muted-but-readable text ink instead of primary ink (e.g. non-neighbor cluster hubs). */
+  muted?: boolean;
+  /** Opacity multiplier (default 1). */
+  opacity?: number;
+}
+
+export interface PlacedLabel {
+  id: string;
+  label: string;
+  /** Lines to render (single-element array for single-line labels). */
+  lines?: string[];
+  /** True if the placed variant was shortened with an ellipsis. */
+  truncated?: boolean;
+  /** Center X of the label text in CSS pixels. */
+  textX: number;
+  /** Baseline/middle Y of the label text in CSS pixels. */
+  textY: number;
+  /** Bounding box of the label including halo padding in CSS pixels. */
+  box: { left: number; top: number; right: number; bottom: number };
+  emphasized: boolean;
+  muted: boolean;
+  force: boolean;
+  opacity: number;
+}
+
+export interface NodeObstacle {
+  id: string;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface PlaceLabelsOptions {
+  viewportWidth: number;
+  viewportHeight: number;
+  /** Minimum margin from viewport edges. */
+  edgePadding?: { left: number; right: number; top: number; bottom: number };
+  /** Extra horizontal/vertical clearance between placed label boxes. */
+  gapX?: number;
+  gapY?: number;
+  /** Horizontal/vertical padding around text for its halo box. */
+  padX?: number;
+  padY?: number;
+  /** Node circles that labels belonging to other nodes should avoid overlapping. */
+  nodeObstacles?: readonly NodeObstacle[];
+  /** Extra clearance around other node circles (default 4). */
+  nodeObstacleMargin?: number;
+  /** Extra clearance around the label's own node circle (default 2). */
+  ownNodeMargin?: number;
+}
+
+function truncateLineToWidth(
+  text: string,
+  maxWidth: number,
+  measure: (s: string) => number,
+): string {
+  const trimmed = text.trim();
+  if (trimmed === "" || measure(trimmed) <= maxWidth) return trimmed;
+  const ellipsis = "…";
+  const ellipsisW = measure(ellipsis);
+  if (ellipsisW >= maxWidth) return ellipsis;
+
+  let lo = 1;
+  let hi = trimmed.length;
+  let best = 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = `${trimmed.slice(0, mid).replace(/[\s\-/:,;]+$/, "")}${ellipsis}`;
+    if (measure(candidate) <= maxWidth) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  // Prefer snapping back to a word boundary if it retains at least 72% of the allowed width
+  const rawPrefix = trimmed.slice(0, best);
+  const lastBreak = Math.max(rawPrefix.lastIndexOf(" "), rawPrefix.lastIndexOf("/"));
+  if (lastBreak >= 3) {
+    const snapped = `${rawPrefix.slice(0, lastBreak).replace(/[\s\-/:,;]+$/, "")}${ellipsis}`;
+    if (measure(snapped) >= maxWidth * 0.72) {
+      return snapped;
+    }
+  }
+
+  const cut = rawPrefix.replace(/[\s\-/:,;]+$/, "");
+  return `${cut || trimmed.slice(0, 1)}${ellipsis}`;
+}
+
+/**
+ * Wraps `text` into at most `maxLines` balanced lines within `maxWidth`, shortening with an
+ * ellipsis only when the full text cannot fit.
+ */
+export function wrapLabelText(
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+  measure: (s: string) => number,
+): { lines: string[]; width: number; truncated: boolean } {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (cleaned === "") return { lines: [], width: 0, truncated: false };
+
+  const fullWidth = measure(cleaned);
+  if (fullWidth <= maxWidth || maxLines <= 1) {
+    if (fullWidth <= maxWidth) {
+      return { lines: [cleaned], width: fullWidth, truncated: false };
+    }
+    const short = truncateLineToWidth(cleaned, maxWidth, measure);
+    return { lines: [short], width: measure(short), truncated: true };
+  }
+
+  // Tokenize on spaces while also allowing clean splits after hyphens or slashes for long slugs
+  const words = cleaned.split(" ");
+  if (maxLines >= 2 && words.length >= 2) {
+    let best2: { lines: [string, string]; width: number; spread: number } | null = null;
+    for (let i = 1; i < words.length; i++) {
+      const l1 = words.slice(0, i).join(" ");
+      const l2 = words.slice(i).join(" ");
+      const w1 = measure(l1);
+      const w2 = measure(l2);
+      const maxW = Math.max(w1, w2);
+      const spread = Math.abs(w1 - w2);
+      if (
+        maxW <= maxWidth &&
+        (!best2 || maxW < best2.width || (maxW === best2.width && spread < best2.spread))
+      ) {
+        best2 = { lines: [l1, l2], width: maxW, spread };
+      }
+    }
+    if (best2) {
+      return { lines: best2.lines, width: best2.width, truncated: false };
+    }
+  }
+
+  if (maxLines === 3 && words.length >= 3 && words.length <= 18) {
+    let best3: { lines: [string, string, string]; width: number; spread: number } | null = null;
+    for (let i = 1; i < words.length - 1; i++) {
+      const l1 = words.slice(0, i).join(" ");
+      const w1 = measure(l1);
+      if (w1 > maxWidth) break;
+      for (let j = i + 1; j < words.length; j++) {
+        const l2 = words.slice(i, j).join(" ");
+        const w2 = measure(l2);
+        if (w2 > maxWidth) break;
+        const l3 = words.slice(j).join(" ");
+        const w3 = measure(l3);
+        if (w3 > maxWidth) continue;
+        const maxW = Math.max(w1, w2, w3);
+        const minW = Math.min(w1, w2, w3);
+        const spread = maxW - minW;
+        if (!best3 || maxW < best3.width || (maxW === best3.width && spread < best3.spread)) {
+          best3 = { lines: [l1, l2, l3], width: maxW, spread };
+        }
+      }
+    }
+    if (best3) {
+      return { lines: best3.lines, width: best3.width, truncated: false };
+    }
+  }
+
+  // Greedy multi-line wrap with hyphen/slash sub-splitting when a single token exceeds maxWidth
+  const tokens: string[] = [];
+  for (const word of words) {
+    if (measure(word) <= maxWidth) {
+      tokens.push(word);
+    } else {
+      const parts = word.split(/(?<=[-/])/);
+      tokens.push(...parts.filter((p) => p !== ""));
+    }
+  }
+
+  const lines: string[] = [];
+  let idx = 0;
+  while (idx < tokens.length && lines.length < maxLines) {
+    const isLastLine = lines.length === maxLines - 1;
+    if (isLastLine) {
+      let rest = "";
+      for (let j = idx; j < tokens.length; j++) {
+        const tok = tokens[j] ?? "";
+        if (rest === "") {
+          rest = tok;
+        } else {
+          const prev = tokens[j - 1] ?? "";
+          rest += prev.endsWith("-") || prev.endsWith("/") ? tok : ` ${tok}`;
+        }
+      }
+      if (measure(rest) <= maxWidth) {
+        lines.push(rest);
+        return {
+          lines,
+          width: Math.max(...lines.map((l) => measure(l))),
+          truncated: false,
+        };
+      }
+      const short = truncateLineToWidth(rest, maxWidth, measure);
+      lines.push(short);
+      return {
+        lines,
+        width: Math.max(...lines.map((l) => measure(l))),
+        truncated: true,
+      };
+    }
+
+    let current = tokens[idx] ?? "";
+    idx += 1;
+    if (measure(current) > maxWidth) {
+      current = truncateLineToWidth(current, maxWidth, measure);
+      lines.push(current);
+      return {
+        lines,
+        width: Math.max(...lines.map((l) => measure(l))),
+        truncated: true,
+      };
+    }
+    while (idx < tokens.length) {
+      const nextTok = tokens[idx] ?? "";
+      const prevTok = tokens[idx - 1] ?? "";
+      const joined =
+        prevTok.endsWith("-") || prevTok.endsWith("/")
+          ? `${current}${nextTok}`
+          : `${current} ${nextTok}`;
+      if (measure(joined) <= maxWidth) {
+        current = joined;
+        idx += 1;
+      } else {
+        break;
+      }
+    }
+    lines.push(current);
+  }
+
+  const width = lines.length > 0 ? Math.max(...lines.map((l) => measure(l))) : 0;
+  return { lines, width, truncated: idx < tokens.length };
+}
+
+function boxIntersectsCircle(
+  box: { left: number; top: number; right: number; bottom: number },
+  cx: number,
+  cy: number,
+  radius: number,
+): boolean {
+  const nearestX = Math.max(box.left, Math.min(cx, box.right));
+  const nearestY = Math.max(box.top, Math.min(cy, box.bottom));
+  const dx = cx - nearestX;
+  const dy = cy - nearestY;
+  return dx * dx + dy * dy < radius * radius;
+}
+
+function boxesIntersect(
+  a: { left: number; top: number; right: number; bottom: number },
+  b: { left: number; top: number; right: number; bottom: number },
+  gapX: number,
+  gapY: number,
+): boolean {
+  return !(
+    a.right + gapX <= b.left ||
+    b.right + gapX <= a.left ||
+    a.bottom + gapY <= b.top ||
+    b.bottom + gapY <= a.top
+  );
+}
+
+/**
+ * Greedy priority-ordered label placement with exact AABB collision avoidance.
+ * Labels default to centered below their node; high-priority labels (`allowOffset: true`)
+ * fall back to above / right / left slots (or radial 8-compass slots when `radialOrigin` is set)
+ * and optional compact variants before skipping so important hub and neighbor labels stay readable
+ * without ever overlapping.
+ */
+export function placeGraphLabels(
+  candidates: readonly LabelCandidate[],
+  options: PlaceLabelsOptions,
+): PlacedLabel[] {
+  const edge = options.edgePadding ?? { left: 8, right: 8, top: 52, bottom: 16 };
+  const gapX = options.gapX ?? 8;
+  const gapY = options.gapY ?? 6;
+  const padX = options.padX ?? 5;
+  const padY = options.padY ?? 2;
+  const nodeObstacleMargin = options.nodeObstacleMargin ?? 4;
+  const ownNodeMargin = options.ownNodeMargin ?? 2;
+
+  const sorted = candidates
+    .slice()
+    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+
+  const placed: PlacedLabel[] = [];
+  const minLeft = edge.left;
+  const maxRight = Math.max(minLeft + 40, options.viewportWidth - edge.right);
+  const minTop = edge.top;
+  const maxBottom = Math.max(minTop + 20, options.viewportHeight - edge.bottom);
+
+  const clampCenterX = (cx: number, halfW: number): number => {
+    const lo = minLeft + halfW;
+    const hi = maxRight - halfW;
+    if (lo > hi) return (minLeft + maxRight) / 2;
+    return Math.max(lo, Math.min(hi, cx));
+  };
+
+  const clampCenterY = (cy: number, halfH: number): number => {
+    const lo = minTop + halfH;
+    const hi = maxBottom - halfH;
+    if (lo > hi) return (minTop + maxBottom) / 2;
+    return Math.max(lo, Math.min(hi, cy));
+  };
+
+  const makeBox = (cx: number, cy: number, halfW: number, halfH: number) => ({
+    left: cx - halfW,
+    top: cy - halfH,
+    right: cx + halfW,
+    bottom: cy + halfH,
+  });
+
+  const fitsViewport = (box: { left: number; top: number; right: number; bottom: number }) =>
+    box.left >= minLeft - 1 &&
+    box.right <= maxRight + 1 &&
+    box.top >= minTop - 1 &&
+    box.bottom <= maxBottom + 1;
+
+  const buildSlots = (
+    c: LabelCandidate,
+    halfW: number,
+    halfH: number,
+  ): Array<{ cx: number; cy: number }> => {
+    const allowOffset = c.allowOffset ?? true;
+    if (!c.radialOrigin) {
+      const nodeGap = c.nodeRadius + halfH + 5;
+      const belowX = clampCenterX(c.x, halfW);
+      const belowY = c.y + nodeGap;
+      const slots: Array<{ cx: number; cy: number }> = [{ cx: belowX, cy: belowY }];
+      if (allowOffset) {
+        const aboveY = c.y - nodeGap;
+        const rightX = c.x + c.nodeRadius + halfW + 6;
+        const leftX = c.x - c.nodeRadius - halfW - 6;
+        slots.push(
+          { cx: belowX, cy: aboveY },
+          { cx: clampCenterX(rightX, halfW), cy: c.y },
+          { cx: clampCenterX(leftX, halfW), cy: c.y },
+        );
+      }
+      return slots;
+    }
+
+    const gap = 4;
+    const vGap = c.nodeRadius + halfH + gap;
+    const hGap = c.nodeRadius + halfW + gap;
+    // True 45-degree corner diagonal: nearest box corner sits at radius (nodeRadius + gap)
+    const diagCorner = (c.nodeRadius + gap) * Math.SQRT1_2;
+    const diagX = halfW + diagCorner;
+    const diagY = halfH + diagCorner;
+    const nudgeX = Math.max(12, halfW * 0.62);
+    const nudgeY = Math.max(8, halfH * 0.62);
+    const vGapFar = vGap + 5;
+
+    const rawSlots: Array<{ cx: number; cy: number; dirX: number; dirY: number; bonus: number }> = [
+      { cx: clampCenterX(c.x, halfW), cy: c.y + vGap, dirX: 0, dirY: 1, bonus: 0.16 },
+      { cx: clampCenterX(c.x, halfW), cy: c.y - vGap, dirX: 0, dirY: -1, bonus: 0.16 },
+      { cx: clampCenterX(c.x + hGap, halfW), cy: c.y, dirX: 1, dirY: 0, bonus: 0.1 },
+      { cx: clampCenterX(c.x - hGap, halfW), cy: c.y, dirX: -1, dirY: 0, bonus: 0.1 },
+      // 45-degree corner diagonal slots that clear the node circle cleanly
+      {
+        cx: clampCenterX(c.x + diagX, halfW),
+        cy: c.y + diagY,
+        dirX: Math.SQRT1_2,
+        dirY: Math.SQRT1_2,
+        bonus: 0.06,
+      },
+      {
+        cx: clampCenterX(c.x - diagX, halfW),
+        cy: c.y + diagY,
+        dirX: -Math.SQRT1_2,
+        dirY: Math.SQRT1_2,
+        bonus: 0.06,
+      },
+      {
+        cx: clampCenterX(c.x + diagX, halfW),
+        cy: c.y - diagY,
+        dirX: Math.SQRT1_2,
+        dirY: -Math.SQRT1_2,
+        bonus: 0.06,
+      },
+      {
+        cx: clampCenterX(c.x - diagX, halfW),
+        cy: c.y - diagY,
+        dirX: -Math.SQRT1_2,
+        dirY: -Math.SQRT1_2,
+        bonus: 0.06,
+      },
+      // Shifted N/S and E/W slots tuck labels into tight gaps between ring-1 and ring-2
+      {
+        cx: clampCenterX(c.x + nudgeX, halfW),
+        cy: c.y + vGap,
+        dirX: 0.42,
+        dirY: 0.91,
+        bonus: -0.06,
+      },
+      {
+        cx: clampCenterX(c.x - nudgeX, halfW),
+        cy: c.y + vGap,
+        dirX: -0.42,
+        dirY: 0.91,
+        bonus: -0.06,
+      },
+      {
+        cx: clampCenterX(c.x + nudgeX, halfW),
+        cy: c.y - vGap,
+        dirX: 0.42,
+        dirY: -0.91,
+        bonus: -0.06,
+      },
+      {
+        cx: clampCenterX(c.x - nudgeX, halfW),
+        cy: c.y - vGap,
+        dirX: -0.42,
+        dirY: -0.91,
+        bonus: -0.06,
+      },
+      {
+        cx: clampCenterX(c.x + hGap, halfW),
+        cy: c.y + nudgeY,
+        dirX: 0.91,
+        dirY: 0.42,
+        bonus: -0.1,
+      },
+      {
+        cx: clampCenterX(c.x + hGap, halfW),
+        cy: c.y - nudgeY,
+        dirX: 0.91,
+        dirY: -0.42,
+        bonus: -0.1,
+      },
+      {
+        cx: clampCenterX(c.x - hGap, halfW),
+        cy: c.y + nudgeY,
+        dirX: -0.91,
+        dirY: 0.42,
+        bonus: -0.1,
+      },
+      {
+        cx: clampCenterX(c.x - hGap, halfW),
+        cy: c.y - nudgeY,
+        dirX: -0.91,
+        dirY: -0.42,
+        bonus: -0.1,
+      },
+      // Slightly further N/S slots when an adjacent label barely grazes the closer corner
+      { cx: clampCenterX(c.x, halfW), cy: c.y + vGapFar, dirX: 0, dirY: 1, bonus: -0.26 },
+      { cx: clampCenterX(c.x, halfW), cy: c.y - vGapFar, dirX: 0, dirY: -1, bonus: -0.26 },
+      {
+        cx: clampCenterX(c.x + nudgeX, halfW),
+        cy: c.y + vGapFar,
+        dirX: 0.42,
+        dirY: 0.91,
+        bonus: -0.32,
+      },
+      {
+        cx: clampCenterX(c.x - nudgeX, halfW),
+        cy: c.y + vGapFar,
+        dirX: -0.42,
+        dirY: 0.91,
+        bonus: -0.32,
+      },
+      {
+        cx: clampCenterX(c.x + nudgeX, halfW),
+        cy: c.y - vGapFar,
+        dirX: 0.42,
+        dirY: -0.91,
+        bonus: -0.32,
+      },
+      {
+        cx: clampCenterX(c.x - nudgeX, halfW),
+        cy: c.y - vGapFar,
+        dirX: -0.42,
+        dirY: -0.91,
+        bonus: -0.32,
+      },
+    ];
+
+    const dx = c.x - c.radialOrigin.x;
+    const dy = c.y - c.radialOrigin.y;
+    const dist = Math.hypot(dx, dy);
+    const ordered =
+      dist < 10
+        ? rawSlots
+        : (() => {
+            const ux = dx / dist;
+            const uy = dy / dist;
+            return rawSlots.slice().sort((a, b) => {
+              const scoreA = a.dirX * ux + a.dirY * uy + a.bonus;
+              const scoreB = b.dirX * ux + b.dirY * uy + b.bonus;
+              return scoreB - scoreA;
+            });
+          })();
+
+    const deduped: Array<{ cx: number; cy: number }> = [];
+    for (const slot of ordered) {
+      if (
+        !deduped.some((prev) => Math.abs(prev.cx - slot.cx) < 1 && Math.abs(prev.cy - slot.cy) < 1)
+      ) {
+        deduped.push({ cx: slot.cx, cy: slot.cy });
+      }
+    }
+    return deduped;
+  };
+
+  const obstacles = options.nodeObstacles ?? [];
+
+  for (const c of sorted) {
+    if (c.label.trim() === "") continue;
+    // Skip nodes well outside the visible viewport
+    if (
+      c.x < -c.textWidth ||
+      c.x > options.viewportWidth + c.textWidth ||
+      c.y < -40 ||
+      c.y > options.viewportHeight + 40
+    ) {
+      continue;
+    }
+
+    const variants: readonly LabelVariant[] =
+      c.variants && c.variants.length > 0
+        ? c.variants
+        : [
+            {
+              label: c.label,
+              lines: c.lines ?? [c.label],
+              textWidth: c.textWidth,
+              textHeight: c.textHeight,
+              truncated: false,
+            },
+          ];
+
+    let chosen: {
+      cx: number;
+      cy: number;
+      box: PlacedLabel["box"];
+      variant: LabelVariant;
+    } | null = null;
+
+    for (const variant of variants) {
+      const halfW = variant.textWidth / 2 + padX;
+      const halfH = variant.textHeight / 2 + padY;
+      const slots = buildSlots(c, halfW, halfH);
+
+      for (const slot of slots) {
+        const box = makeBox(slot.cx, slot.cy, halfW, halfH);
+        if (!c.force && !fitsViewport(box)) continue;
+        // Guard against viewport clamping pushing a right/left label back over its own node circle
+        if (boxIntersectsCircle(box, c.x, c.y, c.nodeRadius + ownNodeMargin)) continue;
+        let hit = false;
+        for (const other of placed) {
+          if (boxesIntersect(box, other.box, gapX, gapY)) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit && obstacles.length > 0) {
+          for (const obs of obstacles) {
+            if (obs.id === c.id) continue;
+            if (boxIntersectsCircle(box, obs.x, obs.y, obs.radius + nodeObstacleMargin)) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (!hit) {
+          chosen = { cx: slot.cx, cy: slot.cy, box, variant };
+          break;
+        }
+      }
+      if (chosen) break;
+    }
+
+    if (!chosen && c.force) {
+      const primary = variants[0];
+      if (primary) {
+        const halfW = primary.textWidth / 2 + padX;
+        const halfH = primary.textHeight / 2 + padY;
+        const gap = c.radialOrigin ? 4 : 5;
+        const preferAbove = c.y > (minTop + maxBottom) / 2;
+        const primaryY = preferAbove
+          ? c.y - c.nodeRadius - halfH - gap
+          : c.y + c.nodeRadius + halfH + gap;
+        const altY = preferAbove
+          ? c.y + c.nodeRadius + halfH + gap
+          : c.y - c.nodeRadius - halfH - gap;
+        const forcedX = clampCenterX(c.x, halfW);
+        const tryPrimary = makeBox(forcedX, primaryY, halfW, halfH);
+        const tryAlt = makeBox(forcedX, altY, halfW, halfH);
+        if (fitsViewport(tryPrimary)) {
+          chosen = { cx: forcedX, cy: primaryY, box: tryPrimary, variant: primary };
+        } else if (fitsViewport(tryAlt)) {
+          chosen = { cx: forcedX, cy: altY, box: tryAlt, variant: primary };
+        } else {
+          const clampedY = clampCenterY(primaryY, halfH);
+          chosen = {
+            cx: forcedX,
+            cy: clampedY,
+            box: makeBox(forcedX, clampedY, halfW, halfH),
+            variant: primary,
+          };
+        }
+      }
+    }
+
+    if (chosen) {
+      placed.push({
+        id: c.id,
+        label: chosen.variant.label,
+        ...(chosen.variant.lines.length > 0 ? { lines: chosen.variant.lines } : {}),
+        ...(chosen.variant.truncated ? { truncated: true } : {}),
+        textX: chosen.cx,
+        textY: chosen.cy,
+        box: chosen.box,
+        emphasized: Boolean(c.emphasized),
+        muted: Boolean(c.muted),
+        force: Boolean(c.force),
+        opacity: c.opacity ?? 1,
+      });
+    }
+  }
+
+  return placed;
 }
 
 export interface SigmaEdgeAttributes {
@@ -25,6 +692,7 @@ export interface SigmaEdgeAttributes {
   weight: number;
   kind?: string;
   label?: string;
+  crossFolder?: boolean;
 }
 
 export const FOLDER_PALETTE: readonly string[] = [
@@ -163,11 +831,11 @@ export function computeNodeSize(
       : options.totalNodes !== undefined && options.totalNodes > 300
         ? 0.8
         : 1;
-  const base = (3.5 + s * 8.5 + Math.min(4, Math.log2(1 + safeDegree) * 1.1)) * densityScale;
+  const base = (3.6 + s * 7.8 + Math.min(5.5, Math.log2(1 + safeDegree) * 1.45)) * densityScale;
   if (options.isCenter) {
     return Math.min(18, Math.max(10, base * 1.25));
   }
-  return Math.min(15, Math.max(2.6, base));
+  return Math.min(15.5, Math.max(2.6, base));
 }
 
 /** Edge stroke thickness (in screen pixels at zoom 1) driven directly by link weight (0..1). */
@@ -185,13 +853,24 @@ const LOCAL_RING1_RADIUS = 100;
 const LOCAL_RING2_RADIUS = 210;
 const LOCAL_OUTER_RADIUS = 280;
 
+export interface BuildLocalOptions {
+  /** Label nodes by concept id (e.g. "company/pricing") or title (default "title"). */
+  labelMode?: "title" | "id";
+  /** Compact sidebar sizing and ring spacing tuned for the Concept page mini graph card. */
+  compact?: boolean;
+  /** Dark theme flag for center-node contrast in compact mode. */
+  isDark?: boolean;
+}
+
 /**
  * Builds a radial 1-to-2-hop Graphology graph centered on `centerId` for the Concept side panel.
  */
 export function buildLocalGraph(
   data: GraphOutput,
   centerId: string,
+  options: BuildLocalOptions = {},
 ): Graph<SigmaNodeAttributes, SigmaEdgeAttributes> {
+  const compact = Boolean(options.compact);
   const graph = new Graph<SigmaNodeAttributes, SigmaEdgeAttributes>({
     type: "directed",
     multi: false,
@@ -254,20 +933,27 @@ export function buildLocalGraph(
     .filter((n) => n.id !== centerId && !dist.has(n.id))
     .sort((a, b) => a.folder.localeCompare(b.folder) || a.id.localeCompare(b.id));
 
+  const hasRing2 = ring2Connected.length > 0 || disconnected.length > 0;
+  const ring1Radius = compact ? (hasRing2 ? 120 : 104) : LOCAL_RING1_RADIUS;
+  const ring2Radius = compact ? 232 : LOCAL_RING2_RADIUS;
+  const outerRadius = compact ? 296 : LOCAL_OUTER_RADIUS;
+  // Slightly taller radial aspect ratio in compact mode uses portrait card space for vertical label separation
+  const yScale = compact ? (hasRing2 ? 1.42 : 1.06) : 1;
+
   const angles = new Map<string, number>();
   const positions = new Map<string, { x: number; y: number }>();
   if (nodeMap.has(centerId)) {
     positions.set(centerId, { x: 0, y: 0 });
   }
 
-  // Slight angular offset avoids horizontal colinearity with right-aligned labels
+  // Slight angular offset avoids horizontal colinearity with side labels
   const startAngle = ring1.length === 2 ? -Math.PI / 5 : -Math.PI / 6;
   ring1.forEach((node, idx) => {
     const angle = startAngle + (2 * Math.PI * idx) / Math.max(1, ring1.length);
     angles.set(node.id, angle);
     positions.set(node.id, {
-      x: Math.cos(angle) * LOCAL_RING1_RADIUS,
-      y: Math.sin(angle) * LOCAL_RING1_RADIUS,
+      x: Math.cos(angle) * ring1Radius,
+      y: Math.sin(angle) * ring1Radius * yScale,
     });
   });
 
@@ -288,6 +974,7 @@ export function buildLocalGraph(
   }
 
   const sectorWidth = (2 * Math.PI) / Math.max(1, ring1.length);
+  const ring2Angles: Array<{ id: string; angle: number }> = [];
   for (const [pId, group] of byParent) {
     const baseAngle = angles.get(pId) ?? 0;
     const maxSpread = ring1.length <= 1 ? Math.PI * 1.4 : sectorWidth * 0.78;
@@ -295,11 +982,55 @@ export function buildLocalGraph(
     group.forEach((node, idx) => {
       const offset = group.length === 1 ? 0 : (idx / (group.length - 1) - 0.5) * spread;
       const angle = baseAngle + offset;
-      positions.set(node.id, {
-        x: Math.cos(angle) * LOCAL_RING2_RADIUS,
-        y: Math.sin(angle) * LOCAL_RING2_RADIUS,
+      ring2Angles.push({ id: node.id, angle });
+    });
+  }
+
+  // In compact mode, relax ring-2 angles around the circle so crowded sectors never overlap circles
+  if (compact && ring2Angles.length > 1) {
+    const TWO_PI = Math.PI * 2;
+    const norm = ring2Angles
+      .map((item) => ({
+        id: item.id,
+        angle: ((item.angle % TWO_PI) + TWO_PI) % TWO_PI,
+      }))
+      .sort((a, b) => a.angle - b.angle || a.id.localeCompare(b.id));
+
+    const minGap = Math.min(0.58, (TWO_PI * 0.92) / norm.length);
+    for (let iter = 0; iter < 14; iter++) {
+      let moved = false;
+      for (let i = 0; i < norm.length; i++) {
+        const cur = norm[i];
+        const next = norm[(i + 1) % norm.length];
+        if (!cur || !next) continue;
+        // Keep angles unwrapped on R so circular pushes never flip ordering across 0/2π
+        const rawDiff =
+          i === norm.length - 1 ? next.angle + TWO_PI - cur.angle : next.angle - cur.angle;
+        if (rawDiff < minGap) {
+          const push = (minGap - rawDiff) * 0.5;
+          cur.angle -= push;
+          next.angle += push;
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+
+    const stagger = norm.length >= 12;
+    norm.forEach((item, idx) => {
+      const r = stagger ? ring2Radius * (idx % 2 === 0 ? 0.93 : 1.13) : ring2Radius;
+      positions.set(item.id, {
+        x: Math.cos(item.angle) * r,
+        y: Math.sin(item.angle) * r * yScale,
       });
     });
+  } else {
+    for (const item of ring2Angles) {
+      positions.set(item.id, {
+        x: Math.cos(item.angle) * ring2Radius,
+        y: Math.sin(item.angle) * ring2Radius * yScale,
+      });
+    }
   }
 
   // Spread any disconnected nodes on a distinct outer ring so they never overlap
@@ -308,33 +1039,71 @@ export function buildLocalGraph(
       (2 * Math.PI * idx) / Math.max(1, disconnected.length) +
       Math.PI / Math.max(2, disconnected.length);
     positions.set(node.id, {
-      x: Math.cos(angle) * LOCAL_OUTER_RADIUS,
-      y: Math.sin(angle) * LOCAL_OUTER_RADIUS,
+      x: Math.cos(angle) * outerRadius,
+      y: Math.sin(angle) * outerRadius * yScale,
     });
   });
 
+  // In compact 2-hop mode, gently adapt vertical aspect ratio so asymmetric graphs fill the portrait panel
+  if (compact && hasRing2 && positions.size >= 4) {
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const pos of positions.values()) {
+      if (pos.x < minX) minX = pos.x;
+      if (pos.x > maxX) maxX = pos.x;
+      if (pos.y < minY) minY = pos.y;
+      if (pos.y > maxY) maxY = pos.y;
+    }
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    if (spanX > 40 && spanY > 40) {
+      const targetAspect = 1.26;
+      const currentAspect = spanY / spanX;
+      const extraY = Math.max(0.88, Math.min(1.24, targetAspect / currentAspect));
+      if (Math.abs(extraY - 1) > 0.02) {
+        for (const [id, pos] of positions) {
+          positions.set(id, { x: pos.x, y: pos.y * extraY });
+        }
+      }
+    }
+  }
+
   for (const node of data.nodes) {
     const isCenter = node.id === centerId;
+    const hop = dist.get(node.id);
     const rawPos = positions.get(node.id);
     const x =
       rawPos && Number.isFinite(rawPos.x)
         ? rawPos.x
-        : (hashUnit(node.id, "lx") - 0.5) * LOCAL_RING2_RADIUS;
+        : (hashUnit(node.id, "lx") - 0.5) * ring2Radius;
     const y =
       rawPos && Number.isFinite(rawPos.y)
         ? rawPos.y
-        : (hashUnit(node.id, "ly") - 0.5) * LOCAL_RING2_RADIUS;
+        : (hashUnit(node.id, "ly") - 0.5) * ring2Radius * yScale;
+    const baseSize = computeNodeSize(node.salience, node.degree, {
+      isCenter,
+      totalNodes: data.nodes.length,
+    });
+    const size = compact
+      ? isCenter
+        ? Math.min(10, Math.max(7.6, baseSize * 0.6))
+        : hop === 1
+          ? Math.min(7.2, Math.max(4.8, baseSize * 0.54))
+          : Math.min(6.0, Math.max(4.2, baseSize * 0.46))
+      : baseSize;
+    const centerColor = compact && options.isDark ? "#6366f1" : "#1e1b4b";
     graph.addNode(node.id, {
-      label: nodeLabel(node),
+      label: options.labelMode === "id" ? node.id : nodeLabel(node),
+      ...(node.title ? { title: node.title } : {}),
+      showLabel: true,
       x,
       y,
-      size: computeNodeSize(node.salience, node.degree, {
-        isCenter,
-        totalNodes: data.nodes.length,
-      }),
-      color: isCenter ? "#1e1b4b" : (folderColors.get(node.folder) ?? folderColor(node.folder)),
+      size,
+      color: isCenter ? centerColor : (folderColors.get(node.folder) ?? folderColor(node.folder)),
       shape: node.orphan ? "orphan" : "circle",
-      zIndex: isCenter ? 10 : 1,
+      zIndex: isCenter ? 10 : hop === 1 ? 4 : 1,
       conceptId: node.id,
       folder: node.folder,
       conceptType: node.type,
@@ -343,14 +1112,16 @@ export function buildLocalGraph(
       degree: node.degree,
       orphan: node.orphan,
       isCenter,
+      ...(hop !== undefined ? { hop } : {}),
     });
   }
 
   for (const edge of data.edges) {
     if (!graph.hasNode(edge.source) || !graph.hasNode(edge.target)) continue;
     if (graph.hasEdge(edge.source, edge.target)) continue;
+    const rawEdgeSize = computeEdgeSize(edge.weight, data.nodes.length);
     const attrs: SigmaEdgeAttributes = {
-      size: computeEdgeSize(edge.weight, data.nodes.length),
+      size: compact ? Math.max(0.7, rawEdgeSize * 0.62) : rawEdgeSize,
       color: "#cbd5e1",
       weight: edge.weight,
     };
@@ -362,8 +1133,15 @@ export function buildLocalGraph(
   return graph;
 }
 
+export type GraphSizeMetric = "salience" | "reads" | "degree";
+
 export interface BuildExploreOptions {
   hideOrphans?: boolean;
+  hideDrafts?: boolean;
+  hideTasks?: boolean;
+  sizeBy?: GraphSizeMetric;
+  /** Maximum number of top nodes to label by default (default 12). */
+  maxLabels?: number;
   /** Full folder list across the desk/timeline so cluster positions stay stable during as_of replay. */
   stableFolders?: readonly string[];
 }
@@ -436,9 +1214,25 @@ export function buildExploreGraph(
     multi: false,
   });
 
-  const nodes = (options.hideOrphans ? data.nodes.filter((n) => !n.orphan) : data.nodes)
+  const nodes = data.nodes
+    .filter((n) => {
+      if (options.hideOrphans && n.orphan) return false;
+      if (options.hideDrafts && n.status === "draft") return false;
+      if (options.hideTasks && (n.folder === "tasks" || n.id.startsWith("tasks/"))) return false;
+      return true;
+    })
     .slice()
     .sort((a, b) => a.id.localeCompare(b.id));
+
+  const sizeBy = options.sizeBy ?? "salience";
+  let maxReads = 1;
+  let maxDegree = 1;
+  if (sizeBy === "reads" || sizeBy === "degree") {
+    for (const n of nodes) {
+      if (n.reads > maxReads) maxReads = n.reads;
+      if (n.degree > maxDegree) maxDegree = n.degree;
+    }
+  }
 
   const folderList = [
     ...new Set(
@@ -454,88 +1248,438 @@ export function buildExploreGraph(
     ...nodes.map((node) => node.folder),
   ]);
 
-  // Cluster spread scales smoothly with average nodes per folder
+  const metricValue = (n: GraphNode): number => {
+    if (sizeBy === "reads") return n.reads;
+    if (sizeBy === "degree") return n.degree;
+    return n.salience;
+  };
+  const compareImportance = (a: GraphNode, b: GraphNode): number =>
+    metricValue(b) - metricValue(a) ||
+    Number(a.orphan) - Number(b.orphan) ||
+    b.degree - a.degree ||
+    b.reads - a.reads ||
+    b.salience - a.salience ||
+    a.id.localeCompare(b.id);
+
+  // Pick the most important node in each top-level folder as its cluster hub
+  const nodesByFolder = new Map<string, GraphNode[]>();
+  for (const node of nodes) {
+    let list = nodesByFolder.get(node.folder);
+    if (!list) {
+      list = [];
+      nodesByFolder.set(node.folder, list);
+    }
+    list.push(node);
+  }
+  const hubByFolder = new Map<string, string>();
+  const hubNodes: GraphNode[] = [];
+  for (const [folder, folderNodes] of nodesByFolder) {
+    folderNodes.sort(compareImportance);
+    const hub = folderNodes[0];
+    if (hub) {
+      hubByFolder.set(folder, hub.id);
+      hubNodes.push(hub);
+    }
+  }
+  hubNodes.sort(compareImportance);
+
+  // Label each cluster hub by default; when maxLabels is explicitly supplied (e.g. single-folder view),
+  // fill remaining slots by importance up to maxLabels.
+  const hubCap = options.maxLabels ?? 24;
+  const labeledIds = new Set<string>(hubNodes.slice(0, hubCap).map((n) => n.id));
+  if (options.maxLabels !== undefined && labeledIds.size < options.maxLabels) {
+    for (const node of nodes.slice().sort(compareImportance)) {
+      if (labeledIds.size >= options.maxLabels) break;
+      labeledIds.add(node.id);
+    }
+  }
+
   const folderCount = Math.max(1, folderList.length);
   const avgPerFolder = Math.max(1, data.total_nodes / folderCount);
-  const clusterSpread = 32 + Math.sqrt(avgPerFolder) * 4.8;
+  const runClusterForce = nodes.length <= 400 && data.total_nodes <= 400;
 
-  // Assign each folder a stable cluster center on a ring wide enough that clusters stay distinct
-  const baseRingRadius = 120 + Math.sqrt(Math.max(10, data.total_nodes)) * 3.8;
-  const minChordRing =
-    folderCount <= 1 ? 0 : (clusterSpread * 1.35) / Math.sin(Math.PI / folderCount);
-  const ringRadius = folderCount === 1 ? 0 : Math.max(baseRingRadius, minChordRing);
+  // When a desk has >= 5 folders including a central "company" folder, place "company" at the
+  // hub (0, 0) and distribute the remaining folders on an outer circle; deterministic across replay.
+  const centerFolder = folderCount >= 5 && folderList.includes("company") ? "company" : null;
+  const outerFolders = centerFolder ? folderList.filter((f) => f !== centerFolder) : folderList;
+  const outerCount = outerFolders.length;
+
+  const clusterSpread = runClusterForce
+    ? 44 + Math.sqrt(avgPerFolder) * 10
+    : 44 + Math.sqrt(avgPerFolder) * 7.5;
+  const baseRingRadius = runClusterForce
+    ? Math.max(245, Math.min(340, 210 + outerCount * 14))
+    : 220 + Math.sqrt(Math.max(10, data.total_nodes)) * 6.5;
+  const minChordRing = outerCount <= 1 ? 0 : (clusterSpread * 2.4) / Math.sin(Math.PI / outerCount);
+  const centerClearance = centerFolder ? clusterSpread * 2.65 : 0;
+  const ringRadius = outerCount === 0 ? 0 : Math.max(baseRingRadius, minChordRing, centerClearance);
 
   const clusterCenters = new Map<string, { x: number; y: number }>();
-  folderList.forEach((folder, idx) => {
-    const angle = (2 * Math.PI * idx) / folderCount - Math.PI / 2;
+  if (centerFolder !== null) {
+    clusterCenters.set(centerFolder, { x: 0, y: 0 });
+  }
+  outerFolders.forEach((folder, idx) => {
+    // Rotate by half a sector when outerCount is divisible by 4 so no outer cluster sits on the
+    // exact horizontal midline of the center hub (prevents horizontal label collisions across midline).
+    const halfStep = outerCount >= 4 && outerCount % 4 === 0 ? Math.PI / outerCount : 0;
+    const angle = (2 * Math.PI * idx) / Math.max(1, outerCount) - Math.PI / 2 + halfStep;
     clusterCenters.set(folder, {
-      x: Math.cos(angle) * ringRadius,
-      y: Math.sin(angle) * ringRadius,
+      x: Math.cos(angle) * ringRadius * 0.94,
+      y: Math.sin(angle) * ringRadius * 1.04,
     });
   });
 
-  // Spatial grid guarantees distinct, non-overlapping positions while preserving O(N) speed
-  const minGap = Math.max(6, Math.min(28, (clusterSpread * 1.25) / Math.sqrt(avgPerFolder)));
-  const sizeMultiplier = nodes.length > 500 ? 0.9 : 1.4;
-  const grid = new SpatialGrid(Math.max(minGap, 32));
-
-  for (const node of nodes) {
-    let center = clusterCenters.get(node.folder);
+  const getClusterCenter = (folder: string): { x: number; y: number } => {
+    let center = clusterCenters.get(folder);
     if (!center) {
-      const fallbackAngle = hashUnit(node.folder, "fa") * Math.PI * 2;
+      const fallbackAngle = hashUnit(folder, "fa") * Math.PI * 2;
       center = {
         x: Math.cos(fallbackAngle) * ringRadius,
         y: Math.sin(fallbackAngle) * ringRadius,
       };
-      clusterCenters.set(node.folder, center);
+      clusterCenters.set(folder, center);
     }
+    return center;
+  };
 
-    const size = computeNodeSize(node.salience, node.degree, { totalNodes: nodes.length });
+  const nodeSizeOf = (node: GraphNode): number => {
+    const metricSalience =
+      sizeBy === "reads"
+        ? Math.log1p(Math.max(0, node.reads)) / Math.log1p(maxReads)
+        : sizeBy === "degree"
+          ? Math.log1p(Math.max(0, node.degree)) / Math.log1p(maxDegree)
+          : node.salience;
+    const base = computeNodeSize(metricSalience, sizeBy === "salience" ? node.degree : 0, {
+      totalNodes: nodes.length,
+    });
+    if (!runClusterForce) return base;
+    if (node.orphan) return Math.max(4.0, Math.min(5.2, base * 0.56));
+    if (hubByFolder.get(node.folder) === node.id) return Math.max(8.5, Math.min(12.5, base * 0.92));
+    return Math.max(4.8, Math.min(8.0, base * 0.68));
+  };
 
-    // Golden-angle jitter inside cluster; high-degree/high-salience nodes sit closer to center,
-    // orphans sit near the outer rim of their folder cluster.
-    const angle = hashUnit(node.id, "ang") * Math.PI * 2;
-    const rawR = Math.sqrt(hashUnit(node.id, "rad"));
-    const radialFactor = node.orphan
-      ? 0.72 + rawR * 0.42
-      : Math.max(
-          0.16,
-          (rawR * (1 - clamp01(node.salience) * 0.25)) / (1 + Math.log1p(node.degree) * 0.18),
-        );
-    const r = radialFactor * clusterSpread;
+  const positions = new Map<string, { x: number; y: number; size: number }>();
 
-    const seedX = center.x + Math.cos(angle) * r;
-    const seedY = center.y + Math.sin(angle) * r;
+  if (runClusterForce) {
+    // Deterministic seeded positions per folder cluster, followed by cluster-gravity force layout
+    const simNodes: Array<{
+      id: string;
+      folder: string;
+      isHub: boolean;
+      orphan: boolean;
+      size: number;
+      cx: number;
+      cy: number;
+      x: number;
+      y: number;
+      vx: number;
+      vy: number;
+      orphanRadius: number;
+      maxClusterR: number;
+    }> = [];
+    const indexById = new Map<string, number>();
 
-    let x = seedX;
-    let y = seedY;
-    if (grid.collides(x, y, size, minGap, sizeMultiplier)) {
-      const baseTheta = hashUnit(node.id, "sep") * Math.PI * 2;
-      const stepRadius = Math.max(minGap * 0.65, size * 1.4);
-      for (let attempt = 1; attempt <= 64; attempt++) {
-        const theta = baseTheta + attempt * GOLDEN_ANGLE_RAD;
-        const dist = stepRadius * Math.sqrt(attempt);
-        const cx = seedX + Math.cos(theta) * dist;
-        const cy = seedY + Math.sin(theta) * dist;
-        if (!grid.collides(cx, cy, size, minGap, sizeMultiplier)) {
-          x = cx;
-          y = cy;
-          break;
+    for (const [folder, folderNodes] of [...nodesByFolder.entries()].sort((a, b) =>
+      a[0].localeCompare(b[0]),
+    )) {
+      const center = getClusterCenter(folder);
+      const hubId = hubByFolder.get(folder);
+      const connectedNonHub = folderNodes.filter((n) => n.id !== hubId && !n.orphan);
+      const orphanList = folderNodes.filter((n) => n.id !== hubId && n.orphan);
+      const innerR = Math.max(38, 28 + Math.sqrt(Math.max(1, connectedNonHub.length)) * 11);
+      const orphanR = innerR + 30 + Math.sqrt(Math.max(1, orphanList.length)) * 8;
+      const maxClusterR = Math.max(70, Math.min(126, 42 + Math.sqrt(folderNodes.length) * 19));
+
+      for (const node of folderNodes) {
+        const isHub = node.id === hubId;
+        const size = nodeSizeOf(node);
+        let x = center.x;
+        let y = center.y;
+        if (!isHub && !node.orphan) {
+          const k = connectedNonHub.indexOf(node);
+          const count = connectedNonHub.length;
+          // Fan connected satellites symmetrically across the upper arc (+y is up in Sigma)
+          // so the area directly below each cluster hub stays naturally open for its label.
+          const span = Math.min(Math.PI * 1.4, Math.max(0, count - 1) * 0.65);
+          const ang = count <= 1 ? Math.PI / 2 : Math.PI / 2 + (k / (count - 1) - 0.5) * span;
+          x = center.x + Math.cos(ang) * innerR;
+          y = center.y + Math.sin(ang) * innerR;
+        } else if (!isHub && node.orphan) {
+          const k = orphanList.indexOf(node);
+          const count = orphanList.length;
+          const ang =
+            -Math.PI / 2 + Math.PI / Math.max(2, count) + (2 * Math.PI * k) / Math.max(1, count);
+          x = center.x + Math.cos(ang) * orphanR;
+          y = center.y + Math.sin(ang) * orphanR;
         }
-        x = cx;
-        y = cy;
+        indexById.set(node.id, simNodes.length);
+        simNodes.push({
+          id: node.id,
+          folder,
+          isHub,
+          orphan: node.orphan,
+          size,
+          cx: center.x,
+          cy: center.y,
+          x,
+          y,
+          vx: 0,
+          vy: 0,
+          orphanRadius: orphanR,
+          maxClusterR,
+        });
       }
     }
-    grid.insert({ x, y, size });
 
+    const simEdges: Array<{ a: number; b: number; weight: number; sameFolder: boolean }> = [];
+    const seenEdgePairs = new Set<string>();
+    for (const edge of data.edges) {
+      const a = indexById.get(edge.source);
+      const b = indexById.get(edge.target);
+      if (a === undefined || b === undefined || a === b) continue;
+      const key = a < b ? `${a}:${b}` : `${b}:${a}`;
+      if (seenEdgePairs.has(key)) continue;
+      seenEdgePairs.add(key);
+      const na = simNodes[a];
+      const nb = simNodes[b];
+      if (!na || !nb) continue;
+      simEdges.push({
+        a,
+        b,
+        weight: clamp01(edge.weight),
+        sameFolder: na.folder === nb.folder,
+      });
+    }
+
+    const hubIndexByFolder = new Map<string, number>();
+    simNodes.forEach((sn, idx) => {
+      if (sn.isHub) hubIndexByFolder.set(sn.folder, idx);
+    });
+
+    const ITERATIONS = 90;
+    for (let iter = 0; iter < ITERATIONS; iter++) {
+      const cooling = 1 - (iter / ITERATIONS) * 0.65;
+
+      // 1. Cluster gravity (strong anchor for hubs; tight orbit for cluster members)
+      for (const n of simNodes) {
+        if (n.isHub) {
+          n.vx += (n.cx - n.x) * 0.3;
+          n.vy += (n.cy - n.y) * 0.3;
+        } else if (n.orphan) {
+          const dx = n.x - n.cx;
+          const dy = n.y - n.cy;
+          const d = Math.hypot(dx, dy) || 1;
+          const target = n.orphanRadius;
+          const pull = (target - d) * 0.065;
+          n.vx += (dx / d) * pull;
+          n.vy += (dy / d) * pull;
+        } else {
+          const hubIdx = hubIndexByFolder.get(n.folder);
+          const hub = hubIdx !== undefined ? simNodes[hubIdx] : undefined;
+          const tx = hub ? hub.x : n.cx;
+          const ty = hub ? hub.y : n.cy;
+          n.vx += (tx - n.x) * 0.095;
+          n.vy += (ty - n.y) * 0.095;
+        }
+      }
+
+      // 2. Edge springs: strong intra-folder attraction, gentle cross-folder pull
+      for (const e of simEdges) {
+        const a = simNodes[e.a];
+        const b = simNodes[e.b];
+        if (!a || !b) continue;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy) || 0.01;
+        if (e.sameFolder) {
+          const rest = (a.size + b.size) * 2.1 + 18;
+          const f = (dist - rest) * 0.085 * (0.65 + e.weight * 0.35);
+          const fx = (dx / dist) * f;
+          const fy = (dy / dist) * f;
+          a.vx += fx * (a.isHub ? 0.25 : 1);
+          a.vy += fy * (a.isHub ? 0.25 : 1);
+          b.vx -= fx * (b.isHub ? 0.25 : 1);
+          b.vy -= fy * (b.isHub ? 0.25 : 1);
+        } else {
+          const f = 0.008 * (0.5 + e.weight * 0.5);
+          const fx = dx * f;
+          const fy = dy * f;
+          a.vx += fx * (a.isHub ? 0.15 : 1);
+          a.vy += fy * (a.isHub ? 0.15 : 1);
+          b.vx -= fx * (b.isHub ? 0.15 : 1);
+          b.vy -= fy * (b.isHub ? 0.15 : 1);
+        }
+      }
+
+      // 3. Pairwise repulsion: keep intra-cluster nodes clear and inter-cluster islands distinct
+      for (let i = 0; i < simNodes.length; i++) {
+        const a = simNodes[i];
+        if (!a) continue;
+        for (let j = i + 1; j < simNodes.length; j++) {
+          const b = simNodes[j];
+          if (!b) continue;
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let dist = Math.hypot(dx, dy);
+          if (dist < 0.01) {
+            const ang = ((i * 31 + j * 17) % 360) * (Math.PI / 180);
+            dx = Math.cos(ang) * 0.5;
+            dy = Math.sin(ang) * 0.5;
+            dist = 0.5;
+          }
+          const sameFolder = a.folder === b.folder;
+          const minDist = sameFolder ? (a.size + b.size) * 2.2 + 22 : (a.size + b.size) * 2.5 + 40;
+          if (dist < minDist) {
+            const push = (minDist - dist) * (sameFolder ? 0.34 : 0.42);
+            const fx = (dx / dist) * push;
+            const fy = (dy / dist) * push;
+            a.vx -= fx * (a.isHub ? 0.25 : 0.55);
+            a.vy -= fy * (a.isHub ? 0.25 : 0.55);
+            b.vx += fx * (b.isHub ? 0.25 : 0.55);
+            b.vy += fy * (b.isHub ? 0.25 : 0.55);
+          } else if (sameFolder && dist < minDist * 1.75) {
+            const rep = ((minDist * minDist) / (dist * dist)) * 0.45;
+            const fx = (dx / dist) * rep;
+            const fy = (dy / dist) * rep;
+            a.vx -= fx * (a.isHub ? 0.15 : 0.5);
+            a.vy -= fy * (a.isHub ? 0.15 : 0.5);
+            b.vx += fx * (b.isHub ? 0.15 : 0.5);
+            b.vy += fy * (b.isHub ? 0.15 : 0.5);
+          }
+        }
+      }
+
+      // 4. Integrate with damping and soft cluster radius containment
+      const maxStep = 24 * cooling;
+      for (const n of simNodes) {
+        n.vx *= 0.72;
+        n.vy *= 0.72;
+        const speed = Math.hypot(n.vx, n.vy);
+        if (speed > maxStep) {
+          const s = maxStep / speed;
+          n.vx *= s;
+          n.vy *= s;
+        }
+        n.x += n.vx;
+        n.y += n.vy;
+
+        const rdx = n.x - n.cx;
+        const rdy = n.y - n.cy;
+        const rDist = Math.hypot(rdx, rdy);
+        const cap = n.isHub ? 14 : n.maxClusterR;
+        if (rDist > cap) {
+          const pull = cap / rDist;
+          n.x = n.cx + rdx * pull;
+          n.y = n.cy + rdy * pull;
+        }
+      }
+    }
+
+    // 5. Final exact separation pass so no two nodes can overlap or crowd their rings
+    for (let pass = 0; pass < 12; pass++) {
+      let moved = false;
+      for (let i = 0; i < simNodes.length; i++) {
+        const a = simNodes[i];
+        if (!a) continue;
+        for (let j = i + 1; j < simNodes.length; j++) {
+          const b = simNodes[j];
+          if (!b) continue;
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let dist = Math.hypot(dx, dy);
+          if (dist < 0.01) {
+            dx = 1;
+            dy = 0;
+            dist = 1;
+          }
+          const req =
+            a.folder === b.folder ? (a.size + b.size) * 2.1 + 18 : (a.size + b.size) * 2.4 + 32;
+          if (dist < req) {
+            const overlap = (req - dist) * 0.52;
+            const ux = dx / dist;
+            const uy = dy / dist;
+            const aWeight = a.isHub && !b.isHub ? 0.15 : !a.isHub && b.isHub ? 0.85 : 0.5;
+            const bWeight = 1 - aWeight;
+            a.x -= ux * overlap * aWeight;
+            a.y -= uy * overlap * aWeight;
+            b.x += ux * overlap * bWeight;
+            b.y += uy * overlap * bWeight;
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+
+    for (const sn of simNodes) {
+      positions.set(sn.id, { x: sn.x, y: sn.y, size: sn.size });
+    }
+  } else {
+    // Fast O(N) spatial-grid cluster layout for large desks (> 400 nodes) and replay stability
+    const minGap = Math.max(8, Math.min(34, (clusterSpread * 1.35) / Math.sqrt(avgPerFolder)));
+    const sizeMultiplier = data.total_nodes > 500 ? 1.0 : 1.75;
+    const grid = new SpatialGrid(Math.max(minGap, 44));
+
+    for (const node of nodes) {
+      const center = getClusterCenter(node.folder);
+      const size = nodeSizeOf(node);
+      const angle = hashUnit(node.id, "ang") * Math.PI * 2;
+      const rawR = Math.sqrt(hashUnit(node.id, "rad"));
+      const radialFactor = node.orphan
+        ? 0.72 + rawR * 0.42
+        : Math.max(
+            0.16,
+            (rawR * (1 - clamp01(node.salience) * 0.25)) / (1 + Math.log1p(node.degree) * 0.18),
+          );
+      const r = radialFactor * clusterSpread;
+
+      const seedX = center.x + Math.cos(angle) * r;
+      const seedY = center.y + Math.sin(angle) * r;
+
+      let x = seedX;
+      let y = seedY;
+      if (grid.collides(x, y, size, minGap, sizeMultiplier)) {
+        const baseTheta = hashUnit(node.id, "sep") * Math.PI * 2;
+        const stepRadius = Math.max(minGap * 0.65, size * 1.4);
+        for (let attempt = 1; attempt <= 64; attempt++) {
+          const theta = baseTheta + attempt * GOLDEN_ANGLE_RAD;
+          const dist = stepRadius * Math.sqrt(attempt);
+          const cx = seedX + Math.cos(theta) * dist;
+          const cy = seedY + Math.sin(theta) * dist;
+          if (!grid.collides(cx, cy, size, minGap, sizeMultiplier)) {
+            x = cx;
+            y = cy;
+            break;
+          }
+          x = cx;
+          y = cy;
+        }
+      }
+      grid.insert({ x, y, size });
+      positions.set(node.id, { x, y, size });
+    }
+  }
+
+  for (const node of nodes) {
+    const pos = positions.get(node.id) ?? { x: 0, y: 0, size: nodeSizeOf(node) };
+    const isHub = hubByFolder.get(node.folder) === node.id;
     graph.addNode(node.id, {
-      label: nodeLabel(node),
-      x,
-      y,
-      size,
+      label: node.id,
+      ...(node.title ? { title: node.title } : {}),
+      showLabel: labeledIds.has(node.id),
+      metricScore:
+        metricValue(node) * 1000 +
+        (isHub ? 500 : 0) +
+        (node.orphan ? 0 : 100) +
+        node.degree * 10 +
+        node.reads +
+        node.salience,
+      x: pos.x,
+      y: pos.y,
+      size: pos.size,
       color: folderColors.get(node.folder) ?? folderColor(node.folder),
       shape: node.orphan ? "orphan" : "circle",
-      zIndex: node.orphan ? 0 : 1 + Math.min(5, node.degree),
+      zIndex: node.orphan ? 0 : isHub ? 8 : 1 + Math.min(5, node.degree),
       conceptId: node.id,
       folder: node.folder,
       conceptType: node.type,
@@ -543,16 +1687,22 @@ export function buildExploreGraph(
       reads: node.reads,
       degree: node.degree,
       orphan: node.orphan,
+      isHub,
     });
   }
 
   for (const edge of data.edges) {
     if (!graph.hasNode(edge.source) || !graph.hasNode(edge.target)) continue;
     if (graph.hasEdge(edge.source, edge.target)) continue;
+    const srcFolder = graph.getNodeAttribute(edge.source, "folder");
+    const dstFolder = graph.getNodeAttribute(edge.target, "folder");
+    const crossFolder = srcFolder !== dstFolder;
+    const baseEdgeSize = computeEdgeSize(edge.weight, nodes.length);
     const attrs: SigmaEdgeAttributes = {
-      size: computeEdgeSize(edge.weight, nodes.length),
-      color: edge.weight >= 0.75 ? "#94a3b8" : "#cbd5e1",
+      size: crossFolder ? Math.max(0.5, baseEdgeSize * 0.42) : Math.max(0.8, baseEdgeSize * 0.65),
+      color: crossFolder ? "#e2e5eb" : edge.weight >= 0.75 ? "#94a3b8" : "#cbd2dc",
       weight: edge.weight,
+      crossFolder,
     };
     if (edge.kind !== undefined) attrs.kind = edge.kind;
     if (edge.label !== undefined) attrs.label = edge.label;
