@@ -104,7 +104,14 @@ The web UI is optional. The same loop is available from the agent, over MCP or t
 
 The full product specification, including the data model, MCP tools, REST API, and CLI, is in [docs/spec.md](docs/spec.md).
 
-Sleep mode and Loredesk Cloud are on the roadmap (v0.2 and v0.3). They are not part of v0.1.
+## Roadmap
+
+- **v0.1 (released):** the shared desk for knowledge and tasks, available today with `npx loredesk`.
+- **v0.2 (planned):** sleep mode, plus optional hybrid vector search, reminders and recurring tasks, path-prefix ACL and webhooks.
+- **v0.3 (planned):** Loredesk Cloud.
+- **Help wanted:** open [good first issues](https://github.com/loredesk/loredesk/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+
+Planned items are not available yet. See [ROADMAP.md](ROADMAP.md) for details.
 
 ## License
 
