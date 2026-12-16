@@ -1,0 +1,37 @@
+name: Feature request
+description: Suggest an idea or improvement for Loredesk
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please describe the problem you want to solve, not only the solution.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Who is affected (you, your agents, your team) and what is hard today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+  - type: checkboxes
+    id: contract
+    attributes:
+      label: Does this change a public contract?
+      description: Contracts are described in docs/spec.md.
+      options:
+        - label: It would change the data model, MCP tools, REST API or CLI.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
