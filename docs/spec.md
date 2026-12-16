@@ -757,6 +757,7 @@ The same operations over HTTP for your own runtime or scripts. Auth: `Authorizat
 | `POST` | `/api/v1/tasks/claim` | `task_claim` |
 | `PATCH` | `/api/v1/tasks/{id}` | `task_update` |
 | `GET` | `/api/v1/inbox?since=` | `inbox` |
+| `POST` | `/api/v1/scratch` | `scratch` |
 | `GET` | `/api/v1/concepts/{id}/history` | revisions of one concept |
 | `GET` | `/api/v1/concepts/{id}/diff?from=&to=` | diff between two versions |
 | `GET` | `/api/v1/changes` | change log (filter by actor, kind) |

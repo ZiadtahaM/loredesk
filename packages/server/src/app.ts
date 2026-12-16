@@ -2,6 +2,7 @@ import type { Desk } from "@loredesk/core";
 import { Hono } from "hono";
 import { DEFAULT_LOCAL_ACTOR } from "./actor.js";
 import { handleMcpHttpRequest } from "./mcp/http.js";
+import { registerRestRoutes } from "./rest/routes.js";
 
 export interface CreateAppOptions {
   desk: Desk;
@@ -12,8 +13,7 @@ export interface CreateAppOptions {
 }
 
 /**
- * Creates the Hono application hosting health, MCP Streamable HTTP (`/mcp`),
- * and (in T4.3) REST routes.
+ * Creates the Hono application hosting health, REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`).
  */
 export function createApp(options: CreateAppOptions): Hono {
   const app = new Hono();
@@ -26,6 +26,8 @@ export function createApp(options: CreateAppOptions): Hono {
       db: dbLabel,
     }),
   );
+
+  registerRestRoutes(app, { desk: options.desk, defaultActor });
 
   app.all("/mcp", (c) =>
     handleMcpHttpRequest(

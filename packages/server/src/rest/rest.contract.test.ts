@@ -1,0 +1,484 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ConceptHistoryOutputSchema,
+  ConceptSchema,
+  createDesk,
+  createFakeClock,
+  DiffOutputSchema,
+  ERROR_HTTP_STATUS,
+  ErrorEnvelopeSchema,
+  InboxOutputSchema,
+  ListChangesOutputSchema,
+  OrientOutputSchema,
+  openDatabase,
+  ProjectCreateOutputSchema,
+  RevertOutputSchema,
+  ScratchOutputSchema,
+  SearchOutputSchema,
+  TagOutputSchema,
+  TaskClaimOutputSchema,
+  TaskCreateOutputSchema,
+  TaskUpdateOutputSchema,
+  WriteOutputSchema,
+} from "@loredesk/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { ACTOR_HEADER } from "../actor.js";
+import { createApp } from "../app.js";
+
+function req(
+  app: ReturnType<typeof createApp>,
+  method: string,
+  path: string,
+  options: {
+    actor?: string;
+    token?: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+  } = {},
+) {
+  const headers: Record<string, string> = { ...options.headers };
+  if (options.actor !== undefined) headers[ACTOR_HEADER] = options.actor;
+  if (options.token !== undefined) headers.authorization = `Bearer ${options.token}`;
+  const init: RequestInit = { method, headers };
+  if (options.body !== undefined) {
+    headers["content-type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  }
+  return app.request(path, init);
+}
+
+describe("REST API contract tests", () => {
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("mirrors all 10 tool flows over HTTP plus history, diff, changes, revert, tags, and export .tar.gz", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const app = createApp({ desk });
+
+    // 1. PUT /api/v1/concepts/{id} (create + ETag + If-Match update)
+    const put1 = await req(app, "PUT", "/api/v1/concepts/company/pricing", {
+      actor: "agent:sales",
+      body: {
+        type: "Policy",
+        title: "Pricing Policy",
+        description: "Discount rules",
+        tags: ["sales", "pricing"],
+        body: "Max 10% discount. Ref [missing](../company/missing.md).",
+        log: "initial pricing",
+      },
+    });
+    expect(put1.status).toBe(201);
+    expect(put1.headers.get("etag")).toBe('"1"');
+    const w1 = WriteOutputSchema.parse(await put1.json());
+    expect(w1).toEqual({
+      id: "company/pricing",
+      version: 1,
+      status: "published",
+      broken_links: ["company/missing"],
+    });
+
+    // Update via If-Match header
+    const put2 = await req(app, "PUT", "/api/v1/concepts/company/pricing", {
+      actor: "agent:sales",
+      headers: { "if-match": '"1"' },
+      body: {
+        type: "Policy",
+        body: "Max 10% discount. Above 10% requires Patryk approval.",
+        log: "clarify approval",
+      },
+    });
+    expect(put2.status).toBe(200);
+    expect(put2.headers.get("etag")).toBe('"2"');
+    const w2 = WriteOutputSchema.parse(await put2.json());
+    expect(w2.version).toBe(2);
+    expect(w2.broken_links).toEqual([]);
+
+    // POST /api/v1/tags
+    const tagRes = await req(app, "POST", "/api/v1/tags", {
+      actor: "human:patryk",
+      body: { name: "before-q1" },
+    });
+    expect(tagRes.status).toBe(201);
+    expect(TagOutputSchema.parse(await tagRes.json())).toEqual({
+      name: "before-q1",
+      change: "c-2",
+    });
+
+    // 2. GET /api/v1/concepts/{id} (current + as_of + history + diff)
+    const getCur = await req(app, "GET", "/api/v1/concepts/company/pricing?with_backlinks=true", {
+      actor: "agent:sales",
+    });
+    expect(getCur.status).toBe(200);
+    expect(getCur.headers.get("etag")).toBe('"2"');
+    const cCur = ConceptSchema.parse(await getCur.json());
+    expect(cCur.version).toBe(2);
+    expect(cCur.backlinks).toEqual([]);
+
+    const getOld = await req(app, "GET", "/api/v1/concepts/company/pricing?as_of=c-1", {
+      actor: "agent:sales",
+    });
+    expect(getOld.status).toBe(200);
+    expect(ConceptSchema.parse(await getOld.json()).version).toBe(1);
+
+    const histRes = await req(app, "GET", "/api/v1/concepts/company/pricing/history", {
+      actor: "agent:sales",
+    });
+    expect(histRes.status).toBe(200);
+    const hist = ConceptHistoryOutputSchema.parse(await histRes.json());
+    expect(hist.revisions.map((r) => r.version)).toEqual([2, 1]);
+
+    const diffRes = await req(app, "GET", "/api/v1/concepts/company/pricing/diff?from=1&to=2", {
+      actor: "agent:sales",
+    });
+    expect(diffRes.status).toBe(200);
+    const diff = DiffOutputSchema.parse(await diffRes.json());
+    expect(diff.patch).toContain("Patryk approval");
+
+    // 3. GET /api/v1/search?q=
+    const searchRes = await req(
+      app,
+      "GET",
+      "/api/v1/search?q=discount&type=Policy&tags=sales,pricing&under=company&limit=5",
+      { actor: "agent:sales" },
+    );
+    expect(searchRes.status).toBe(200);
+    const search = SearchOutputSchema.parse(await searchRes.json());
+    expect(search.hits.map((h) => h.id)).toEqual(["company/pricing"]);
+
+    // 4. POST /api/v1/projects
+    const projRes = await req(app, "POST", "/api/v1/projects", {
+      actor: "agent:sales",
+      body: {
+        slug: "acme",
+        title: "ACME Deal",
+        goal: "Win ACME",
+        owner: "human:patryk",
+        kinds: ["epic", "task"],
+      },
+    });
+    expect(projRes.status).toBe(201);
+    expect(ProjectCreateOutputSchema.parse(await projRes.json())).toEqual({
+      id: "projects/acme",
+      version: 1,
+    });
+
+    // 5. POST /api/v1/tasks
+    const tRes = await req(app, "POST", "/api/v1/tasks", {
+      actor: "agent:sales",
+      body: {
+        title: "Prepare quote",
+        body: "See [pricing](../company/pricing.md).",
+        project: "projects/acme",
+        kind: "task",
+        assignee: "agent:sales",
+        priority: 1,
+      },
+    });
+    expect(tRes.status).toBe(201);
+    const t1 = TaskCreateOutputSchema.parse(await tRes.json());
+
+    // 6. POST /api/v1/scratch
+    const scratchSet = await req(app, "POST", "/api/v1/scratch", {
+      actor: "agent:sales",
+      body: { op: "set", key: "step", value: "drafting", task: t1.id },
+    });
+    expect(scratchSet.status).toBe(200);
+    expect(ScratchOutputSchema.parse(await scratchSet.json()).value).toBe("drafting");
+
+    // 7. POST /api/v1/tasks/claim
+    const claimRes = await req(app, "POST", "/api/v1/tasks/claim", {
+      actor: "agent:sales",
+      body: { project: "projects/acme", kind: "task" },
+    });
+    expect(claimRes.status).toBe(200);
+    const claimed = TaskClaimOutputSchema.parse(await claimRes.json());
+    expect(claimed.task.id).toBe(t1.id);
+    expect(claimed.context.map((c) => c.id)).toEqual(["company/pricing"]);
+    expect(claimed.scratch).toEqual({ step: "drafting" });
+
+    // Create blocking task for human
+    const blockRes = await req(app, "POST", "/api/v1/tasks", {
+      actor: "agent:sales",
+      body: {
+        title: "Approve 12%",
+        body: "Please approve.",
+        assignee: "human:patryk",
+        blocks: t1.id,
+      },
+    });
+    expect(blockRes.status).toBe(201);
+    const blockTask = TaskCreateOutputSchema.parse(await blockRes.json());
+    expect(blockTask.blocked_parent).toBe(t1.id);
+
+    // 8. GET /api/v1/orient
+    const orientBeforeRes = await req(app, "GET", "/api/v1/orient", { actor: "agent:sales" });
+    expect(orientBeforeRes.status).toBe(200);
+    const orientBefore = OrientOutputSchema.parse(await orientBeforeRes.json());
+    expect(orientBefore.actor).toBe("agent:sales");
+
+    // 9. PATCH /api/v1/tasks/{id}
+    await req(app, "POST", "/api/v1/tasks/claim", {
+      actor: "human:patryk",
+      body: { id: blockTask.id },
+    });
+    const patchRes = await req(app, "PATCH", `/api/v1/tasks/${blockTask.id}`, {
+      actor: "human:patryk",
+      body: { state: "done", result: "Approved!" },
+    });
+    expect(patchRes.status).toBe(200);
+    expect(TaskUpdateOutputSchema.parse(await patchRes.json())).toEqual({
+      id: blockTask.id,
+      state: "done",
+      unblocked_parent: t1.id,
+    });
+
+    // 10. GET /api/v1/inbox?since=
+    const inboxRes = await req(app, "GET", `/api/v1/inbox?since=${orientBefore.inbox_cursor}`, {
+      actor: "agent:sales",
+    });
+    expect(inboxRes.status).toBe(200);
+    const inbox = InboxOutputSchema.parse(await inboxRes.json());
+    expect(inbox.events.some((e) => e.kind === "task.unblocked" && e.concept_id === t1.id)).toBe(
+      true,
+    );
+
+    // GET /api/v1/changes + POST /api/v1/changes/{id}/revert
+    const changesRes = await req(app, "GET", "/api/v1/changes?actor=agent:sales&kind=write", {
+      actor: "human:patryk",
+    });
+    expect(changesRes.status).toBe(200);
+    const changes = ListChangesOutputSchema.parse(await changesRes.json());
+    expect(changes.changes.map((ch) => ch.id)).toEqual(["c-2", "c-1"]);
+
+    const revertRes = await req(app, "POST", "/api/v1/changes/c-2/revert", {
+      actor: "human:patryk",
+      body: { log: "undo c-2" },
+    });
+    expect(revertRes.status).toBe(200);
+    const reverted = RevertOutputSchema.parse(await revertRes.json());
+    expect(reverted.reverted).toEqual([{ id: "company/pricing", version: 3, deleted: false }]);
+
+    // GET /api/v1/export?as_of=before-q1 -> valid .tar.gz extractable by GNU tar
+    const exportRes = await req(app, "GET", "/api/v1/export?as_of=before-q1", {
+      actor: "human:patryk",
+    });
+    expect(exportRes.status).toBe(200);
+    expect(exportRes.headers.get("content-type")).toBe("application/gzip");
+    const archiveBytes = new Uint8Array(await exportRes.arrayBuffer());
+
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-export-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const tgzPath = join(dir, "bundle.tar.gz");
+    const outDir = join(dir, "extracted");
+    await writeFile(tgzPath, archiveBytes);
+    execFileSync("mkdir", ["-p", outDir]);
+    execFileSync("tar", ["-xzf", tgzPath, "-C", outDir]);
+
+    const indexMd = await readFile(join(outDir, "index.md"), "utf8");
+    const logMd = await readFile(join(outDir, "log.md"), "utf8");
+    const pricingMd = await readFile(join(outDir, "company/pricing.md"), "utf8");
+    expect(indexMd).toContain('okf_version: "0.1"');
+    expect(logMd).toContain("# Change Log");
+    expect(pricingMd).toContain("Patryk approval");
+  });
+
+  it("maps every documented v0.1 error code to the exact HTTP status and envelope", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      agentWrites: "draft",
+      scratch: { maxKeys: 1, maxBytes: 64 },
+    });
+    cleanups.push(() => desk.close());
+
+    const app = createApp({ desk });
+
+    const assertErr = async (res: Response, expectedCode: keyof typeof ERROR_HTTP_STATUS) => {
+      expect(res.status).toBe(ERROR_HTTP_STATUS[expectedCode]);
+      const parsed = ErrorEnvelopeSchema.parse(await res.json());
+      expect(parsed.error.code).toBe(expectedCode);
+      return parsed;
+    };
+
+    // RESERVED_ID (400)
+    await assertErr(
+      await req(app, "PUT", "/api/v1/concepts/company/index", {
+        actor: "human:patryk",
+        body: { type: "Concept", body: "x" },
+      }),
+      "RESERVED_ID",
+    );
+
+    // INVALID_ID (400)
+    await assertErr(
+      await req(app, "PUT", "/api/v1/concepts/Bad/ID!", {
+        actor: "human:patryk",
+        body: { type: "Concept", body: "x" },
+      }),
+      "INVALID_ID",
+    );
+
+    // FORBIDDEN (403)
+    await assertErr(
+      await req(app, "PUT", "/api/v1/concepts/company/secret", {
+        actor: "agent:alpha",
+        body: { type: "Concept", body: "x", status: "published" },
+      }),
+      "FORBIDDEN",
+    );
+
+    // VERSION_CONFLICT (409) via stale If-Match
+    await req(app, "PUT", "/api/v1/concepts/company/doc", {
+      actor: "human:patryk",
+      body: { type: "Concept", body: "v1" },
+    });
+    const conflict = await assertErr(
+      await req(app, "PUT", "/api/v1/concepts/company/doc", {
+        actor: "human:patryk",
+        headers: { "if-match": "9" },
+        body: { type: "Concept", body: "v2" },
+      }),
+      "VERSION_CONFLICT",
+    );
+    expect(conflict.error.details?.current_version).toBe(1);
+
+    // NOT_FOUND (404)
+    await assertErr(
+      await req(app, "GET", "/api/v1/concepts/company/missing", { actor: "human:patryk" }),
+      "NOT_FOUND",
+    );
+
+    // NOTHING_TO_CLAIM (404)
+    await assertErr(
+      await req(app, "POST", "/api/v1/tasks/claim", { actor: "agent:alpha" }),
+      "NOTHING_TO_CLAIM",
+    );
+
+    // INVALID_KIND (400)
+    await req(app, "POST", "/api/v1/projects", {
+      actor: "human:patryk",
+      body: { slug: "dev", title: "Dev", goal: "g", kinds: ["epic", "task"] },
+    });
+    await assertErr(
+      await req(app, "POST", "/api/v1/tasks", {
+        actor: "human:patryk",
+        body: { title: "Bad", body: "x", project: "projects/dev", kind: "story" },
+      }),
+      "INVALID_KIND",
+    );
+
+    // NOT_ASSIGNED_TO_YOU (403), LEASE_HELD (409), INVALID_TRANSITION (409)
+    const tA = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "human:patryk",
+          body: { title: "A", body: "x", assignee: "agent:alpha" },
+        })
+      ).json(),
+    );
+    await assertErr(
+      await req(app, "POST", "/api/v1/tasks/claim", {
+        actor: "agent:beta",
+        body: { id: tA.id },
+      }),
+      "NOT_ASSIGNED_TO_YOU",
+    );
+
+    const tOpen = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "human:patryk",
+          body: { title: "Open", body: "x" },
+        })
+      ).json(),
+    );
+    await req(app, "POST", "/api/v1/tasks/claim", {
+      actor: "agent:alpha",
+      body: { id: tOpen.id },
+    });
+    await assertErr(
+      await req(app, "POST", "/api/v1/tasks/claim", {
+        actor: "agent:beta",
+        body: { id: tOpen.id },
+      }),
+      "LEASE_HELD",
+    );
+    await assertErr(
+      await req(app, "PATCH", `/api/v1/tasks/${tOpen.id}`, {
+        actor: "agent:alpha",
+        body: { state: "done" },
+      }),
+      "INVALID_TRANSITION",
+    );
+
+    // NOT_READY (409) and CYCLE_DETECTED (409)
+    const tDep = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "human:patryk",
+          body: { title: "Dep", body: "x", depends_on: [tOpen.id] },
+        })
+      ).json(),
+    );
+    await assertErr(
+      await req(app, "POST", "/api/v1/tasks/claim", {
+        actor: "agent:alpha",
+        body: { id: tDep.id },
+      }),
+      "NOT_READY",
+    );
+    await assertErr(
+      await req(app, "PATCH", `/api/v1/tasks/${tOpen.id}`, {
+        actor: "agent:alpha",
+        body: { depends_on_add: [tDep.id] },
+      }),
+      "CYCLE_DETECTED",
+    );
+
+    // SCRATCH_QUOTA (413)
+    await req(app, "POST", "/api/v1/scratch", {
+      actor: "agent:alpha",
+      body: { op: "set", key: "k1", value: "v1" },
+    });
+    await assertErr(
+      await req(app, "POST", "/api/v1/scratch", {
+        actor: "agent:alpha",
+        body: { op: "set", key: "k2", value: "v2" },
+      }),
+      "SCRATCH_QUOTA",
+    );
+
+    // Bearer token auth works on REST routes
+    const registered = await desk.actors.addActor("agent:rest-token", { withToken: true });
+    expect(registered.token).toBeDefined();
+    const tokenOrient = await req(app, "GET", "/api/v1/orient", {
+      token: registered.token ?? "",
+    });
+    expect(tokenOrient.status).toBe(200);
+    expect(OrientOutputSchema.parse(await tokenOrient.json()).actor).toBe("agent:rest-token");
+
+    // v0.1 excludes webhooks and sleeps
+    await assertErr(
+      await req(app, "POST", "/api/v1/webhooks", { actor: "human:patryk", body: {} }),
+      "NOT_FOUND",
+    );
+    await assertErr(
+      await req(app, "POST", "/api/v1/sleeps", { actor: "human:patryk", body: {} }),
+      "NOT_FOUND",
+    );
+  });
+});

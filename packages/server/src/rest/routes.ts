@@ -1,0 +1,400 @@
+import {
+  type Desk,
+  InboxInputSchema,
+  ListChangesQuerySchema,
+  LoredeskError,
+  mapError,
+  ProjectCreateInputSchema,
+  RestTaskUpdateBodySchema,
+  RestWriteBodySchema,
+  RevertInputSchema,
+  renderBundle,
+  ScratchInputSchema,
+  SearchInputSchema,
+  stripUndefined,
+  TagInputSchema,
+  TaskClaimInputSchema,
+  TaskCreateInputSchema,
+} from "@loredesk/core";
+import type { Context, Hono } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { DEFAULT_LOCAL_ACTOR, resolveHttpActor } from "../actor.js";
+import { createTarGz } from "./tar.js";
+
+export interface RegisterRestOptions {
+  desk: Desk;
+  defaultActor?: string;
+}
+
+function errorResponse(c: Context, error: unknown): Response {
+  const mapped = mapError(error);
+  return c.json(mapped.body, mapped.status as ContentfulStatusCode);
+}
+
+async function parseJsonBody(request: Request, allowEmpty = false): Promise<unknown> {
+  const text = await request.text();
+  if (text.trim() === "") {
+    if (allowEmpty) return {};
+    throw new TypeError("Request body must be valid JSON");
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new TypeError("Request body must be valid JSON");
+  }
+}
+
+function parseBoolParam(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (value === "true" || value === "1") return true;
+  if (value === "false" || value === "0") return false;
+  throw new TypeError(`Expected boolean query parameter, got '${value}'`);
+}
+
+function parseIntParam(name: string, value: string | undefined): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (!/^-?\d+$/.test(value)) {
+    throw new TypeError(`Query parameter '${name}' must be an integer`);
+  }
+  const num = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(num)) {
+    throw new TypeError(`Query parameter '${name}' must be a safe integer`);
+  }
+  return num;
+}
+
+function parseIfMatch(header: string | undefined): number | undefined {
+  if (header === undefined || header.trim() === "") return undefined;
+  const trimmed = header.trim();
+  const match = /^(?:W\/)?"?(\d+)"?$/.exec(trimmed);
+  if (!match?.[1]) {
+    throw new TypeError(`Invalid If-Match header: '${header}'`);
+  }
+  const version = Number.parseInt(match[1], 10);
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new TypeError(`Invalid If-Match version: '${header}'`);
+  }
+  return version;
+}
+
+function extractRawTail(url: string, prefix: string): string {
+  const pathname = new URL(url).pathname;
+  if (!pathname.startsWith(prefix)) return "";
+  return pathname.slice(prefix.length);
+}
+
+function decodePathParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new LoredeskError("INVALID_ID", "Malformed URL-encoded concept id");
+  }
+}
+
+function normalizeTaskIdParam(raw: string): string {
+  const decoded = decodePathParam(raw);
+  // ASSUMPTION: accept both full task concept id (`tasks/t-xxxxxx`) and bare `t-xxxxxx` on /api/v1/tasks/{id}.
+  if (/^t-[a-z2-7]{6}$/.test(decoded)) {
+    return `tasks/${decoded}`;
+  }
+  return decoded;
+}
+
+/**
+ * Registers the v0.1 REST API routes from docs/spec.md under `/api/v1`.
+ * Webhooks, sleeps, and graph views are out of scope for T4.3.
+ */
+export function registerRestRoutes(app: Hono, options: RegisterRestOptions): void {
+  const { desk } = options;
+  const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
+
+  const actorOf = (c: Context) => resolveHttpActor(c.req.raw, desk, defaultActor);
+
+  // GET /api/v1/orient
+  app.get("/api/v1/orient", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      return c.json(await desk.inbox.orient(actor));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/search?q=
+  app.get("/api/v1/search", async (c) => {
+    try {
+      await actorOf(c);
+      const url = new URL(c.req.url);
+      const q = url.searchParams.get("q") ?? url.searchParams.get("query") ?? "";
+      const rawTags = url.searchParams.getAll("tags").flatMap((t) =>
+        t
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s !== ""),
+      );
+      const input = SearchInputSchema.parse({
+        query: q,
+        type: url.searchParams.get("type") ?? undefined,
+        tags: rawTags.length > 0 ? rawTags : undefined,
+        under: url.searchParams.get("under") ?? undefined,
+        include_drafts: parseBoolParam(url.searchParams.get("include_drafts") ?? undefined),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+        as_of: url.searchParams.get("as_of") ?? undefined,
+      });
+      return c.json(await desk.search.search(stripUndefined(input)));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/concepts/{id}, /api/v1/concepts/{id}/history, /api/v1/concepts/{id}/diff
+  app.get("/api/v1/concepts/*", async (c) => {
+    try {
+      await actorOf(c);
+      const rawTail = extractRawTail(c.req.url, "/api/v1/concepts/");
+      if (rawTail === "") {
+        throw new LoredeskError("NOT_FOUND", "Concept id is required");
+      }
+
+      const url = new URL(c.req.url);
+
+      if (rawTail.endsWith("/history") && rawTail.length > "/history".length) {
+        const id = decodePathParam(rawTail.slice(0, -"/history".length));
+        const revisions = await desk.changes.history(id);
+        return c.json({ id, revisions });
+      }
+
+      if (rawTail.endsWith("/diff") && rawTail.length > "/diff".length) {
+        const id = decodePathParam(rawTail.slice(0, -"/diff".length));
+        const from = parseIntParam("from", url.searchParams.get("from") ?? undefined);
+        const to = parseIntParam("to", url.searchParams.get("to") ?? undefined);
+        if (from === undefined || to === undefined || from < 1 || to < 1) {
+          throw new TypeError("Query parameters 'from' and 'to' must be positive integers");
+        }
+        return c.json(await desk.changes.diff(id, from, to));
+      }
+
+      const id = decodePathParam(rawTail);
+      const withBacklinks = parseBoolParam(url.searchParams.get("with_backlinks") ?? undefined);
+      const asOf = url.searchParams.get("as_of") ?? undefined;
+      const result = await desk.changes.read(
+        stripUndefined({
+          ids: [id],
+          with_backlinks: withBacklinks,
+          as_of: asOf,
+        }),
+      );
+      const concept = result.concepts[0];
+      if (!concept) {
+        throw new LoredeskError("NOT_FOUND", `${id} does not exist`, { id });
+      }
+      c.header("ETag", `"${concept.version}"`);
+      return c.json(concept);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // PUT /api/v1/concepts/{id} (supports If-Match: <version>)
+  app.put("/api/v1/concepts/*", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const rawTail = extractRawTail(c.req.url, "/api/v1/concepts/");
+      const id = decodePathParam(rawTail);
+      const body = RestWriteBodySchema.parse(await parseJsonBody(c.req.raw));
+      const ifMatch = parseIfMatch(c.req.header("if-match"));
+      if (
+        ifMatch !== undefined &&
+        body.expected_version !== undefined &&
+        ifMatch !== body.expected_version
+      ) {
+        throw new TypeError("If-Match header does not match body expected_version");
+      }
+      const expectedVersion = ifMatch ?? body.expected_version;
+      const result = await desk.changes.write(
+        actor,
+        stripUndefined({
+          ...body,
+          id,
+          expected_version: expectedVersion,
+        }),
+      );
+      c.header("ETag", `"${result.version}"`);
+      const status: ContentfulStatusCode =
+        expectedVersion === undefined && result.version === 1 ? 201 : 200;
+      return c.json(
+        {
+          id: result.id,
+          version: result.version,
+          status: result.status,
+          broken_links: result.broken_links,
+        },
+        status,
+      );
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/projects
+  app.post("/api/v1/projects", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const input = ProjectCreateInputSchema.parse(await parseJsonBody(c.req.raw));
+      const result = await desk.projects.projectCreate(actor, stripUndefined(input));
+      return c.json(result, 201);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/tasks/claim (registered before wildcard /api/v1/tasks/*)
+  app.post("/api/v1/tasks/claim", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const input = TaskClaimInputSchema.parse(await parseJsonBody(c.req.raw, true));
+      return c.json(await desk.tasks.taskClaim(actor, stripUndefined(input)));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/tasks
+  app.post("/api/v1/tasks", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const input = TaskCreateInputSchema.parse(await parseJsonBody(c.req.raw));
+      const { refs, ...rest } = input;
+      const result = await desk.tasks.taskCreate(actor, {
+        ...stripUndefined(rest),
+        ...(refs !== undefined ? { refs: refs.map(stripUndefined) } : {}),
+      });
+      return c.json(result, 201);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // PATCH /api/v1/tasks/{id}
+  app.patch("/api/v1/tasks/*", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const rawTail = extractRawTail(c.req.url, "/api/v1/tasks/");
+      const id = normalizeTaskIdParam(rawTail);
+      const body = RestTaskUpdateBodySchema.parse(await parseJsonBody(c.req.raw));
+      const { refs_add, ...rest } = body;
+      const result = await desk.tasks.taskUpdate(actor, {
+        id,
+        ...stripUndefined(rest),
+        ...(refs_add !== undefined ? { refs_add: refs_add.map(stripUndefined) } : {}),
+      });
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/inbox?since=&limit=
+  app.get("/api/v1/inbox", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const url = new URL(c.req.url);
+      const input = InboxInputSchema.parse({
+        since: parseIntParam("since", url.searchParams.get("since") ?? undefined),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      return c.json(await desk.inbox.inbox(actor, stripUndefined(input)));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/scratch
+  app.post("/api/v1/scratch", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const input = ScratchInputSchema.parse(await parseJsonBody(c.req.raw));
+      return c.json(await desk.scratch.scratch(actor, stripUndefined(input)));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/changes?actor=&kind=&limit=
+  app.get("/api/v1/changes", async (c) => {
+    try {
+      await actorOf(c);
+      const url = new URL(c.req.url);
+      const query = ListChangesQuerySchema.parse({
+        actor: url.searchParams.get("actor") ?? undefined,
+        kind: url.searchParams.get("kind") ?? undefined,
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      const changes = await desk.changes.listChanges(stripUndefined(query));
+      return c.json({ changes });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/changes/{id}/revert
+  app.post("/api/v1/changes/:id/revert", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const target = decodePathParam(c.req.param("id"));
+      const body = RevertInputSchema.parse(await parseJsonBody(c.req.raw, true));
+      const result = await desk.changes.revert(actor, target, stripUndefined(body));
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/tags
+  app.post("/api/v1/tags", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const body = TagInputSchema.parse(await parseJsonBody(c.req.raw));
+      const result = await desk.changes.tag(actor, body.name);
+      return c.json(result, 201);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/export?as_of=&include_drafts=
+  app.get("/api/v1/export", async (c) => {
+    try {
+      await actorOf(c);
+      const url = new URL(c.req.url);
+      const asOf = url.searchParams.get("as_of") ?? undefined;
+      const includeDrafts = parseBoolParam(url.searchParams.get("include_drafts") ?? undefined);
+      const rendered = await renderBundle(
+        desk.storage,
+        stripUndefined({
+          clock: desk.clock,
+          asOf,
+          includeDrafts,
+        }),
+      );
+      const archive = createTarGz(rendered.files, desk.clock.now());
+      return new Response(Buffer.from(archive), {
+        status: 200,
+        headers: {
+          "content-type": "application/gzip",
+          "content-disposition": 'attachment; filename="loredesk-export.tar.gz"',
+        },
+      });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // JSON 404 for unknown /api/v1 routes
+  app.all("/api/v1/*", (c) =>
+    errorResponse(
+      c,
+      new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`),
+    ),
+  );
+}

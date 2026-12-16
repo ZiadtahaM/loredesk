@@ -30,3 +30,5 @@ export {
   type StartNodeServerOptions,
   startNodeServer,
 } from "./node-server.js";
+export { type RegisterRestOptions, registerRestRoutes } from "./rest/routes.js";
+export { createTarGz } from "./rest/tar.js";
