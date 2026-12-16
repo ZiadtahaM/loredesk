@@ -1,6 +1,17 @@
 export { App } from "./App.js";
 export { type ApiClient, ApiError, createApiClient } from "./lib/api.js";
 export {
+  type BuildExploreOptions,
+  buildExploreGraph,
+  buildLocalGraph,
+  computeEdgeSize,
+  computeNodeSize,
+  FOLDER_PALETTE,
+  folderColor,
+  type SigmaEdgeAttributes,
+  type SigmaNodeAttributes,
+} from "./lib/graph-layout.js";
+export {
   conceptHref,
   parseRoute,
   projectHref,

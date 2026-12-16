@@ -1,4 +1,9 @@
+import { useEffect, useMemo, useState } from "preact/hooks";
 import type { ApiClient } from "../lib/api.js";
+import { buildLocalGraph } from "../lib/graph-layout.js";
+import type { GraphOutput } from "../lib/types.js";
+import { Link } from "./Link.js";
+import { SigmaGraph } from "./SigmaGraph.js";
 
 export interface LocalGraphPanelProps {
   api: ApiClient;
@@ -6,12 +11,84 @@ export interface LocalGraphPanelProps {
   onNavigate: (conceptId: string) => void;
 }
 
-export function LocalGraphPanel({ conceptId }: LocalGraphPanelProps) {
+export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelProps) {
+  const [depth, setDepth] = useState<1 | 2>(1);
+  const [data, setData] = useState<GraphOutput | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    setError(null);
+    api
+      .graph({ center: conceptId, depth, limit: 200 })
+      .then((res) => {
+        if (alive) setData(res);
+      })
+      .catch((err: unknown) => {
+        if (alive) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [api, conceptId, depth]);
+
+  const graph = useMemo(() => {
+    if (!data) return null;
+    return buildLocalGraph(data, conceptId);
+  }, [data, conceptId]);
+
   return (
-    <div class="card stack">
-      <strong>Local graph</strong>
-      <div class="muted" style={{ fontSize: "12px" }}>
-        Neighborhood for <span class="mono">{conceptId}</span>
+    <div class="card stack" style={{ gap: "10px" }}>
+      <div class="space-between">
+        <strong>Local graph</strong>
+        <div class="row" style={{ gap: "4px" }}>
+          <button
+            type="button"
+            class={`btn btn-sm${depth === 1 ? " btn-primary" : ""}`}
+            onClick={() => setDepth(1)}
+          >
+            1 hop
+          </button>
+          <button
+            type="button"
+            class={`btn btn-sm${depth === 2 ? " btn-primary" : ""}`}
+            onClick={() => setDepth(2)}
+          >
+            2 hops
+          </button>
+        </div>
+      </div>
+
+      <div class="local-graph-box">
+        {loading && !graph ? (
+          <div class="muted" style={{ padding: "12px", fontSize: "12px" }}>
+            Loading local graph...
+          </div>
+        ) : error ? (
+          <div class="muted" style={{ padding: "12px", fontSize: "12px" }}>
+            {error}
+          </div>
+        ) : graph ? (
+          <SigmaGraph
+            graph={graph}
+            renderLabels
+            labelRenderedSizeThreshold={0}
+            selectedNodeId={conceptId}
+            onClickNode={(nodeId) => {
+              if (nodeId !== conceptId) onNavigate(nodeId);
+            }}
+          />
+        ) : null}
+      </div>
+
+      <div class="space-between muted" style={{ fontSize: "11px" }}>
+        <span>{data ? `${data.nodes.length} node(s) · ${data.edges.length} link(s)` : "—"}</span>
+        <Link href="/graph">Open in Explore →</Link>
       </div>
     </div>
   );
