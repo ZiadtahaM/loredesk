@@ -119,12 +119,15 @@ export function ExploreGraphPage({ api, initialLimit, initialAsOf }: ExploreGrap
 
   const handleTogglePlay = useCallback(() => {
     if (timeline.length === 0) return;
-    setPlaying((wasPlaying) => {
-      if (wasPlaying) return false;
-      setAsOfIndex((prev) => (prev === null || prev >= timeline.length - 1 ? 0 : prev));
-      return true;
-    });
-  }, [timeline.length]);
+    if (playing) {
+      setPlaying(false);
+      return;
+    }
+    if (asOfIndex === null || asOfIndex >= timeline.length - 1) {
+      setAsOfIndex(0);
+    }
+    setPlaying(true);
+  }, [playing, asOfIndex, timeline.length]);
 
   // Keyboard shortcuts on Explore: Space play/pause, +/- zoom, 0 reset
   useEffect(() => {

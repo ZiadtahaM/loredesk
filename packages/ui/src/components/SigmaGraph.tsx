@@ -110,8 +110,11 @@ export function SigmaGraph({
             settings: {
               renderLabels,
               labelRenderedSizeThreshold,
-              hideEdgesOnMove: initialGraph.order > 2500,
-              hideLabelsOnMove: initialGraph.order > 1500,
+              hideEdgesOnMove: initialGraph.order > 1500,
+              hideLabelsOnMove: initialGraph.order > 1000,
+              antialiasEdges: initialGraph.order <= 1500,
+              antialiasNodes: initialGraph.order <= 2500,
+              pickingDownSizingRatio: initialGraph.order > 1500 ? 4 : 2,
               allowInvalidContainer: true,
               stagePadding: 28,
             },
@@ -184,8 +187,11 @@ export function SigmaGraph({
     instance.setSettings({
       renderLabels,
       labelRenderedSizeThreshold,
-      hideEdgesOnMove: graph.order > 2500,
-      hideLabelsOnMove: graph.order > 1500,
+      hideEdgesOnMove: graph.order > 1500,
+      hideLabelsOnMove: graph.order > 1000,
+      antialiasEdges: graph.order <= 1500,
+      antialiasNodes: graph.order <= 2500,
+      pickingDownSizingRatio: graph.order > 1500 ? 4 : 2,
     });
     if (prevCamera) {
       instance.getCamera().setState(prevCamera);
@@ -195,39 +201,43 @@ export function SigmaGraph({
     instance.refresh();
   }, [graph, preserveCamera, renderLabels, labelRenderedSizeThreshold, readyTick]);
 
-  // Apply selection & search highlighting via Sigma 4 node state
+  const prevHighlightedRef = useRef<Set<string>>(new Set());
+
+  // Apply selection & search highlighting via Sigma 4 node state (only touch changed nodes)
   useEffect(() => {
     const instance = sigmaRef.current;
     if (!instance) return;
     const g = instance.getGraph();
     const query = highlightQuery.trim().toLowerCase();
 
-    const matched = new Set<string>();
+    const nextHighlighted = new Set<string>();
     if (selectedNodeId && g.hasNode(selectedNodeId)) {
-      matched.add(selectedNodeId);
-      for (const n of g.neighbors(selectedNodeId)) matched.add(n);
+      nextHighlighted.add(selectedNodeId);
     }
     if (query !== "") {
       g.forEachNode((node, attrs) => {
         if (node.toLowerCase().includes(query) || attrs.label.toLowerCase().includes(query)) {
-          matched.add(node);
+          nextHighlighted.add(node);
         }
       });
     }
 
-    const hasFilter = matched.size > 0 || query !== "";
-    g.forEachNode((node) => {
-      const isSelected = node === selectedNodeId;
-      const isMatch = matched.has(node);
-      instance.setNodeState(node, {
-        isHighlighted: isSelected || (query !== "" && isMatch),
-        isHidden: false,
-      });
-      if (hasFilter && !isMatch) {
-        g.setNodeAttribute(node, "zIndex", 0);
+    const prev = prevHighlightedRef.current;
+    let changed = false;
+    for (const node of prev) {
+      if (!nextHighlighted.has(node) && g.hasNode(node)) {
+        instance.setNodeState(node, { isHighlighted: false });
+        changed = true;
       }
-    });
-    instance.refresh();
+    }
+    for (const node of nextHighlighted) {
+      if (!prev.has(node) && g.hasNode(node)) {
+        instance.setNodeState(node, { isHighlighted: true });
+        changed = true;
+      }
+    }
+    prevHighlightedRef.current = nextHighlighted;
+    if (changed) instance.refresh();
   }, [graph, selectedNodeId, highlightQuery, readyTick]);
 
   if (webglError) {
