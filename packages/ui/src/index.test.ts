@@ -8,7 +8,7 @@ import {
   resolveMarkdownConceptLink,
   tasksHref,
 } from "./index.js";
-import { createApiClient } from "./lib/api.js";
+import { ApiError, createApiClient } from "./lib/api.js";
 import {
   buildTimelineTicks,
   isValidActorId,
@@ -277,5 +277,80 @@ describe("@loredesk/ui", () => {
     expect(isTaskBlockedOnHuman({ state: "open", assignee: "agent:coder-1" })).toBe(false);
     expect(isOpenHumanTask({ state: "open" })).toBe(false);
     expect(isTaskBlockedOnHuman({ state: "open" }, { assignee: "human:patryk" })).toBe(true);
+  });
+
+  it("sends Authorization Bearer in token mode and x-loredesk-actor in local mode", async () => {
+    const recorded: { url: string; headers: Record<string, string> }[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      recorded.push({ url, headers: { ...headers } });
+      if (url.endsWith("/api/v1/health")) {
+        return new Response(JSON.stringify({ ok: true, db: "./lore.db", auth: "token" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (headers.authorization === "Bearer ld_revoked") {
+        return new Response(
+          JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid bearer token" } }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          actor: "human:owner",
+          sections: [],
+          my_open_tasks: [],
+          inbox_cursor: 0,
+          recent_changes: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    try {
+      // Unauthenticated health probe sends neither header
+      const probeApi = createApiClient({ baseUrl: "http://127.0.0.1:4747" });
+      await probeApi.health();
+      expect(recorded[0]?.headers.authorization).toBeUndefined();
+      expect(recorded[0]?.headers["x-loredesk-actor"]).toBeUndefined();
+
+      // Local mode sends x-loredesk-actor and omits Authorization
+      const localApi = createApiClient({
+        actor: "human:patryk",
+        baseUrl: "http://127.0.0.1:4747",
+      });
+      await localApi.orient();
+      expect(recorded[1]?.headers["x-loredesk-actor"]).toBe("human:patryk");
+      expect(recorded[1]?.headers.authorization).toBeUndefined();
+
+      // Token mode sends Authorization: Bearer and omits x-loredesk-actor while keeping api.actor
+      const tokenApi = createApiClient({
+        actor: "human:owner",
+        token: "ld_valid_secret",
+        baseUrl: "http://127.0.0.1:4747",
+      });
+      expect(tokenApi.actor).toBe("human:owner");
+      await tokenApi.orient();
+      expect(recorded[2]?.headers.authorization).toBe("Bearer ld_valid_secret");
+      expect(recorded[2]?.headers["x-loredesk-actor"]).toBeUndefined();
+
+      // 401 UNAUTHORIZED invokes onUnauthorized callback and rejects with ApiError
+      const unauthorizedErrors: ApiError[] = [];
+      const revokedApi = createApiClient({
+        actor: "human:owner",
+        token: "ld_revoked",
+        baseUrl: "http://127.0.0.1:4747",
+        onUnauthorized: (err) => unauthorizedErrors.push(err),
+      });
+      await expect(revokedApi.orient()).rejects.toThrow(ApiError);
+      expect(unauthorizedErrors).toHaveLength(1);
+      expect(unauthorizedErrors[0]?.status).toBe(401);
+      expect(unauthorizedErrors[0]?.code).toBe("UNAUTHORIZED");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

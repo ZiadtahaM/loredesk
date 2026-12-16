@@ -334,3 +334,44 @@ export function IconCancelledRing({ size = 15, class: cls }: IconProps) {
     </svg>
   );
 }
+
+export function IconLock({ size = 14, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <rect x="3" y="7.2" width="10" height="6.8" rx="1.6" />
+      <path d="M5.2 7.2V5a2.8 2.8 0 0 1 5.6 0v2.2" />
+    </svg>
+  );
+}
+
+export function IconLogOut({ size = 13, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M6.2 2.5H3.8a1.3 1.3 0 0 0-1.3 1.3v8.4a1.3 1.3 0 0 0 1.3 1.3h2.4" />
+      <path d="M10.4 11.2L13.6 8l-3.2-3.2" />
+      <path d="M13.4 8H6.2" />
+    </svg>
+  );
+}

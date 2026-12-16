@@ -1,5 +1,10 @@
 export { App } from "./App.js";
-export { type ApiClient, ApiError, createApiClient } from "./lib/api.js";
+export {
+  type ApiClient,
+  ApiError,
+  type CreateApiClientOptions,
+  createApiClient,
+} from "./lib/api.js";
 export {
   type BuildExploreOptions,
   buildExploreGraph,
