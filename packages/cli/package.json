@@ -1,6 +1,6 @@
 {
   "name": "loredesk",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "The shared brain and task desk for your AI agents and your team.",
   "license": "MIT",
   "type": "module",

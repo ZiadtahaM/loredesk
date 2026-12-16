@@ -58,7 +58,7 @@ When running from a local repository checkout after building the CLI, point `LOR
 LOREDESK_CLI=./packages/cli/dist/bin.js node --experimental-strip-types examples/polling-runtime/runtime.ts
 ```
 
-Once the agent prints that it asked `human:patryk`, open `http://localhost:4747` (or use MCP/REST as `human:patryk`), complete that task with your answer as the result, and watch the runtime pick up the answer and finish its own task.
+Once the agent prints that it asked `human:patryk`, open `http://localhost:4747` and complete that task with your answer as the result (or via MCP/REST as `human:patryk`, claim the task first and then complete it with your answer as the result), and watch the runtime pick up the answer and finish its own task.
 
 ### Environment variables
 
