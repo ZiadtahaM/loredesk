@@ -207,6 +207,7 @@ export class LoredeskClient {
     const params = new URLSearchParams();
     if (query.actor !== undefined) params.set("actor", query.actor);
     if (query.kind !== undefined) params.set("kind", query.kind);
+    if (query.before !== undefined) params.set("before", query.before);
     if (query.limit !== undefined) params.set("limit", String(query.limit));
     const qs = params.toString();
     return this.#json("GET", `/api/v1/changes${qs ? `?${qs}` : ""}`, ListChangesOutputSchema);

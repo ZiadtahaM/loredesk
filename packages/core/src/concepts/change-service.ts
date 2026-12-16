@@ -496,8 +496,13 @@ export class ChangeService {
     });
   }
 
-  /** Lists recorded changes, newest first, optionally filtered by actor or kind. */
-  async listChanges(query: ListChangesQuery = {}): Promise<ChangeSummary[]> {
+  /**
+   * Lists a page of recorded changes, newest first, with optional actor/kind filters
+   * and cursor pagination via `before` (change id `c-<n>` or positive integer).
+   */
+  async listChangesPage(
+    query: ListChangesQuery = {},
+  ): Promise<{ changes: ChangeSummary[]; next_cursor?: string }> {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (query.actor !== undefined) {
@@ -508,9 +513,25 @@ export class ChangeService {
       clauses.push("kind = ?");
       params.push(query.kind);
     }
+    if (query.before !== undefined) {
+      const trimmed = query.before.trim();
+      const parsed =
+        parseChangeId(trimmed) ??
+        (/^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : undefined);
+      if (parsed === undefined || !Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new LoredeskError(
+          "INVALID_ID",
+          `Invalid 'before' cursor '${query.before}'; expected c-<n> or positive integer`,
+          { before: query.before },
+        );
+      }
+      clauses.push("id < ?");
+      params.push(parsed);
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
-    params.push(limit);
+    // Fetch one extra row to know whether an older page exists without a second COUNT query.
+    params.push(limit + 1);
     const rows = await this.#storage.all<{
       id: number;
       at: string;
@@ -522,7 +543,9 @@ export class ChangeService {
       `SELECT id, at, actor, kind, message, reverts FROM changes ${where} ORDER BY id DESC LIMIT ?`,
       params,
     );
-    return rows.map((row) => {
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const changes = pageRows.map((row) => {
       const summary: ChangeSummary = {
         id: formatChangeId(row.id),
         at: row.at,
@@ -533,6 +556,17 @@ export class ChangeService {
       if (row.reverts !== null) summary.reverts = formatChangeId(row.reverts);
       return summary;
     });
+    const last = changes[changes.length - 1];
+    if (hasMore && last !== undefined) {
+      return { changes, next_cursor: last.id };
+    }
+    return { changes };
+  }
+
+  /** Lists recorded changes, newest first, optionally filtered by actor, kind, or `before` cursor. */
+  async listChanges(query: ListChangesQuery = {}): Promise<ChangeSummary[]> {
+    const page = await this.listChangesPage(query);
+    return page.changes;
   }
 
   /** Runs a read-only query against the underlying storage and clock (used by domain services). */

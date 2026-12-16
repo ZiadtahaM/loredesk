@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildExploreGraph,
+  buildFolderColorMap,
   buildLocalGraph,
   computeEdgeSize,
   computeNodeSize,
@@ -146,5 +147,154 @@ describe("graph-layout", () => {
     expect(earlierGraph.getNodeAttribute("company/n-0", "y")).toBe(
       fullGraph.getNodeAttribute("company/n-0", "y"),
     );
+  });
+
+  it("produces finite, distinct coordinates and bounded sizes for local graphs at 1 and 2 hops", () => {
+    const nodes = [
+      { id: "a/one", folder: "a", degree: 5, salience: 0.9 },
+      { id: "a/two", folder: "a", degree: 2, salience: 0.5 },
+      { id: "a/three", folder: "a", degree: 1, salience: 0.4 },
+      { id: "b/one", folder: "b", degree: 2, salience: 0.6 },
+      { id: "b/two", folder: "b", degree: 1, salience: 0.3 },
+      { id: "b/three", folder: "b", degree: 2, salience: 0.5 },
+      { id: "c/hop2-a", folder: "c", degree: 1, salience: 0.2 },
+      { id: "c/hop2-b", folder: "c", degree: 1, salience: 0.8 },
+      { id: "d/hop2-c", folder: "d", degree: 1, salience: 0.4 },
+      { id: "e/disconnected", folder: "e", degree: 0, salience: 0.1 },
+    ].map((n) => ({
+      ...n,
+      title: n.id,
+      type: "Concept",
+      status: "published" as const,
+      reads: 0,
+      orphan: n.degree === 0,
+    }));
+
+    const edges1Hop = [
+      { source: "a/one", target: "a/two", weight: 0.8 },
+      { source: "a/one", target: "a/three", weight: 0.6 },
+      { source: "a/one", target: "b/one", weight: 0.5 },
+      { source: "a/one", target: "b/two", weight: 0.4 },
+      { source: "a/one", target: "b/three", weight: 0.9 },
+    ];
+
+    const data1Hop: GraphOutput = {
+      nodes: nodes.slice(0, 6),
+      edges: edges1Hop,
+      truncated: false,
+      total_nodes: 6,
+      folders: ["a", "b"],
+      types: ["Concept"],
+    };
+
+    const g1 = buildLocalGraph(data1Hop, "a/one");
+    expect(g1.order).toBe(6);
+    expect(g1.size).toBe(5);
+    const coords1: { id: string; x: number; y: number; size: number }[] = [];
+    g1.forEachNode((id, attrs) => {
+      expect(Number.isFinite(attrs.x)).toBe(true);
+      expect(Number.isFinite(attrs.y)).toBe(true);
+      expect(Number.isFinite(attrs.size)).toBe(true);
+      expect(attrs.size).toBeGreaterThanOrEqual(2.6);
+      expect(attrs.size).toBeLessThanOrEqual(18);
+      coords1.push({ id, x: attrs.x, y: attrs.y, size: attrs.size });
+    });
+    for (let i = 0; i < coords1.length; i++) {
+      for (let j = i + 1; j < coords1.length; j++) {
+        const a = coords1[i];
+        const b = coords1[j];
+        if (!a || !b) continue;
+        expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(a.size + b.size);
+      }
+    }
+
+    const data2Hop: GraphOutput = {
+      nodes,
+      edges: [
+        ...edges1Hop,
+        { source: "a/two", target: "c/hop2-a", weight: 0.5 },
+        { source: "a/two", target: "c/hop2-b", weight: 0.7 },
+        { source: "b/three", target: "d/hop2-c", weight: 0.6 },
+      ],
+      truncated: false,
+      total_nodes: nodes.length,
+      folders: ["a", "b", "c", "d", "e"],
+      types: ["Concept"],
+    };
+
+    const g2 = buildLocalGraph(data2Hop, "a/one");
+    expect(g2.order).toBe(nodes.length);
+    const coords2: { id: string; x: number; y: number; size: number }[] = [];
+    g2.forEachNode((id, attrs) => {
+      expect(Number.isFinite(attrs.x)).toBe(true);
+      expect(Number.isFinite(attrs.y)).toBe(true);
+      expect(Number.isFinite(attrs.size)).toBe(true);
+      expect(attrs.size).toBeGreaterThanOrEqual(2.6);
+      expect(attrs.size).toBeLessThanOrEqual(18);
+      coords2.push({ id, x: attrs.x, y: attrs.y, size: attrs.size });
+    });
+    for (let i = 0; i < coords2.length; i++) {
+      for (let j = i + 1; j < coords2.length; j++) {
+        const a = coords2[i];
+        const b = coords2[j];
+        if (!a || !b) continue;
+        expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(a.size + b.size);
+      }
+    }
+  });
+
+  it("assigns distinct hex colors across folders including golden-angle fallback", () => {
+    const folders = Array.from({ length: 26 }, (_, i) => `folder-${String(i).padStart(2, "0")}`);
+    const map = buildFolderColorMap(["", ...folders]);
+    expect(map.get("")).toBe("#64748b");
+    const unique = new Set<string>();
+    for (const f of folders) {
+      const c = map.get(f);
+      expect(c).toMatch(/^#[0-9a-f]{6}$/);
+      if (c) unique.add(c);
+    }
+    expect(unique.size).toBe(folders.length);
+    expect(folderColor("a", ["a", "b", "c", "company"])).not.toBe(
+      folderColor("company", ["a", "b", "c", "company"]),
+    );
+  });
+
+  it("separates nodes in Explore so nodes like a/one and a/two never overlap", () => {
+    const ids = ["a/one", "a/two", "a/three", "a/four", "b/one", "b/two", "b/three"];
+    const data: GraphOutput = {
+      nodes: ids.map((id) => ({
+        id,
+        title: id,
+        type: "Concept",
+        folder: id.split("/")[0] ?? "",
+        status: "published" as const,
+        salience: 0.7,
+        reads: 1,
+        degree: 3,
+        orphan: false,
+      })),
+      edges: [
+        { source: "a/one", target: "a/two", weight: 0.8 },
+        { source: "a/one", target: "b/three", weight: 0.5 },
+      ],
+      truncated: false,
+      total_nodes: ids.length,
+      folders: ["a", "b"],
+      types: ["Concept"],
+    };
+
+    const g = buildExploreGraph(data);
+    const placed: { id: string; x: number; y: number; size: number }[] = [];
+    g.forEachNode((id, attrs) => {
+      placed.push({ id, x: attrs.x, y: attrs.y, size: attrs.size });
+    });
+    for (let i = 0; i < placed.length; i++) {
+      for (let j = i + 1; j < placed.length; j++) {
+        const a = placed[i];
+        const b = placed[j];
+        if (!a || !b) continue;
+        expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(a.size + b.size);
+      }
+    }
   });
 });

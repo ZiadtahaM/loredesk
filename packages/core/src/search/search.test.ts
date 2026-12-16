@@ -67,6 +67,22 @@ describe("query helpers", () => {
     expect(snippet.startsWith("…")).toBe(true);
     expect(snippet.endsWith("…")).toBe(true);
     expect(makeSnippet(["zzz"], "Body text", "The description")).toBe("The description");
+
+    const mdBody = [
+      "---",
+      "type: Note",
+      "---",
+      "",
+      "# Pricing Rules",
+      "",
+      "- **Max discount**: 10% (see [Policy](../company/policy.md))",
+      "",
+      "```sh",
+      "echo approved",
+      "```",
+    ].join("\n");
+    const mdSnippet = makeSnippet(["discount"], mdBody, undefined, 200);
+    expect(mdSnippet).toBe("Pricing Rules Max discount: 10% (see Policy) echo approved");
   });
 });
 

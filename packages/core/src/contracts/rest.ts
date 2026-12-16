@@ -59,11 +59,13 @@ export const ChangeSummarySchema = z.object({
 export const ListChangesQuerySchema = z.object({
   actor: z.string().optional(),
   kind: ChangeKindSchema.optional(),
+  before: z.string().optional(),
   limit: z.number().int().min(1).max(200).optional(),
 });
 
 export const ListChangesOutputSchema = z.object({
   changes: z.array(ChangeSummarySchema),
+  next_cursor: z.string().optional(),
 });
 
 export const RevertInputSchema = z.object({

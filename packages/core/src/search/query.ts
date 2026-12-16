@@ -1,4 +1,56 @@
+import type { Content, Root, RootContent } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { foldDiacritics } from "./fold.js";
+
+const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
+
+function collectPlainText(node: Root | RootContent | Content, out: string[]): void {
+  switch (node.type) {
+    case "text":
+    case "inlineCode":
+      out.push(node.value);
+      return;
+    case "code":
+      out.push(node.value, " ");
+      return;
+    case "image":
+      if (node.alt) out.push(node.alt);
+      return;
+    case "break":
+      out.push(" ");
+      return;
+    case "thematicBreak":
+    case "html":
+    case "definition":
+      return;
+    default: {
+      if ("children" in node && Array.isArray(node.children)) {
+        const before = out.length;
+        for (const child of node.children) {
+          collectPlainText(child as Content, out);
+        }
+        if (
+          out.length > before &&
+          (node.type === "paragraph" ||
+            node.type === "heading" ||
+            node.type === "listItem" ||
+            node.type === "blockquote")
+        ) {
+          out.push(" ");
+        }
+      }
+    }
+  }
+}
+
+/** Strips YAML frontmatter and Markdown syntax into single-spaced plain text for search snippets. */
+export function stripMarkdownToPlainText(input: string): string {
+  const withoutFrontmatter = input.replace(FRONTMATTER_RE, "");
+  const tree = fromMarkdown(withoutFrontmatter);
+  const parts: string[] = [];
+  collectPlainText(tree, parts);
+  return parts.join("").replace(/\s+/g, " ").trim();
+}
 
 const MAX_TERMS = 20;
 /** Fewer matching trigrams than this share of a term's trigrams is noise, not a typo. */
@@ -77,18 +129,19 @@ export function reciprocalRankFusion(
   return scores;
 }
 
-/** A short excerpt around the first match in the body, or the description. */
+/** A short plain-text excerpt around the first match in the body, or the description. */
 export function makeSnippet(
   terms: readonly string[],
   body: string,
   description: string | undefined,
   width = 200,
 ): string {
+  const plainBody = stripMarkdownToPlainText(body);
   // Fold per code point so positions map back to the original text.
   let folded = "";
   const origin: number[] = [];
   let offset = 0;
-  for (const ch of body) {
+  for (const ch of plainBody) {
     const f = normalizeText(ch);
     for (let i = 0; i < f.length; i++) origin.push(offset);
     folded += f;
@@ -102,22 +155,21 @@ export function makeSnippet(
       if (at >= 0 && (pos < 0 || at < pos)) pos = at;
     }
   }
-  const clean = (s: string) => s.replace(/\s+/g, " ").trim();
   if (pos < 0) {
-    const fallback = description ?? body;
-    const text = clean(fallback);
-    return text.length > width ? `${text.slice(0, width).trimEnd()}…` : text;
+    const fallback = description ? stripMarkdownToPlainText(description) : plainBody;
+    return fallback.length > width ? `${fallback.slice(0, width).trimEnd()}…` : fallback;
   }
   const at = origin[pos] ?? 0;
   let start = Math.max(0, at - Math.floor(width / 3));
-  let end = Math.min(body.length, start + width);
+  let end = Math.min(plainBody.length, start + width);
   if (start > 0) {
-    const space = body.indexOf(" ", start);
+    const space = plainBody.indexOf(" ", start);
     if (space >= 0 && space < at) start = space + 1;
   }
-  if (end < body.length) {
-    const space = body.lastIndexOf(" ", end);
+  if (end < plainBody.length) {
+    const space = plainBody.lastIndexOf(" ", end);
     if (space > at) end = space;
   }
-  return `${start > 0 ? "…" : ""}${clean(body.slice(start, end))}${end < body.length ? "…" : ""}`;
+  const slice = plainBody.slice(start, end).trim();
+  return `${start > 0 ? "…" : ""}${slice}${end < plainBody.length ? "…" : ""}`;
 }

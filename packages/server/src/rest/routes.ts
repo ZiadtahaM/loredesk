@@ -418,7 +418,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // GET /api/v1/changes?actor=&kind=&limit=
+  // GET /api/v1/changes?actor=&kind=&before=&limit=
   app.get("/api/v1/changes", async (c) => {
     try {
       await actorOf(c);
@@ -426,10 +426,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const query = ListChangesQuerySchema.parse({
         actor: url.searchParams.get("actor") ?? undefined,
         kind: url.searchParams.get("kind") ?? undefined,
+        before: url.searchParams.get("before") ?? undefined,
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
       });
-      const changes = await desk.changes.listChanges(stripUndefined(query));
-      return c.json({ changes });
+      const result = await desk.changes.listChangesPage(stripUndefined(query));
+      return c.json(result);
     } catch (error) {
       return errorResponse(c, error);
     }

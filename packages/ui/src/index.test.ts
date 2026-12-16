@@ -7,7 +7,7 @@ import {
   resolveMarkdownConceptLink,
   tasksHref,
 } from "./index.js";
-import { isValidActorId, priorityLabel } from "./lib/format.js";
+import { isValidActorId, priorityLabel, stripMarkdownSnippet } from "./lib/format.js";
 
 describe("@loredesk/ui", () => {
   it("loads the package entry point", () => {
@@ -72,5 +72,32 @@ describe("@loredesk/ui", () => {
     expect(isValidActorId("invalid")).toBe(false);
     expect(priorityLabel(0)).toBe("P0 Urgent");
     expect(priorityLabel(2)).toBe("P2 Normal");
+  });
+
+  it("strips Markdown syntax and frontmatter from search snippets", () => {
+    const raw = [
+      "---",
+      "type: Policy",
+      "title: Pricing",
+      "---",
+      "",
+      "## Overview",
+      "",
+      "- **Standard**: see [Pricing](../company/pricing.md) and *discounts*",
+      "1. Run `loredesk search`",
+      "",
+      "```ts",
+      "const limit = 10;",
+      "```",
+    ].join("\n");
+    const plain = stripMarkdownSnippet(raw);
+    expect(plain).toBe(
+      "Overview Standard: see Pricing and discounts Run loredesk search const limit = 10;",
+    );
+    expect(plain).not.toContain("##");
+    expect(plain).not.toContain("**");
+    expect(plain).not.toContain("```");
+    expect(plain).not.toContain("../company/pricing.md");
+    expect(plain).not.toContain("type: Policy");
   });
 });

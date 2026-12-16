@@ -65,7 +65,10 @@ export interface ApiClient {
   history(id: string): Promise<{ id: string; revisions: HistoryEntry[] }>;
   diff(id: string, from: number, to: number): Promise<DiffOutput>;
   revert(target: string, log?: string): Promise<RevertOutput>;
-  listChanges(params?: { limit?: number }): Promise<{ changes: ChangeSummary[] }>;
+  listChanges(params?: {
+    limit?: number;
+    before?: string;
+  }): Promise<{ changes: ChangeSummary[]; next_cursor?: string }>;
   listProjects(): Promise<{ projects: ProjectSummary[] }>;
   createProject(input: ProjectCreateInput): Promise<{ id: string; version: number }>;
   listTasks(params?: {
@@ -206,8 +209,12 @@ export function createApiClient(actor: string, baseUrl = ""): ApiClient {
     listChanges: (params = {}) => {
       const qs = new URLSearchParams();
       if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params.before !== undefined) qs.set("before", params.before);
       const q = qs.toString();
-      return request<{ changes: ChangeSummary[] }>("GET", `/api/v1/changes${q ? `?${q}` : ""}`);
+      return request<{ changes: ChangeSummary[]; next_cursor?: string }>(
+        "GET",
+        `/api/v1/changes${q ? `?${q}` : ""}`,
+      );
     },
 
     listProjects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/v1/projects"),

@@ -3,7 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { Link } from "../components/Link.js";
 import type { ApiClient } from "../lib/api.js";
 import { ApiError } from "../lib/api.js";
-import { formatTimestamp, priorityLabel } from "../lib/format.js";
+import { formatTimestamp, priorityLabel, stripMarkdownSnippet } from "../lib/format.js";
 import { conceptHref, navigateTo, tasksHref } from "../lib/router.js";
 import type { ConceptListItem, OrientOutput, SearchHit } from "../lib/types.js";
 
@@ -296,7 +296,7 @@ export function HomePage({ api, initialQuery, initialFolder, onOrientLoaded }: H
                     </div>
                     {hit.snippet && (
                       <div style={{ fontSize: "13px", color: "var(--ink-secondary)" }}>
-                        {hit.snippet}
+                        {stripMarkdownSnippet(hit.snippet)}
                       </div>
                     )}
                   </div>

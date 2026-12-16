@@ -3,7 +3,7 @@ import { Link } from "../components/Link.js";
 import { type SigmaCameraController, SigmaGraph } from "../components/SigmaGraph.js";
 import type { ApiClient } from "../lib/api.js";
 import { folderLabel, formatTimestamp } from "../lib/format.js";
-import { buildExploreGraph, folderColor } from "../lib/graph-layout.js";
+import { buildExploreGraph, buildFolderColorMap, folderColor } from "../lib/graph-layout.js";
 import { conceptHref, navigateTo } from "../lib/router.js";
 import type { ChangeSummary, GraphNode, GraphOutput } from "../lib/types.js";
 
@@ -27,7 +27,7 @@ export function ExploreGraphPage({ api, initialLimit, initialAsOf }: ExploreGrap
   const [timeline, setTimeline] = useState<ChangeSummary[]>([]);
   const [asOfIndex, setAsOfIndex] = useState<number | null>(null); // null = live latest
   const [playing, setPlaying] = useState(false);
-  const [playSpeedMs, setPlaySpeedMs] = useState<number>(700);
+  const [playSpeedMs, setPlaySpeedMs] = useState<number>(1000);
 
   // Graph data
   const [data, setData] = useState<GraphOutput | null>(null);
@@ -39,23 +39,38 @@ export function ExploreGraphPage({ api, initialLimit, initialAsOf }: ExploreGrap
   const controllerRef = useRef<SigmaCameraController | null>(null);
   const requestIdRef = useRef(0);
 
-  // Load change history for the as_of time slider (oldest first)
+  // Load full change history via cursor pagination for the as_of time slider (oldest first)
   useEffect(() => {
     let alive = true;
-    api
-      .listChanges({ limit: 200 })
-      .then((res) => {
+    const loadAllChanges = async () => {
+      try {
+        const collected: ChangeSummary[] = [];
+        let before: string | undefined;
+        // Safety cap prevents infinite loops on malformed cursors (500 * 200 = 100k changes)
+        for (let page = 0; page < 500; page++) {
+          const res = await api.listChanges({
+            limit: 200,
+            ...(before !== undefined ? { before } : {}),
+          });
+          if (!alive) return;
+          collected.push(...res.changes);
+          if (!res.next_cursor || res.next_cursor === before || res.changes.length === 0) {
+            break;
+          }
+          before = res.next_cursor;
+        }
         if (!alive) return;
-        const chronological = [...res.changes].reverse();
+        const chronological = [...collected].reverse();
         setTimeline(chronological);
         if (initialAsOf) {
           const idx = chronological.findIndex((c) => c.id === initialAsOf);
           if (idx >= 0) setAsOfIndex(idx);
         }
-      })
-      .catch(() => {
+      } catch {
         if (alive) setTimeline([]);
-      });
+      }
+    };
+    void loadAllChanges();
     return () => {
       alive = false;
     };
@@ -161,6 +176,11 @@ export function ExploreGraphPage({ api, initialLimit, initialAsOf }: ExploreGrap
     if (!data) return null;
     return buildExploreGraph(data, { hideOrphans, stableFolders });
   }, [data, hideOrphans, stableFolders]);
+
+  const folderColorMap = useMemo(() => {
+    const all = stableFolders.length > 0 ? stableFolders : (data?.folders ?? []);
+    return buildFolderColorMap([...all, ...(data?.folders ?? [])]);
+  }, [stableFolders, data]);
 
   const selectedNode: GraphNode | undefined = useMemo(() => {
     if (!data || !selectedNodeId) return undefined;
@@ -324,7 +344,10 @@ export function ExploreGraphPage({ api, initialLimit, initialAsOf }: ExploreGrap
                   class={`filter-pill${active ? " active" : ""}`}
                   onClick={() => toggleFolder(folder)}
                 >
-                  <span class="swatch" style={{ background: folderColor(folder) }} />
+                  <span
+                    class="swatch"
+                    style={{ background: folderColorMap.get(folder) ?? folderColor(folder) }}
+                  />
                   <span class="mono">{folderLabel(folder)}</span>
                 </button>
               );
@@ -462,13 +485,13 @@ export function ExploreGraphPage({ api, initialLimit, initialAsOf }: ExploreGrap
           <select
             aria-label="Replay speed"
             class="select"
-            style={{ width: "auto" }}
-            value={playSpeedMs}
+            style={{ width: "auto", flexShrink: 0 }}
+            value={String(playSpeedMs)}
             onChange={(e) => setPlaySpeedMs(Number(e.currentTarget.value))}
           >
-            <option value={1000}>1×</option>
-            <option value={500}>2×</option>
-            <option value={220}>4×</option>
+            <option value="1000">1×</option>
+            <option value="500">2×</option>
+            <option value="220">4×</option>
           </select>
 
           <input

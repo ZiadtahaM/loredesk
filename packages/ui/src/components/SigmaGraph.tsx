@@ -25,12 +25,25 @@ float sdf_orphan(vec2 uv, float size) {
   };
 }
 
+interface CustomGraphState {
+  dimUnmatched: boolean;
+}
+
+type LoredeskSigma = Sigma<
+  SigmaNodeAttributes,
+  SigmaEdgeAttributes,
+  Record<string, unknown>,
+  Record<string, never>,
+  Record<string, never>,
+  CustomGraphState
+>;
+
 export interface SigmaCameraController {
   zoomIn(): void;
   zoomOut(): void;
   reset(): void;
   focusNode(nodeId: string): void;
-  getSigma(): Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null;
+  getSigma(): LoredeskSigma | null;
 }
 
 export interface SigmaGraphProps {
@@ -42,6 +55,8 @@ export interface SigmaGraphProps {
   labelRenderedSizeThreshold?: number;
   selectedNodeId?: string | null;
   highlightQuery?: string;
+  /** Dim nodes/edges outside the highlighted selection/search set (default true). */
+  dimUnmatched?: boolean;
   onClickNode?: (nodeId: string) => void;
   onDoubleClickNode?: (nodeId: string) => void;
   onClickStage?: () => void;
@@ -55,15 +70,18 @@ export function SigmaGraph({
   labelRenderedSizeThreshold = 8,
   selectedNodeId = null,
   highlightQuery = "",
+  dimUnmatched = true,
   onClickNode,
   onDoubleClickNode,
   onClickStage,
   onControllerReady,
 }: SigmaGraphProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const sigmaRef = useRef<Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null>(null);
+  const sigmaRef = useRef<LoredeskSigma | null>(null);
   const latestGraphRef = useRef(graph);
   latestGraphRef.current = graph;
+  const prevHighlightedRef = useRef<Set<string>>(new Set());
+  const prevHighlightedEdgesRef = useRef<Set<string>>(new Set());
   const [readyTick, setReadyTick] = useState(0);
   const [webglError, setWebglError] = useState<string | null>(null);
 
@@ -75,13 +93,16 @@ export function SigmaGraph({
   clickStageRef.current = onClickStage;
   const controllerReadyRef = useRef(onControllerReady);
   controllerReadyRef.current = onControllerReady;
+  const dimUnmatchedRef = useRef(dimUnmatched);
+  dimUnmatchedRef.current = dimUnmatched;
 
   // Lazy-load Sigma WebGL2 bundle once per mounted container, then swap graphs via setGraph().
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     let disposed = false;
-    let instance: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null = null;
+    let instance: LoredeskSigma | null = null;
+    let resizeObserver: ResizeObserver | null = null;
 
     void Promise.all([import("sigma"), import("sigma/rendering")])
       .then(([sigmaMod, renderingMod]) => {
@@ -91,38 +112,80 @@ export function SigmaGraph({
         const { sdfCircle } = renderingMod;
         const initialGraph = latestGraphRef.current;
 
-        instance = new SigmaCtor<SigmaNodeAttributes, SigmaEdgeAttributes>(
-          initialGraph,
-          containerRef.current,
-          {
-            primitives: {
-              nodes: {
-                shapes: [sdfCircle(), sdfOrphanRing()],
-              },
-            },
-            styles: {
-              nodes: {
-                ...DEFAULT_STYLES.nodes,
-                shape: { attribute: "shape", defaultValue: "circle" },
-              },
-              edges: DEFAULT_STYLES.edges,
-            },
-            settings: {
-              renderLabels,
-              labelRenderedSizeThreshold,
-              hideEdgesOnMove: initialGraph.order > 1500,
-              hideLabelsOnMove: initialGraph.order > 1000,
-              antialiasEdges: initialGraph.order <= 1500,
-              antialiasNodes: initialGraph.order <= 2500,
-              pickingDownSizingRatio: initialGraph.order > 1500 ? 4 : 2,
-              allowInvalidContainer: true,
-              stagePadding: 28,
+        instance = new SigmaCtor<
+          SigmaNodeAttributes,
+          SigmaEdgeAttributes,
+          Record<string, unknown>,
+          Record<string, never>,
+          Record<string, never>,
+          CustomGraphState
+        >(initialGraph, containerRef.current, {
+          customGraphState: {
+            dimUnmatched: dimUnmatchedRef.current,
+          },
+          primitives: {
+            nodes: {
+              shapes: [sdfCircle(), sdfOrphanRing()],
             },
           },
-        );
+          styles: {
+            nodes: {
+              ...DEFAULT_STYLES.nodes,
+              shape: { attribute: "shape", defaultValue: "circle" },
+              depth: (_attrs, state) =>
+                state.isHovered || state.isHighlighted ? "topNodes" : "nodes",
+              opacity: (_attrs, state, graphState) =>
+                graphState.dimUnmatched &&
+                graphState.hasHighlighted &&
+                !state.isHighlighted &&
+                !state.isHovered
+                  ? 0.2
+                  : 1,
+            },
+            edges: {
+              ...DEFAULT_STYLES.edges,
+              color: (attrs, state) => (state.isHighlighted ? "#64748b" : attrs.color),
+              opacity: (_attrs, state, graphState) =>
+                graphState.dimUnmatched &&
+                graphState.hasHighlighted &&
+                !state.isHighlighted &&
+                !state.isHovered
+                  ? 0.15
+                  : 1,
+            },
+          },
+          settings: {
+            renderLabels,
+            labelRenderedSizeThreshold,
+            // Node and edge sizes are computed in screen pixels; Sigma 4 defaults to "positions"
+            // which scales sizes by graphToViewportRatio and balloons small-coordinate graphs.
+            itemSizesReference: "screen",
+            autoRescaleContent: renderLabels && initialGraph.order <= 60 ? "labels" : "nodes",
+            hideEdgesOnMove: initialGraph.order > 1500,
+            hideLabelsOnMove: initialGraph.order > 1000,
+            antialiasEdges: initialGraph.order <= 1500,
+            antialiasNodes: initialGraph.order <= 2500,
+            pickingDownSizingRatio: initialGraph.order > 1500 ? 4 : 2,
+            allowInvalidContainer: true,
+            stagePadding: 28,
+          },
+        });
 
         setWebglError(null);
         sigmaRef.current = instance;
+        prevHighlightedRef.current = new Set();
+        prevHighlightedEdgesRef.current = new Set();
+
+        const mounted = instance;
+        if (typeof ResizeObserver !== "undefined") {
+          resizeObserver = new ResizeObserver(() => {
+            if (!disposed) {
+              mounted.resize();
+              mounted.scheduleRender();
+            }
+          });
+          resizeObserver.observe(containerRef.current);
+        }
 
         instance.on("clickNode", ({ node }) => {
           clickNodeRef.current?.(node);
@@ -137,7 +200,6 @@ export function SigmaGraph({
           clickStageRef.current?.();
         });
 
-        const mounted = instance;
         controllerReadyRef.current?.({
           zoomIn: () => {
             void mounted.getCamera().zoomIn({ duration: 200 });
@@ -168,8 +230,11 @@ export function SigmaGraph({
 
     return () => {
       disposed = true;
+      resizeObserver?.disconnect();
       controllerReadyRef.current?.(null);
       sigmaRef.current = null;
+      prevHighlightedRef.current = new Set();
+      prevHighlightedEdgesRef.current = new Set();
       instance?.kill();
     };
     // Mount once; subsequent graph/style updates run in the effects below.
@@ -183,10 +248,15 @@ export function SigmaGraph({
     const prevCamera = preserveCamera ? instance.getCamera().getState() : null;
     if (instance.getGraph() !== graph) {
       instance.setGraph(graph);
+      // setGraph resets internal node/edge states, so clear incremental diff caches
+      prevHighlightedRef.current = new Set();
+      prevHighlightedEdgesRef.current = new Set();
     }
     instance.setSettings({
       renderLabels,
       labelRenderedSizeThreshold,
+      itemSizesReference: "screen",
+      autoRescaleContent: renderLabels && graph.order <= 60 ? "labels" : "nodes",
       hideEdgesOnMove: graph.order > 1500,
       hideLabelsOnMove: graph.order > 1000,
       antialiasEdges: graph.order <= 1500,
@@ -201,18 +271,25 @@ export function SigmaGraph({
     instance.refresh();
   }, [graph, preserveCamera, renderLabels, labelRenderedSizeThreshold, readyTick]);
 
-  const prevHighlightedRef = useRef<Set<string>>(new Set());
-
-  // Apply selection & search highlighting via Sigma 4 node state (only touch changed nodes)
+  // Apply selection, neighbor & search highlighting via Sigma 4 node/edge state (incremental)
   useEffect(() => {
     const instance = sigmaRef.current;
     if (!instance) return;
     const g = instance.getGraph();
     const query = highlightQuery.trim().toLowerCase();
 
+    instance.setGraphState({ dimUnmatched });
+
     const nextHighlighted = new Set<string>();
+    const nextHighlightedEdges = new Set<string>();
     if (selectedNodeId && g.hasNode(selectedNodeId)) {
       nextHighlighted.add(selectedNodeId);
+      for (const neighbor of g.neighbors(selectedNodeId)) {
+        nextHighlighted.add(neighbor);
+      }
+      for (const edge of g.edges(selectedNodeId)) {
+        nextHighlightedEdges.add(edge);
+      }
     }
     if (query !== "") {
       g.forEachNode((node, attrs) => {
@@ -222,23 +299,39 @@ export function SigmaGraph({
       });
     }
 
-    const prev = prevHighlightedRef.current;
+    const prevNodes = prevHighlightedRef.current;
     let changed = false;
-    for (const node of prev) {
+    for (const node of prevNodes) {
       if (!nextHighlighted.has(node) && g.hasNode(node)) {
         instance.setNodeState(node, { isHighlighted: false });
         changed = true;
       }
     }
     for (const node of nextHighlighted) {
-      if (!prev.has(node) && g.hasNode(node)) {
+      if (!prevNodes.has(node) && g.hasNode(node)) {
         instance.setNodeState(node, { isHighlighted: true });
         changed = true;
       }
     }
     prevHighlightedRef.current = nextHighlighted;
+
+    const prevEdges = prevHighlightedEdgesRef.current;
+    for (const edge of prevEdges) {
+      if (!nextHighlightedEdges.has(edge) && g.hasEdge(edge)) {
+        instance.setEdgeState(edge, { isHighlighted: false });
+        changed = true;
+      }
+    }
+    for (const edge of nextHighlightedEdges) {
+      if (!prevEdges.has(edge) && g.hasEdge(edge)) {
+        instance.setEdgeState(edge, { isHighlighted: true });
+        changed = true;
+      }
+    }
+    prevHighlightedEdgesRef.current = nextHighlightedEdges;
+
     if (changed) instance.refresh();
-  }, [graph, selectedNodeId, highlightQuery, readyTick]);
+  }, [graph, selectedNodeId, highlightQuery, dimUnmatched, readyTick]);
 
   if (webglError) {
     return (

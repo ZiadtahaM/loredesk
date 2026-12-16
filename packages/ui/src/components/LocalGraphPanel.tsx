@@ -79,6 +79,7 @@ export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelP
             renderLabels
             labelRenderedSizeThreshold={0}
             selectedNodeId={conceptId}
+            dimUnmatched={false}
             onClickNode={(nodeId) => {
               if (nodeId !== conceptId) onNavigate(nodeId);
             }}

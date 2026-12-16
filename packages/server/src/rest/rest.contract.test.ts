@@ -919,4 +919,49 @@ describe("REST API contract tests", () => {
       ).actor,
     ).toBe("agent:real");
   });
+
+  it("paginates GET /api/v1/changes with before cursor down to c-1", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    for (let i = 1; i <= 5; i++) {
+      await desk.changes.write("human:patryk", {
+        id: `notes/n-${i}`,
+        type: "Note",
+        body: `Note ${i}`,
+        log: `write ${i}`,
+      });
+    }
+
+    const app = createApp({ desk });
+
+    // Page through 2 at a time using next_cursor
+    const seen: string[] = [];
+    let before: string | undefined;
+    for (let guard = 0; guard < 10; guard++) {
+      const qs = new URLSearchParams({ limit: "2" });
+      if (before) qs.set("before", before);
+      const res = await req(app, "GET", `/api/v1/changes?${qs.toString()}`);
+      expect(res.status).toBe(200);
+      const page = ListChangesOutputSchema.parse(await res.json());
+      seen.push(...page.changes.map((ch) => ch.id));
+      if (!page.next_cursor) break;
+      before = page.next_cursor;
+    }
+    expect(seen).toEqual(["c-5", "c-4", "c-3", "c-2", "c-1"]);
+
+    // Numeric `before` cursor is also accepted
+    const numRes = await req(app, "GET", "/api/v1/changes?before=3&limit=10");
+    expect(numRes.status).toBe(200);
+    const numPage = ListChangesOutputSchema.parse(await numRes.json());
+    expect(numPage.changes.map((ch) => ch.id)).toEqual(["c-2", "c-1"]);
+    expect(numPage.next_cursor).toBeUndefined();
+
+    // Invalid cursor -> 400 INVALID_ID
+    const badRes = await req(app, "GET", "/api/v1/changes?before=bad");
+    expect(badRes.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await badRes.json()).error.code).toBe("INVALID_ID");
+  });
 });

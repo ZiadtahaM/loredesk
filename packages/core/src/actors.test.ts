@@ -141,6 +141,22 @@ describe("ActorService and ChangeService draft-only mode", () => {
       const agentOnly = await desk.changes.listChanges({ actor: "agent:sales", kind: "write" });
       expect(agentOnly).toHaveLength(1);
       expect(agentOnly[0]?.id).toBe("c-1");
+
+      // listChangesPage cursor pagination with `before` (c-<n> and numeric)
+      const page1 = await desk.changes.listChangesPage({ limit: 1 });
+      expect(page1.changes.map((c) => c.id)).toEqual(["c-2"]);
+      expect(page1.next_cursor).toBe("c-2");
+
+      const page2 = await desk.changes.listChangesPage({ limit: 1, before: page1.next_cursor });
+      expect(page2.changes.map((c) => c.id)).toEqual(["c-1"]);
+      expect(page2.next_cursor).toBeUndefined();
+
+      const numericBefore = await desk.changes.listChangesPage({ limit: 10, before: "2" });
+      expect(numericBefore.changes.map((c) => c.id)).toEqual(["c-1"]);
+
+      await expect(desk.changes.listChangesPage({ before: "not-a-cursor" })).rejects.toMatchObject({
+        code: "INVALID_ID",
+      } satisfies Partial<LoredeskError>);
     } finally {
       await desk.close();
     }

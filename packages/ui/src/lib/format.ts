@@ -1,3 +1,56 @@
+import type { Content, Root, RootContent } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
+
+const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
+
+function collectPlainText(node: Root | RootContent | Content, out: string[]): void {
+  switch (node.type) {
+    case "text":
+    case "inlineCode":
+      out.push(node.value);
+      return;
+    case "code":
+      out.push(node.value, " ");
+      return;
+    case "image":
+      if (node.alt) out.push(node.alt);
+      return;
+    case "break":
+      out.push(" ");
+      return;
+    case "thematicBreak":
+    case "html":
+    case "definition":
+      return;
+    default: {
+      if ("children" in node && Array.isArray(node.children)) {
+        const before = out.length;
+        for (const child of node.children) {
+          collectPlainText(child as Content, out);
+        }
+        if (
+          out.length > before &&
+          (node.type === "paragraph" ||
+            node.type === "heading" ||
+            node.type === "listItem" ||
+            node.type === "blockquote")
+        ) {
+          out.push(" ");
+        }
+      }
+    }
+  }
+}
+
+/** Strips YAML frontmatter and Markdown syntax into single-spaced plain text for search snippets. */
+export function stripMarkdownSnippet(input: string): string {
+  const withoutFrontmatter = input.replace(FRONTMATTER_RE, "");
+  const tree = fromMarkdown(withoutFrontmatter);
+  const parts: string[] = [];
+  collectPlainText(tree, parts);
+  return parts.join("").replace(/\s+/g, " ").trim();
+}
+
 export function formatTimestamp(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
