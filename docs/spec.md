@@ -146,11 +146,11 @@ Locally, `--as` sets the actor. In shared or cloud mode each actor has its own t
    ▲  ◀── lease expires / release ──┘   │
    │                                     ├─ state=cancelled ─▶ cancelled
    │                                     └─ creates subtask with blocks=self ─▶ blocked
-   └──────────── all blocking subtasks done ◀──────────────────────────────────┘
+   └────── all blocking subtasks done or cancelled ◀───────────────────────────┘
 ```
 
 - **Claiming is atomic** and leased (default 15 min, extendable). Two agents never work the same task.
-- **Blocking subtasks** are how an agent asks for help: it creates a task for `human:patryk` with `blocks: <my task>`. Its own task goes to `blocked`. When the human finishes, the parent returns to `open` and the original agent gets an event in its `inbox`.
+- **Blocking subtasks** are how an agent asks for help: it creates a task for `human:patryk` with `blocks: <my task>`. Its own task goes to `blocked`. When all blocking tasks are done or cancelled, the waiting task returns to `open` and the original agent gets an event in its `inbox`.
 
 ### Versioning without pull requests
 
@@ -598,7 +598,7 @@ Errors: `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 |---|---|---|
 | `parent` | structure: this story belongs to that epic | progress rolls up on `read` (`task.children`); a parent auto-completes (`task.done` with `auto: true`) when all children are done or cancelled |
 | `depends_on` | order: do X before Y | Y is not `ready` and never returned by `task_claim` until X is done, cancelled or removed (emits `task.ready`) |
-| `blocks` | someone waits for this answer | the waiting task goes to `blocked` and returns to `open` when this one is done |
+| `blocks` | someone waits for this answer | the waiting task goes to `blocked` and returns to `open` when every task blocking it is done or cancelled |
 
 ### `task_claim`
 
@@ -633,7 +633,9 @@ Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (ex
 { id: string; state: string; unblocked_parent?: string }
 ```
 
-Errors: `INVALID_TRANSITION`, `LEASE_HELD`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
+Transitioning to `done` requires the task to be `claimed` (parents still auto-complete when all their children finish). Cancellation is allowed from `open`, `claimed`, or `blocked`, but a task assigned to another actor cannot be marked `done` or `cancelled` (`NOT_ASSIGNED_TO_YOU`).
+
+Errors: `INVALID_TRANSITION`, `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
 ### `inbox`
 
@@ -656,7 +658,7 @@ You get events for: tasks assigned to you, tasks you created, tasks you blocked 
 Private short-term memory. Not OKF, not versioned, invisible to other agents (the sleeper may read it only if you enable `--sleep-reads-scratch`).
 
 - `agent` scope (default): notes for yourself, expire after 7 days unless you set `ttl`.
-- `task` scope (pass `task`): working state that lives as long as the task and comes back in `task_claim`. Save it before you block on a human, get it back when you resume.
+- `task` scope (pass `task`): working state that comes back in `task_claim` and remains after the task is marked `done` or `cancelled`, for as long as the task exists (no TTL). Save it before you block on a human, get it back when you resume.
 
 ```ts
 // input
@@ -671,7 +673,7 @@ Private short-term memory. Not OKF, not versioned, invisible to other agents (th
   usage: { bytes: number; keys: number; max_bytes: number; max_keys: number } }
 ```
 
-Errors: `SCRATCH_QUOTA` (default 1 MB and 500 keys per agent), `NOT_FOUND`.
+Errors: `SCRATCH_QUOTA` (default 1 MB and 500 keys per agent), `NOT_FOUND`, `INVALID_ID`, `INVALID_ARGUMENT` (invalid or overflowing `ttl`, `ttl` in task scope, missing or non-JSON-serialisable `value`).
 
 ### Sleeper tools
 

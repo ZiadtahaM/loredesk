@@ -85,7 +85,7 @@ function utf8Bytes(value: string): number {
 /** Parses a duration string like "2d", "12h", "30m", "1d12h" into milliseconds. */
 export function parseTtl(ttl: string): number {
   if (typeof ttl !== "string" || !TTL_FULL.test(ttl)) {
-    throw new TypeError(`Invalid scratch ttl: '${String(ttl)}'`);
+    throw new LoredeskError("INVALID_ARGUMENT", `Invalid scratch ttl: '${String(ttl)}'`, { ttl });
   }
   let total = 0;
   for (const match of ttl.matchAll(TTL_PART)) {
@@ -93,15 +93,15 @@ export function parseTtl(ttl: string): number {
     const unit = match[2] ?? "";
     const factor = TTL_UNITS[unit];
     if (!Number.isSafeInteger(amount) || factor === undefined) {
-      throw new TypeError(`Invalid scratch ttl: '${ttl}'`);
+      throw new LoredeskError("INVALID_ARGUMENT", `Invalid scratch ttl: '${ttl}'`, { ttl });
     }
     total += amount * factor;
     if (!Number.isSafeInteger(total)) {
-      throw new TypeError(`Scratch ttl is too large: '${ttl}'`);
+      throw new LoredeskError("INVALID_ARGUMENT", `Scratch ttl is too large: '${ttl}'`, { ttl });
     }
   }
   if (total <= 0) {
-    throw new TypeError(`Scratch ttl must be positive: '${ttl}'`);
+    throw new LoredeskError("INVALID_ARGUMENT", `Scratch ttl must be positive: '${ttl}'`, { ttl });
   }
   return total;
 }
@@ -125,11 +125,18 @@ export function validateScratchKey(key: unknown): string {
 
 function serializeValue(value: unknown): string {
   if (value === undefined) {
-    throw new TypeError("Scratch value is required for set");
+    throw new LoredeskError("INVALID_ARGUMENT", "Scratch value is required for set");
   }
-  const serialized = JSON.stringify(value);
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(value);
+  } catch (error) {
+    throw new LoredeskError("INVALID_ARGUMENT", "Scratch value must be JSON-serialisable", {
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
   if (serialized === undefined) {
-    throw new TypeError("Scratch value must be JSON-serialisable");
+    throw new LoredeskError("INVALID_ARGUMENT", "Scratch value must be JSON-serialisable");
   }
   return serialized;
 }
@@ -137,7 +144,9 @@ function serializeValue(value: unknown): string {
 function addMs(iso: string, ms: number): string {
   const date = new Date(Date.parse(iso) + ms);
   if (Number.isNaN(date.getTime())) {
-    throw new TypeError(`Scratch ttl overflowed date range: ${ms}ms`);
+    throw new LoredeskError("INVALID_ARGUMENT", `Scratch ttl overflowed date range: ${ms}ms`, {
+      ms,
+    });
   }
   return date.toISOString();
 }
@@ -266,7 +275,10 @@ export class ScratchService {
           const serialized = serializeValue(input.value);
           if (scope === "task") {
             if (input.ttl !== undefined) {
-              throw new TypeError("ttl is only supported in agent scope");
+              throw new LoredeskError("INVALID_ARGUMENT", "ttl is only supported in agent scope", {
+                task: taskId,
+                ttl: input.ttl,
+              });
             }
             const exists = await tx.get<{ ok: number }>(
               "SELECT 1 AS ok FROM tasks WHERE concept_id = ?",
