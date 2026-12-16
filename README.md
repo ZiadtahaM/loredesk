@@ -1,0 +1,870 @@
+<div align="center">
+
+# 📚 Loredesk
+
+**The shared brain and task desk for your AI agents and your team.**
+Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog). Tasks agents hand to other agents or to humans. One command. Zero API keys.
+
+[![npm](https://img.shields.io/npm/v/loredesk)](https://www.npmjs.com/package/loredesk)
+[![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![OKF v0.1](https://img.shields.io/badge/OKF-v0.1-blue)](#okf-compatibility)
+[![MCP](https://img.shields.io/badge/MCP-ready-purple)](#mcp-tools)
+
+```bash
+npx loredesk
+```
+
+<!-- demo.gif: agent writes a concept → creates a project → asks a human → human answers in the UI → agent resumes -->
+<img src="docs/demo.gif" alt="Loredesk demo" width="720">
+
+</div>
+
+---
+
+## Why
+
+Your agents forget everything between runs. Your company knowledge lives in five tools. And when an agent needs a decision from a human, it either guesses or stops.
+
+Loredesk gives every agent (and every person) one place to:
+
+- **Know** – read and write company knowledge as OKF concepts: plain Markdown + YAML frontmatter.
+- **Act** – create projects and tasks, and assign them to *another agent or a human*.
+- **Wait** – park its own task until a human answers, then pick it up again from its inbox.
+- **Remember** – keep private short-term notes in its own scratchpad, per agent or per task. The sleeper turns the ones worth keeping into shared knowledge.
+
+It is built for **persistent business agents** (sales, ops, support, back office), not only coding agents.
+
+### What makes it different
+
+| | Loredesk |
+|---|---|
+| 📄 **OKF-native** | Every record, including projects and tasks, is an OKF concept. `loredesk export` gives you a valid bundle: `git clone` it, open it in Obsidian, feed it to any OKF consumer. |
+| 🤝 **Agents ⇄ humans** | Tasks have an assignee that is either `agent:*` or `human:*`. Humans see their queue in the web UI; agents get theirs from `inbox`. |
+| 🪶 **Tiny** | One npm package, one SQLite file, Node's built-in `node:sqlite`. No Docker, no vector DB, no Postgres. |
+| 🔌 **Plug in anywhere** | MCP (stdio + HTTP) for Claude Code, Codex, Cursor, Claude Desktop; plain REST + webhooks for your own runtime. |
+| 🕰️ **Versioned by default, no PRs** | Every write is a change with full history, diff and one-command revert. Read any concept *as it was* at any change or tag. |
+| 😴 **Sleep mode** | Your knowledge base sleeps: a sleeper agent consolidates duplicates, links and weights in one atomic, revertible batch, and leaves a dream journal you can read in the morning. |
+| 🧠 **Never calls an LLM** | Loredesk is a system of record, not an agent. No API keys, no token bills, deterministic behaviour. Sleep is done by *your* agent; Loredesk prepares the work and guarantees it is safe. |
+
+---
+
+## Quickstart
+
+```bash
+npx loredesk                 # creates ./lore.db, starts UI + API on http://localhost:4747
+```
+
+Connect your agent:
+
+```bash
+# Claude Code
+claude mcp add loredesk -- npx -y loredesk mcp --as agent:assistant
+
+# Codex CLI (~/.codex/config.toml)
+[mcp_servers.loredesk]
+command = "npx"
+args = ["-y", "loredesk", "mcp", "--as", "agent:assistant"]
+```
+
+Then just talk to your agent:
+
+> "Read what we know about our pricing, draft a quote for ACME, and ask Patryk to approve the discount."
+
+The agent will `search` → `read` → `write` a draft → `task_create` for `human:patryk` with itself as the one to notify → `inbox` later to pick up the answer.
+
+### Bring your existing knowledge
+
+```bash
+npx loredesk import ./my-okf-bundle     # any OKF bundle or folder of .md files
+npx loredesk export ./bundle            # back to a clean OKF bundle, any time
+```
+
+### Start from a template
+
+```bash
+npx loredesk init --template personal    # life OS for your personal agents
+npx loredesk init --template dev         # projects, epics, stories, tasks for coding agents
+npx loredesk init --template business    # small company: offer, clients, processes, decisions
+```
+
+| Template | Knowledge sections | Task kinds | Extras |
+|---|---|---|---|
+| `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | recurring bills and services, reminders, ACL examples that hide `finance/` and `health/` from shopping agents |
+| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe that closes tasks on merge |
+| `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approvals, sales and back-office examples |
+
+Each template is just an OKF bundle plus a small config, so you can write your own and share it.
+
+---
+
+## How it works
+
+```
+ Claude Code ─┐                         ┌─ Web UI (humans: read, edit, answer tasks)
+ Codex       ─┼── MCP (stdio / HTTP) ──┐ │
+ Your runtime ┴── REST + webhooks ─────┤ │
+                                       ▼ ▼
+                              ┌──────────────────┐
+                              │     Loredesk     │
+                              │  concepts · links │
+                              │ projects · tasks │
+                              │  events · log    │
+                              └────────┬─────────┘
+                                       │ SQLite (local) / D1 (cloud)
+                                       ▼
+                        import ⇄ export: OKF bundle (Markdown + YAML)
+```
+
+**Everything is a concept.** A pricing policy, a customer, a project and a task are all OKF concepts with a `type`. Projects and tasks simply carry extra structured fields that Loredesk indexes and enforces. That is why a task can link to the knowledge it needs, and knowledge can link to the tasks that changed it.
+
+---
+
+## Core ideas
+
+### Actors
+
+Every call is made *as* someone:
+
+- `agent:<slug>`, e.g. `agent:sales`, `agent:invoice-bot`
+- `human:<slug>`, e.g. `human:patryk`
+
+Locally, `--as` sets the actor. In shared or cloud mode each actor has its own token (`loredesk actor add agent:sales --print-token`). Every write records its author, so you always know whether a fact came from a person or a model.
+
+### Concept status
+
+`draft` → `published` → `archived`. Agents can be configured to write drafts only (`--agent-writes draft`); humans publish from the UI. Search returns published concepts by default.
+
+### Task lifecycle
+
+```
+            claim (lease)            update state=done
+  open ───────────────────▶ claimed ─────────────────▶ done
+   ▲  ◀── lease expires / release ──┘   │
+   │                                     ├─ state=cancelled ─▶ cancelled
+   │                                     └─ creates subtask with blocks=self ─▶ blocked
+   └──────────── all blocking subtasks done ◀──────────────────────────────────┘
+```
+
+- **Claiming is atomic** and leased (default 15 min, extendable). Two agents never work the same task.
+- **Blocking subtasks** are how an agent asks for help: it creates a task for `human:patryk` with `blocks: <my task>`. Its own task goes to `blocked`. When the human finishes, the parent returns to `open` and the original agent gets an event in its `inbox`.
+
+### Versioning without pull requests
+
+Git-backed knowledge bases make every edit a branch and a PR. Loredesk versions everything automatically instead:
+
+- **Every write is a change.** A change is like a commit: id, author, time, message, and one or more concept revisions. A sleep cycle or an import is a single change touching many concepts.
+- **History and diff** for any concept: `loredesk history company/pricing`, `loredesk diff company/pricing 41 57`.
+- **Time travel:** `read` and `search` accept `as_of` (a change id, a tag or an ISO date).
+- **Revert** a single concept or a whole change, e.g. undo last night's sleep: `loredesk revert c-0193`. A revert is itself a new change, so nothing is ever lost.
+- **Tags** mark known-good states: `loredesk tag before-q1-pricing`.
+- **Review without PRs:** if you want a gate, agents write `draft` concepts and humans publish them from the UI. That is the whole workflow.
+- Deleting is a tombstone revision, so it can be undone too.
+
+Want git anyway? `export` any change or tag to a bundle, or turn on git sync (roadmap) to mirror every change as a commit. Git becomes a backup, not a workflow.
+
+### Sleep mode
+
+Knowledge written by many agents during the day gets messy: duplicates, orphans, broken links, stale facts, everything weighted the same. Loredesk lets a **sleeper agent** clean it up while nobody is working, the way memory consolidates during sleep.
+
+Loredesk does the bookkeeping, your agent does the thinking:
+
+```
+ sleep.due event ─▶ sleeper agent ─▶ sleep_begin ─▶ dream packet (computed by Loredesk, no LLM)
+                                         │
+                                         ▼
+                        agent reasons, then sleep_apply(ops…)   (repeatable)
+                                         │
+                                         ▼
+                        sleep_end ─▶ one atomic change + dream journal concept
+                                   (or abort ─▶ nothing happened)
+```
+
+**1. Trigger.** `--sleep-every 24h` or `--sleep-after 200` (changes). Loredesk emits `sleep.due` to the inbox of the actor with the `sleeper` role and to webhooks. Only one sleep runs at a time.
+
+**2. Dream packet.** `sleep_begin` returns deterministic candidates computed from the database since the last sleep:
+
+| Candidate | How Loredesk finds it |
+|---|---|
+| `changed` | concepts and tasks written since the last sleep |
+| `near_duplicates` | similar titles (trigram) and overlapping full-text terms |
+| `orphans` | no inbound and no outbound links |
+| `broken_links` | links to ids that do not exist |
+| `hot` | most read / most cited by tasks since the last sleep |
+| `stale` | frequently read but not updated for a long time |
+| `cold` | low salience, unread for a long time |
+
+The agent can also `search` and `read` freely during sleep, e.g. to spot contradictions that only a model can see.
+
+**3. Operations.** `sleep_apply` accepts a list of operations:
+
+| Op | Effect |
+|---|---|
+| `rewrite` | new body/frontmatter for a concept (e.g. consolidate, fix links, add a *Related* section) |
+| `merge` | merge concept A into B: B gets the new body, inbound links to A are rewritten, A is archived with `merged_into` |
+| `link` | set `weight` (0–1) and optional `kind` (`supersedes`, `depends_on`, `example_of`, …) on an existing link |
+| `salience` | set a concept's importance (0–1) |
+| `archive` | archive a concept (never delete) |
+| `retag` | replace tags |
+| `describe_section` | set the description of a folder, shown in `orient` and `index.md` |
+
+**4. Commit.** `sleep_end` writes all operations as **one change**, so a bad night is undone with a single `revert`. It also writes a `SleepReport` concept under `sleep/<date>`, the *dream journal*: what was merged, relinked and archived, and why. Humans read it with their morning coffee.
+
+**Guardrails (enforced by the database, not by prompts):**
+
+- Never deletes, only archives. Everything is revertible.
+- `--sleep-protect human` (default): concepts last written by a human can only be changed as drafts the human approves.
+- Op limits per sleep (`--sleep-max-ops 200`); the sleep lease expires and auto-aborts if the agent dies mid-way.
+- Normal writes during sleep are allowed. If a sleep op touches a concept that changed meanwhile, that op fails with `VERSION_CONFLICT`, the rest still commits.
+
+**How weights are used.** Search ranking is BM25 × salience × recency × usage, plus link weights when expanding context in `task_claim` and `read(with_backlinks)`. Agents see better knowledge first, without anyone hand-curating it.
+
+**OKF stays clean.** Relationships are still plain Markdown links in the body, as OKF requires. Weights, kinds and salience are Loredesk metadata, exported in the `loredesk:` frontmatter namespace that other OKF tools ignore.
+
+---
+
+## Data model
+
+SQLite schema (also runs unchanged on Cloudflare D1).
+
+```sql
+-- Who acts
+CREATE TABLE actors (
+  id          TEXT PRIMARY KEY,                 -- 'agent:sales' | 'human:patryk'
+  kind        TEXT NOT NULL CHECK (kind IN ('agent','human')),
+  name        TEXT NOT NULL,
+  token_hash  TEXT,                             -- null in local single-user mode
+  created_at  TEXT NOT NULL
+);
+
+-- Every OKF concept: knowledge, projects and tasks alike
+CREATE TABLE concepts (
+  id          TEXT PRIMARY KEY,                 -- OKF concept id = bundle path without .md
+  type        TEXT NOT NULL,                    -- the only OKF-required field
+  title       TEXT,
+  description TEXT,
+  resource    TEXT,                             -- URI
+  tags        TEXT NOT NULL DEFAULT '[]',       -- JSON array
+  timestamp   TEXT,                             -- ISO 8601, OKF 'timestamp'
+  extra       TEXT NOT NULL DEFAULT '{}',       -- unknown frontmatter, preserved verbatim
+  body        TEXT NOT NULL DEFAULT '',         -- Markdown
+  status      TEXT NOT NULL DEFAULT 'published'
+              CHECK (status IN ('draft','published','archived')),
+  author      TEXT REFERENCES actors(id),
+  version     INTEGER NOT NULL DEFAULT 1,       -- optimistic concurrency
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+CREATE INDEX concepts_type ON concepts(type);
+
+-- A change = one "commit": a single write, an import, a revert or a whole sleep
+CREATE TABLE changes (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT, -- shown as c-<id>
+  at          TEXT NOT NULL,
+  actor       TEXT REFERENCES actors(id),
+  kind        TEXT NOT NULL CHECK (kind IN ('write','import','revert','sleep','task')),
+  message     TEXT,
+  reverts     INTEGER REFERENCES changes(id)     -- set when kind = 'revert'
+);
+
+-- Full history, append-only. The concepts table is just the latest revision
+CREATE TABLE concept_revisions (
+  concept_id  TEXT NOT NULL,
+  version     INTEGER NOT NULL,
+  change_id   INTEGER NOT NULL REFERENCES changes(id),
+  snapshot    TEXT,                             -- JSON: frontmatter + body; NULL = tombstone
+  PRIMARY KEY (concept_id, version)
+);
+CREATE INDEX revisions_change ON concept_revisions(change_id);
+
+-- Named points in history
+CREATE TABLE tags (
+  name        TEXT PRIMARY KEY,
+  change_id   INTEGER NOT NULL REFERENCES changes(id),
+  created_by  TEXT,
+  created_at  TEXT NOT NULL
+);
+
+-- Links parsed from Markdown bodies. dst may not exist: broken links are allowed by OKF
+CREATE TABLE links (
+  src         TEXT NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+  dst         TEXT NOT NULL,
+  label       TEXT,                             -- anchor text from Markdown
+  weight      REAL NOT NULL DEFAULT 0.5,        -- 0..1, set during sleep
+  kind        TEXT,                             -- optional: supersedes, depends_on, …
+  PRIMARY KEY (src, dst, label)
+);
+CREATE INDEX links_dst ON links(dst);           -- backlinks
+
+-- Usage and importance signals for ranking and for the dream packet
+CREATE TABLE concept_stats (
+  concept_id    TEXT PRIMARY KEY REFERENCES concepts(id) ON DELETE CASCADE,
+  reads         INTEGER NOT NULL DEFAULT 0,
+  reads_since_sleep INTEGER NOT NULL DEFAULT 0,
+  last_read_at  TEXT,
+  cited_by_tasks INTEGER NOT NULL DEFAULT 0,
+  salience      REAL NOT NULL DEFAULT 0.5      -- 0..1, set during sleep
+);
+
+-- Sleep cycles
+CREATE TABLE sleeps (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor       TEXT NOT NULL REFERENCES actors(id),
+  state       TEXT NOT NULL CHECK (state IN ('running','committed','aborted')),
+  since_change INTEGER NOT NULL,                -- packet covers changes after this one
+  lease_until TEXT NOT NULL,
+  packet      TEXT NOT NULL,                    -- JSON dream packet
+  ops         TEXT NOT NULL DEFAULT '[]',       -- staged ops, applied on sleep_end
+  change_id   INTEGER REFERENCES changes(id),   -- set on commit
+  report_id   TEXT REFERENCES concepts(id),     -- sleep/<date> dream journal
+  started_at  TEXT NOT NULL,
+  ended_at    TEXT
+);
+
+-- Full-text search (BM25)
+CREATE VIRTUAL TABLE concepts_fts USING fts5(
+  id, title, description, tags, body,
+  content='concepts', content_rowid='rowid'
+);
+
+-- Structured side of type: Project
+CREATE TABLE projects (
+  concept_id  TEXT PRIMARY KEY REFERENCES concepts(id) ON DELETE CASCADE,
+  state       TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','done','archived')),
+  owner       TEXT REFERENCES actors(id),
+  kinds       TEXT NOT NULL DEFAULT '["task"]'  -- ordered hierarchy, e.g. ["epic","story","task"]
+);
+
+-- Structured side of type: Task
+CREATE TABLE tasks (
+  concept_id  TEXT PRIMARY KEY REFERENCES concepts(id) ON DELETE CASCADE,
+  project_id  TEXT REFERENCES projects(concept_id),
+  state       TEXT NOT NULL DEFAULT 'open'
+              CHECK (state IN ('open','claimed','blocked','done','cancelled')),
+  assignee    TEXT REFERENCES actors(id),       -- null = anyone may claim
+  created_by  TEXT NOT NULL REFERENCES actors(id),
+  kind        TEXT NOT NULL DEFAULT 'task',     -- one of the project's kinds
+  parent_id   TEXT REFERENCES tasks(concept_id),-- structure: story under epic, task under story
+  blocks      TEXT REFERENCES tasks(concept_id),-- a task waiting for this one (ask-a-human)
+  priority    INTEGER NOT NULL DEFAULT 2,       -- 0 urgent … 3 low
+  due_at      TEXT,
+  remind_at   TEXT,                             -- v0.2: emits task.due / task.remind
+  recur       TEXT,                             -- v0.2: RRULE, e.g. FREQ=MONTHLY;BYMONTHDAY=10
+  refs        TEXT NOT NULL DEFAULT '[]',       -- JSON: [{type:'pr',url}, {type:'branch',name}, …]
+  ready       INTEGER NOT NULL DEFAULT 1,       -- 1 when every dependency is done (maintained)
+  lease_owner TEXT REFERENCES actors(id),
+  lease_until TEXT,
+  result      TEXT                              -- Markdown outcome / answer
+);
+CREATE INDEX tasks_queue ON tasks(assignee, state, ready, priority, due_at);
+CREATE INDEX tasks_tree  ON tasks(parent_id);
+
+-- Dependencies form a DAG (cycles rejected); drives the ready queue
+CREATE TABLE task_deps (
+  task_id     TEXT NOT NULL REFERENCES tasks(concept_id) ON DELETE CASCADE,
+  depends_on  TEXT NOT NULL REFERENCES tasks(concept_id) ON DELETE CASCADE,
+  PRIMARY KEY (task_id, depends_on)
+);
+CREATE INDEX deps_reverse ON task_deps(depends_on);
+
+-- v0.2: path-prefix permissions per actor. No rows = full access (local single-user mode)
+CREATE TABLE acl (
+  actor       TEXT NOT NULL REFERENCES actors(id),
+  prefix      TEXT NOT NULL,                    -- '' = everything, 'finance/', 'projects/acme/'
+  access      TEXT NOT NULL CHECK (access IN ('none','read','write')),
+  PRIMARY KEY (actor, prefix)
+);                                              -- longest matching prefix wins
+
+-- Everything that happened, the source for inbox, webhooks and log.md
+CREATE TABLE events (
+  seq         INTEGER PRIMARY KEY AUTOINCREMENT, -- inbox cursor
+  at          TEXT NOT NULL,
+  actor       TEXT,
+  kind        TEXT NOT NULL,                     -- see "Events" below
+  concept_id  TEXT,
+  payload     TEXT NOT NULL DEFAULT '{}'
+);
+
+-- Private short-term memory per actor; outside OKF, not versioned
+CREATE TABLE scratch (
+  actor       TEXT NOT NULL REFERENCES actors(id),
+  scope       TEXT NOT NULL CHECK (scope IN ('agent','task')),
+  task_id     TEXT NOT NULL DEFAULT '' ,        -- '' for agent scope
+  key         TEXT NOT NULL,
+  value       TEXT NOT NULL,                    -- JSON
+  expires_at  TEXT,                             -- null = lives with the task
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (actor, scope, task_id, key)
+);
+
+CREATE TABLE webhooks (
+  id          TEXT PRIMARY KEY,
+  url         TEXT NOT NULL,
+  secret      TEXT NOT NULL,                     -- HMAC-SHA256 signature
+  kinds       TEXT NOT NULL DEFAULT '["*"]'
+);
+```
+
+### Concept ids
+
+- Lowercase path segments `[a-z0-9-_]` joined by `/`, no `.md`: `company/pricing`, `customers/acme`.
+- `index` and `log` are reserved names (OKF) and rejected for concepts.
+- Projects live under `projects/<slug>`. Tasks get generated ids `tasks/t-<6 chars>`.
+- Renaming = new id. Loredesk rewrites inbound links on rename so nothing breaks inside the desk.
+
+### OKF compatibility
+
+Loredesk is an OKF v0.1 producer and consumer:
+
+- Only `type` is required; `title`, `description`, `resource`, `tags`, `timestamp` map to columns.
+- Unknown frontmatter keys are stored in `extra` and written back unchanged on export.
+- Broken links, missing `index.md` and unknown types never fail an import.
+- `export` generates `index.md` (table of contents by folder) and `log.md` (from `events`, newest first, grouped by `YYYY-MM-DD`).
+
+Projects and tasks export with namespaced extension fields, so other OKF tools simply ignore them:
+
+```markdown
+---
+type: Task
+title: Approve 12% discount for ACME
+description: Sales agent needs a yes/no before sending the quote.
+timestamp: 2026-12-15T22:40:00Z
+tags: [sales, approval]
+loredesk:
+  author: agent:sales
+  status: published
+  version: 1
+task:
+  kind: task
+  state: open
+  assignee: human:patryk
+  project: projects/acme-q1-deal
+  blocks: tasks/t-8k2fqa
+  priority: 1
+  due: 2026-12-17
+---
+
+The quote draft is in [ACME quote](../customers/acme/quote-2026-12.md).
+Our [discount policy](../company/pricing.md) caps discounts at 10% without approval.
+```
+
+---
+
+## MCP tools
+
+Ten tools for every agent, three more for the sleeper. Few tools means agents pick the right one.
+
+`read` and `search` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
+
+All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`.
+
+### `orient`
+
+Start here. Progressive disclosure, like OKF `index.md`.
+
+```ts
+// input
+{ }
+// output
+{
+  actor: "agent:sales",
+  sections: { path: string; concepts: number; description?: string }[],
+  my_open_tasks: TaskSummary[],      // assigned to me, open or claimed by me
+  inbox_cursor: number,
+  recent_changes: { id: string; title: string; at: string; author: string }[]
+}
+```
+
+### `search`
+
+The way into knowledge (while `orient` is the way into work). Lexical search over two indexes, whole words and trigrams, fused with Reciprocal Rank Fusion, so inflected languages like Polish and typos still match. Title and description weigh more than body. Optional vector retrieval (v0.2) joins the same fusion: `sqlite-vec` locally, embeddings from a local model or your own API key, computed in the background. No separate vector database.
+
+```ts
+// input
+{ query: string; type?: string; tags?: string[]; under?: string;
+  include_drafts?: boolean; limit?: number /* default 10, max 50 */ }
+// output
+{ hits: { id: string; type: string; title?: string; description?: string;
+          snippet: string; score: number }[] }
+```
+
+### `read`
+
+```ts
+// input
+{ ids: string[] /* max 20 */; with_backlinks?: boolean }
+// output
+{ concepts: Concept[]; missing: string[] }
+
+type Concept = {
+  id: string; type: string; title?: string; description?: string;
+  resource?: string; tags: string[]; timestamp?: string;
+  extra: Record<string, unknown>; body: string;
+  status: "draft" | "published" | "archived";
+  author?: string; version: number; updated_at: string;
+  links: string[]; backlinks?: string[];
+  task?: TaskFields; project?: ProjectFields;
+}
+```
+
+### `write`
+
+Create or update a knowledge concept. Use `project_create` / `task_create` for those types.
+
+```ts
+// input
+{ id: string; type: string; body: string;
+  title?: string; description?: string; resource?: string;
+  tags?: string[]; extra?: Record<string, unknown>;
+  status?: "draft" | "published" | "archived";
+  expected_version?: number;          // omit to create; required to update
+  log?: string }                      // one-line change note for log.md
+// output
+{ id: string; version: number; status: string; broken_links: string[] }
+```
+
+Errors: `VERSION_CONFLICT` (returns current version), `RESERVED_ID`, `INVALID_ID`, `FORBIDDEN` (e.g. agent tried to publish in draft-only mode).
+
+### `project_create`
+
+```ts
+// input
+{ slug: string; title: string; goal: string /* Markdown body */;
+  owner?: string; tags?: string[];
+  kinds?: string[] }      // ordered hierarchy, default ["task"]; e.g. ["epic","story","task"]
+                          // or ["area","goal","todo"] for personal life
+// output
+{ id: "projects/<slug>"; version: 1 }
+```
+
+### `task_create`
+
+```ts
+// input
+{ title: string; body: string;            // what needs doing, with links to context
+  assignee?: string;                      // 'agent:*' | 'human:*' | omitted = anyone
+  project?: string;
+  kind?: string;                          // must be one of the project's kinds
+  parent?: string;                        // epic/story above; its kind must rank higher
+  depends_on?: string[];                  // must be done before this one is ready
+  blocks?: string;                        // my task that waits for this one
+  refs?: { type: string; url?: string; name?: string }[];  // PR, branch, commit, doc…
+  priority?: 0 | 1 | 2 | 3; due?: string; tags?: string[];
+  remind_at?: string; recur?: string }    // v0.2: reminders and RRULE recurrence
+// output
+{ id: string; state: "open"; ready: boolean; blocked_parent?: string }
+```
+
+Errors: `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
+
+**Hierarchy vs dependencies vs blocking** – three different relations, on purpose:
+
+| Relation | Meaning | Effect |
+|---|---|---|
+| `parent` | structure: this story belongs to that epic | progress rolls up; a parent is done when all children are done or cancelled |
+| `depends_on` | order: do X before Y | Y is not `ready` and never returned by `task_claim` until X is done |
+| `blocks` | someone waits for this answer | the waiting task goes to `blocked` and returns to `open` when this one is done |
+
+### `task_claim`
+
+```ts
+// input
+{ id?: string;                 // omit = next best READY task for me (assignee me or anyone)
+  project?: string;            // limit the queue to one project
+  kind?: string;               // e.g. only "task", never pick up whole epics
+  lease_seconds?: number }     // default 900, max 7200
+// output
+{ task: Concept & { task: TaskFields };
+  context: Concept[];          // concepts linked from the task body, read for you
+  scratch: Record<string, unknown> }  // task-scoped notes, e.g. state saved before blocking
+```
+
+Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (explicit id with unfinished dependencies).
+
+### `task_update`
+
+```ts
+// input
+{ id: string;
+  state?: "open" | "done" | "cancelled";   // 'open' = release
+  result?: string;                         // required when state = done
+  comment?: string;
+  reassign?: string;
+  parent?: string | null;
+  depends_on_add?: string[]; depends_on_remove?: string[];
+  refs_add?: { type: string; url?: string; name?: string }[];
+  extend_lease_seconds?: number }
+// output
+{ id: string; state: string; unblocked_parent?: string }
+```
+
+Errors: `INVALID_TRANSITION`, `LEASE_HELD`.
+
+### `inbox`
+
+How a persistent agent wakes up and knows what changed since last time.
+
+```ts
+// input
+{ since?: number /* cursor from orient or previous inbox */; limit?: number }
+// output
+{ events: {
+    seq: number; at: string; kind: EventKind; concept_id: string;
+    actor: string; summary: string }[];
+  next_cursor: number }
+```
+
+You get events for: tasks assigned to you, tasks you created, tasks you blocked on, and comments on any of these. Actors with the `sleeper` role also get `sleep.due`.
+
+### `scratch`
+
+Private short-term memory. Not OKF, not versioned, invisible to other agents (the sleeper may read it only if you enable `--sleep-reads-scratch`).
+
+- `agent` scope (default): notes for yourself, expire after 7 days unless you set `ttl`.
+- `task` scope (pass `task`): working state that lives as long as the task and comes back in `task_claim`. Save it before you block on a human, get it back when you resume.
+
+```ts
+// input
+{ op: "get" | "set" | "list" | "delete";
+  key?: string;                 // required for get/set/delete
+  value?: unknown;              // JSON, required for set
+  ttl?: string;                 // e.g. "2d", "12h"; agent scope only
+  task?: string }               // switch to task scope
+// output
+{ key?: string; value?: unknown; expires_at?: string;
+  keys?: { key: string; updated_at: string; expires_at?: string }[];   // for list
+  usage: { bytes: number; keys: number; max_bytes: number; max_keys: number } }
+```
+
+Errors: `SCRATCH_QUOTA` (default 1 MB and 500 keys per agent), `NOT_FOUND`.
+
+### Sleeper tools
+
+Exposed only to actors with the `sleeper` role (`loredesk mcp --as agent:night --role sleeper`).
+
+#### `sleep_begin`
+
+```ts
+// input
+{ lease_seconds?: number /* default 1800 */; max_candidates?: number /* per kind, default 25 */ }
+// output
+{ sleep_id: number;
+  since_change: string;                   // 'c-180'
+  packet: {
+    changed: CandidateRef[]; near_duplicates: { a: string; b: string; similarity: number }[];
+    orphans: CandidateRef[]; broken_links: { src: string; dst: string }[];
+    hot: CandidateRef[]; stale: CandidateRef[]; cold: CandidateRef[];
+  };
+  limits: { max_ops: number; protect: "human" | "none" } }
+
+type CandidateRef = { id: string; type: string; title?: string; salience: number;
+                      reads_since_sleep: number; updated_at: string }
+```
+
+Errors: `SLEEP_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO` (no changes since last sleep).
+
+#### `sleep_apply`
+
+Stages operations. Nothing is visible to other agents until `sleep_end`.
+
+```ts
+// input
+{ sleep_id: number;
+  ops: (
+    | { op: "rewrite"; id: string; expected_version: number; body?: string;
+        title?: string; description?: string; tags?: string[]; why: string }
+    | { op: "merge"; from: string; into: string; body: string; why: string }
+    | { op: "link"; src: string; dst: string; weight: number; kind?: string; why?: string }
+    | { op: "salience"; id: string; value: number; why?: string }
+    | { op: "archive"; id: string; why: string }
+    | { op: "retag"; id: string; tags: string[] }
+    | { op: "describe_section"; path: string; description: string }
+  )[] }
+// output
+{ staged: number; rejected: { index: number; code: string; message: string }[];
+  ops_left: number }
+```
+
+Ops on concepts last written by a human (with `protect: human`) are staged as drafts for human approval and reported as such.
+
+#### `sleep_end`
+
+```ts
+// input
+{ sleep_id: number; commit: boolean; summary: string /* Markdown, goes to the dream journal */ }
+// output
+{ state: "committed" | "aborted"; change_id?: string; report_id?: string;
+  applied: number; conflicts: { op_index: number; id: string }[] }
+```
+
+---
+
+## Events
+
+`concept.written` · `concept.status_changed` · `change.reverted` · `project.created` · `task.created` · `task.assigned` · `task.claimed` · `task.released` · `task.blocked` · `task.unblocked` · `task.commented` · `task.ready` · `task.done` · `task.cancelled` · `task.due` · `task.remind` · `task.recurred` · `lease.expired` · `sleep.due` · `sleep.committed` · `sleep.aborted`
+
+Webhooks receive `POST { seq, at, kind, actor, concept_id, payload }` with header `X-Loredesk-Signature: sha256=<hmac>`.
+
+---
+
+## REST API
+
+The same operations over HTTP for your own runtime or scripts. Auth: `Authorization: Bearer <actor token>`.
+
+| Method | Path | Maps to |
+|---|---|---|
+| `GET` | `/api/v1/orient` | `orient` |
+| `GET` | `/api/v1/search?q=` | `search` |
+| `GET` | `/api/v1/concepts/{id}` | `read` |
+| `PUT` | `/api/v1/concepts/{id}` | `write` (`If-Match: <version>`) |
+| `POST` | `/api/v1/projects` | `project_create` |
+| `POST` | `/api/v1/tasks` | `task_create` |
+| `POST` | `/api/v1/tasks/claim` | `task_claim` |
+| `PATCH` | `/api/v1/tasks/{id}` | `task_update` |
+| `GET` | `/api/v1/inbox?since=` | `inbox` |
+| `GET` | `/api/v1/concepts/{id}/history` | revisions of one concept |
+| `GET` | `/api/v1/concepts/{id}/diff?from=&to=` | diff between two versions |
+| `GET` | `/api/v1/changes` | change log (filter by actor, kind) |
+| `POST` | `/api/v1/changes/{id}/revert` | revert a whole change |
+| `POST` | `/api/v1/tags` | tag the current state |
+| `POST` | `/api/v1/sleeps` · `PATCH` `/api/v1/sleeps/{id}` | sleep begin / apply / end |
+| `GET` | `/api/v1/export?as_of=` | OKF bundle as `.tar.gz`, at any point in history |
+| `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
+| `POST` | `/api/v1/webhooks` | register webhook |
+
+MCP over HTTP is served at `/mcp`.
+
+---
+
+## CLI
+
+```bash
+loredesk init --template personal|dev|business   # new desk with starter structure
+loredesk                      # serve UI + API + MCP/HTTP (default port 4747, ./lore.db)
+loredesk mcp --as agent:x     # MCP over stdio
+loredesk import <dir>         # OKF bundle or plain Markdown folder
+loredesk export <dir>         # clean OKF bundle with index.md and log.md
+loredesk actor add <id>       # --print-token
+loredesk tasks --mine         # quick look from the terminal
+loredesk history <id>         # revisions of a concept
+loredesk diff <id> <v1> <v2>  # what changed
+loredesk revert <c-id|id@v>   # undo a change or restore a concept version
+loredesk tag <name>           # name the current state
+loredesk sleep --status       # last sleeps, next due, link to dream journal
+```
+
+Config via flags or `LOREDESK_*` env vars: `--db`, `--port`, `--agent-writes draft|published`, `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`.
+
+---
+
+## Connect your agent runtime
+
+Loredesk does not run agents. Your runtime does, using one of two patterns:
+
+**Poll** – every N seconds call `inbox?since=<cursor>`, then `task_claim` for anything new.
+
+**Push** – register a webhook for `task.assigned` and `task.unblocked`, start a run when it fires.
+
+A persistent agent's loop is always the same:
+
+```
+orient → inbox → task_claim → (search / read / write / task_create) → task_update → repeat
+```
+
+---
+
+## Reference sleeper: `loredesk-sleeper`
+
+Loredesk itself never calls a model. `loredesk-sleeper` is a separate, tiny reference agent that does the night shift with **your own model key**, and a readable example of how to build agents on the Loredesk API.
+
+```bash
+export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY, or any OpenAI-compatible endpoint
+npx loredesk-sleeper --desk http://localhost:4747 --token $SLEEPER_TOKEN --once --dry-run
+```
+
+### Modes
+
+| Flag | Behaviour |
+|---|---|
+| *(default)* | Daemon: polls `inbox` for `sleep.due` and runs one sleep each time it fires |
+| `--once` | Runs a single sleep now and exits (cron, CI, before a demo) |
+| `--dry-run` | Runs the whole cycle, prints proposed ops as a readable diff, then `sleep_end(commit: false)` |
+
+### Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--desk` | `http://localhost:4747` | Loredesk URL |
+| `--token` | `LOREDESK_TOKEN` | token of an actor with the `sleeper` role |
+| `--model` | `claude-sonnet-5-5` | any supported model id |
+| `--provider` | auto from env | `anthropic` · `openai` · `openai-compatible` (with `--base-url`) |
+| `--max-cost` | `0.50` | USD ceiling per sleep, estimated from token usage |
+| `--max-tokens` | – | alternative hard ceiling in tokens |
+| `--focus` | all | limit to candidate kinds, e.g. `--focus near_duplicates,broken_links` |
+| `--rules` | `SLEEPER.md` | file with your house rules, appended to the built-in prompt |
+
+### The loop
+
+```
+sleep_begin
+  └─ for each candidate group, most valuable first:
+       hot → near_duplicates → broken_links → orphans → stale → cold
+       ├─ search / read for context (bounded per group)
+       ├─ decide ops, each with a one-line `why`
+       └─ sleep_apply (batch of ≤ 20 ops)
+  └─ budget check after every model call; at 90% → stop picking new groups
+sleep_end(commit: true, summary)   →   dream journal at sleep/<date>
+```
+
+Design rules for the reference implementation:
+
+- **Budget-safe.** When the budget runs out it commits what is already staged and stops. A sleep never ends half-applied and never exceeds `--max-cost`.
+- **Conservative by default.** Prefer `link` and `salience` over `merge`; merge only when similarity is high *and* the model can state why the two concepts are the same thing. Never archives anything read in the last 7 days.
+- **Explains itself.** Every op carries `why`; the summary groups ops by kind with counts and the three most important changes first.
+- **Small and readable.** Target under 600 lines of TypeScript, no framework. Uses the Loredesk REST API through a typed client that is also published as `@loredesk/client`.
+
+### `SLEEPER.md` example
+
+```markdown
+# House rules for the night shift
+- Customer concepts (customers/*) are never merged automatically, only linked.
+- Anything tagged `legal` is protected: suggest drafts, never rewrite.
+- Prefer English titles; keep Polish bodies as they are.
+- A pricing concept older than 90 days with high reads → raise salience and add tag `needs-review`.
+```
+
+---
+
+## Loredesk Cloud
+
+Hosted Loredesk with the same API, the same MCP tools and the same OKF export. Your data is never locked in.
+
+Free while in beta. Paid plans later for teams, multiple desks and higher limits.
+
+---
+
+## Roadmap
+
+- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 10 MCP tools, REST, OKF import/export, templates, web UI with local graph and Explore graph with time travel
+- [ ] v0.2 graph modes – last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, usage heat
+- [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, actor tokens, draft-only mode, GitHub webhook recipe
+- [ ] v0.3 – Loredesk Cloud on Cloudflare (D1)
+- [ ] Notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
+- [ ] Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key)
+- [ ] Git sync: mirror the bundle to a repo on every publish
+- [ ] Postgres adapter
+
+### Non-goals
+
+- Running agents or calling LLMs.
+- Being a full project management tool. If you need Gantt charts, use one.
+- Inventing a knowledge format. OKF is the format.
+
+---
+
+## Contributing
+
+Issues and PRs welcome. Read [`AGENTS.md`](AGENTS.md) if you contribute with a coding agent (you probably do).
+
+## License
+
+MIT
