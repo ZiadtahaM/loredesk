@@ -1,0 +1,80 @@
+name: Bug report
+description: Report something in Loredesk that does not work as expected
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Loredesk. Please search existing issues first.
+        Remove secrets, tokens and private knowledge content before posting logs or files.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run ...
+        2. Call ...
+        3. See error
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Core (concepts, history, search, OKF import/export)
+        - Tasks, projects and inbox
+        - CLI
+        - MCP
+        - REST API
+        - Web UI
+        - Installation / npx
+        - Documentation
+        - Not sure
+  - type: input
+    id: loredesk-version
+    attributes:
+      label: Loredesk version or commit
+      placeholder: "e.g. 0.1.0"
+  - type: input
+    id: node-version
+    attributes:
+      label: Node.js version
+      description: Output of `node --version`. Loredesk requires Node.js >= 22.16.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - Windows (WSL)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: agent-runtime
+    attributes:
+      label: Agent or client (if relevant)
+      placeholder: "e.g. Claude Code, Codex CLI, custom MCP client"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      render: shell

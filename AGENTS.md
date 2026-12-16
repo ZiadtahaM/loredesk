@@ -52,13 +52,14 @@ The published `loredesk` npm package bundles `core`, `server`, `cli` and the bui
 
 ```bash
 pnpm i
-pnpm dev              # server on :4747 with a temp DB, UI with HMR
+pnpm build:ui         # build the web UI into packages/ui/dist
+pnpm --filter loredesk build   # build the npm package (CLI + server + core + UI) into packages/cli/dist
 pnpm test             # vitest, all packages
 pnpm test:contracts   # MCP + REST contract tests only
 pnpm typecheck
 pnpm lint             # biome check
 pnpm e2e              # builds, runs the real CLI against a temp dir (see below)
-pnpm check            # typecheck + lint + test + e2e  ← run before saying you are done
+pnpm check            # typecheck + lint + test + check:deps + e2e  ← run before saying you are done
 ```
 
 ## How to verify your own work
@@ -71,7 +72,7 @@ You have these feedback loops; use them instead of guessing:
 - **Concurrency tests**: two actors racing `task_claim` on one task → exactly one wins; `write` with stale `expected_version` → `VERSION_CONFLICT`.
 - **History tests**: write → write → revert → `read(as_of)` returns each state correctly; revert of a multi-concept change restores all of them.
 - **e2e**: `pnpm e2e` packs the npm tarball, runs `npx` from it in a temp dir, imports a fixture, drives the MCP stdio server with a scripted client, exports, and checks the bundle.
-- **UI**: run `pnpm dev` and check pages with a browser tool (Playwright MCP if available); no snapshot tests for UI in v0.1.
+- **UI**: run `pnpm --filter loredesk build`, start `node packages/cli/dist/bin.js` in a temp dir, and check pages with a browser tool (Playwright MCP if available); browser e2e tests live in `packages/cli/e2e/ui.e2e.test.ts`.
 
 A task is done only when `pnpm check` passes and `docs/spec.md` matches the behaviour.
 

@@ -10,7 +10,7 @@ Source of truth for the web UI (`packages/ui`), the README, the docs site and an
 
 ### Logo: Turning pages
 
-An open book seen from its edge. The front pages draw a check, the pages behind are still turning. Knowledge and finished work in one stroke.
+Turning pages on a desk, seen from the side. The front page draws a check, the pages behind are still turning. Knowledge and finished work in one stroke.
 
 | File | Use |
 |---|---|
