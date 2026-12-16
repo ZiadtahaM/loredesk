@@ -1,0 +1,37 @@
+/** Error codes from the README. Adding a code means updating the README. */
+export const ERROR_CODES = [
+  "NOT_FOUND",
+  "VERSION_CONFLICT",
+  "LEASE_HELD",
+  "INVALID_TRANSITION",
+  "RESERVED_ID",
+  "INVALID_ID",
+  "FORBIDDEN",
+  "NOT_ASSIGNED_TO_YOU",
+  "NOTHING_TO_CLAIM",
+  "SLEEP_RUNNING",
+  "NOT_SLEEPER",
+  "NOTHING_TO_DO",
+  "SCRATCH_QUOTA",
+  "INVALID_KIND",
+  "CYCLE_DETECTED",
+  "NOT_READY",
+] as const;
+
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+export class LoredeskError extends Error {
+  readonly code: ErrorCode;
+  readonly details: Record<string, unknown> | undefined;
+
+  constructor(code: ErrorCode, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "LoredeskError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export function isLoredeskError(error: unknown): error is LoredeskError {
+  return error instanceof LoredeskError;
+}
