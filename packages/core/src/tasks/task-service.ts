@@ -1,0 +1,429 @@
+import type { ChangeScope, ChangeService, CurrentConcept } from "../concepts/change-service.js";
+import { leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
+import type { Concept } from "../concepts/types.js";
+import { LoredeskError } from "../errors.js";
+import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
+import type { SqlValue } from "../storage/types.js";
+import { isFinished, type TaskAction, transition } from "./state.js";
+import {
+  canonicalTask,
+  DEFAULT_KINDS,
+  type TaskClaimInput,
+  type TaskCreateInput,
+  type TaskCreateResult,
+  type TaskFields,
+  type TaskState,
+  type TaskStateName,
+  type TaskUpdateInput,
+  type TaskUpdateResult,
+} from "./types.js";
+
+export const DEFAULT_LEASE_SECONDS = 900;
+export const MAX_LEASE_SECONDS = 7200;
+
+export interface TaskClaimResult {
+  task: Concept & { task: TaskFields };
+  /** Concepts linked from the task body, read for the caller. */
+  context: Concept[];
+  /** Task-scoped scratch notes of the claimer. */
+  scratch: Record<string, unknown>;
+}
+
+interface LoadedTask {
+  current: CurrentConcept;
+  task: TaskState;
+  row: TaskRow;
+  /** Stored state with an expired claim read as open. */
+  effective: TaskStateName;
+  /** Owner of a live lease, if any. */
+  holder: string | undefined;
+}
+
+function addSeconds(iso: string, seconds: number): string {
+  return new Date(Date.parse(iso) + seconds * 1000).toISOString();
+}
+
+function clampLease(seconds: number | undefined): number {
+  const value = Math.trunc(seconds ?? DEFAULT_LEASE_SECONDS);
+  return Math.min(Math.max(value, 1), MAX_LEASE_SECONDS);
+}
+
+async function loadTask(scope: ChangeScope, id: string): Promise<LoadedTask> {
+  const current = await scope.load(id);
+  const row = current?.state.task ? await loadTaskRow(scope.tx, id) : undefined;
+  if (!current?.state.task || !row)
+    throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+  const live = leaseLive(row, scope.now);
+  const effective = row.state === "claimed" && !live ? transition("claimed", "expire") : row.state;
+  return {
+    current,
+    task: current.state.task,
+    row,
+    effective,
+    holder: live && row.lease_owner !== null ? row.lease_owner : undefined,
+  };
+}
+
+function sameTask(a: TaskState, b: TaskState): boolean {
+  return JSON.stringify(canonicalTask(a)) === JSON.stringify(canonicalTask(b));
+}
+
+/**
+ * task_create, task_claim and task_update. Every change goes through
+ * ChangeService.transact; transitions come from tasks/state.ts only.
+ */
+export class TaskService {
+  readonly #changes: ChangeService;
+  readonly #random: RandomBytes;
+
+  constructor(options: { changes: ChangeService; random?: RandomBytes }) {
+    this.#changes = options.changes;
+    this.#random = options.random ?? cryptoRandomBytes;
+  }
+
+  /** Turns claims whose lease ran out back into open tasks (lease.expired). */
+  async expireLeases(): Promise<string[]> {
+    return this.#changes.transact(null, "task", "lease expired", async (scope) => {
+      const rows = await scope.tx.all<{ concept_id: string; lease_owner: string | null }>(
+        `SELECT concept_id, lease_owner FROM tasks
+         WHERE state = 'claimed' AND (lease_until IS NULL OR lease_until <= ?) ORDER BY concept_id`,
+        [scope.now],
+      );
+      for (const row of rows) {
+        const loaded = await loadTask(scope, row.concept_id);
+        await this.#putTask(
+          scope,
+          loaded.current,
+          { ...loaded.task, state: transition("claimed", "expire") },
+          null,
+        );
+        await scope.event("lease.expired", row.concept_id, { owner: row.lease_owner });
+      }
+      return rows.map((r) => r.concept_id);
+    });
+  }
+
+  async taskCreate(actor: string, input: TaskCreateInput): Promise<TaskCreateResult> {
+    parseActorId(actor);
+    if (input.assignee !== undefined) parseActorId(input.assignee);
+    await this.expireLeases();
+    return this.#changes.transact(actor, "task", `create task: ${input.title}`, async (scope) => {
+      let kinds: readonly string[] = DEFAULT_KINDS;
+      if (input.project !== undefined) {
+        const project = await scope.load(input.project);
+        if (!project?.state.project) {
+          throw new LoredeskError("NOT_FOUND", `Project ${input.project} does not exist`, {
+            id: input.project,
+          });
+        }
+        kinds = project.state.project.kinds;
+      }
+      // ASSUMPTION: the default kind is the project's lowest-ranked kind (the leaf).
+      const kind = input.kind ?? kinds[kinds.length - 1] ?? "task";
+      if (!kinds.includes(kind)) {
+        throw new LoredeskError(
+          "INVALID_KIND",
+          `Kind '${kind}' is not one of ${kinds.join(", ")}`,
+          { kind, kinds },
+        );
+      }
+
+      let blocked: LoadedTask | undefined;
+      if (input.blocks !== undefined) {
+        blocked = await loadTask(scope, input.blocks);
+        // ASSUMPTION: you cannot park a task someone else holds a live lease on.
+        if (blocked.holder !== undefined && blocked.holder !== actor) {
+          throw new LoredeskError("LEASE_HELD", `${input.blocks} is claimed by ${blocked.holder}`, {
+            id: input.blocks,
+            lease_owner: blocked.holder,
+          });
+        }
+        transition(blocked.effective, "block");
+      }
+
+      const id = await this.#newTaskId(scope);
+      const task: TaskState = {
+        kind,
+        state: "open",
+        created_by: actor,
+        depends_on: [],
+        priority: input.priority ?? 2,
+        refs: input.refs ?? [],
+      };
+      if (input.assignee !== undefined) task.assignee = input.assignee;
+      if (input.project !== undefined) task.project = input.project;
+      if (input.blocks !== undefined) task.blocks = input.blocks;
+      if (input.due !== undefined) task.due = input.due;
+      if (input.remind_at !== undefined) task.remind_at = input.remind_at;
+      if (input.recur !== undefined) task.recur = input.recur;
+
+      await scope.put(id, {
+        type: "Task",
+        title: input.title,
+        tags: input.tags ?? [],
+        extra: {},
+        status: "published",
+        body: input.body,
+        task,
+      });
+      await scope.event("task.created", id, {
+        title: input.title,
+        assignee: input.assignee ?? null,
+      });
+      if (input.assignee !== undefined) {
+        await scope.event("task.assigned", id, { title: input.title, assignee: input.assignee });
+      }
+
+      const result: TaskCreateResult = { id, state: "open", ready: true };
+      if (blocked) {
+        const next = { ...blocked.task, state: transition(blocked.effective, "block") };
+        await this.#putTask(scope, blocked.current, next, null);
+        await scope.event("task.blocked", blocked.current.row.id, {
+          title: blocked.current.row.title,
+          by: id,
+        });
+        result.blocked_parent = blocked.current.row.id;
+      }
+      const row = await loadTaskRow(scope.tx, id);
+      result.ready = row ? row.ready === 1 : true;
+      return result;
+    });
+  }
+
+  async taskClaim(actor: string, input: TaskClaimInput = {}): Promise<TaskClaimResult> {
+    parseActorId(actor);
+    await this.expireLeases();
+    return this.#changes.transact(actor, "task", "claim task", async (scope) => {
+      const seconds = clampLease(input.lease_seconds);
+      let id = input.id;
+      if (id === undefined) {
+        id = await this.#nextInQueue(scope, actor, input);
+        if (id === undefined)
+          throw new LoredeskError("NOTHING_TO_CLAIM", "No ready task to claim", {});
+      }
+      const loaded = await loadTask(scope, id);
+      if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
+        throw new LoredeskError(
+          "NOT_ASSIGNED_TO_YOU",
+          `${id} is assigned to ${loaded.task.assignee}`,
+          {
+            id,
+            assignee: loaded.task.assignee,
+          },
+        );
+      }
+      if (loaded.holder !== undefined && loaded.holder !== actor) {
+        throw new LoredeskError("LEASE_HELD", `${id} is claimed by ${loaded.holder}`, {
+          id,
+          lease_owner: loaded.holder,
+        });
+      }
+      const nextState = transition(loaded.effective, "claim");
+      if (loaded.row.ready !== 1) {
+        throw new LoredeskError("NOT_READY", `${id} has unfinished dependencies`, { id });
+      }
+      const lease = { owner: actor, until: addSeconds(scope.now, seconds) };
+      if (loaded.holder === actor) {
+        await scope.setLease(id, lease); // re-claiming your own task renews the lease
+      } else {
+        await this.#putTask(scope, loaded.current, { ...loaded.task, state: nextState }, lease);
+      }
+      await scope.event("task.claimed", id, {
+        title: loaded.current.row.title,
+        lease_until: lease.until,
+      });
+      const [concept] = (await scope.read({ ids: [id] })).concepts;
+      if (!concept?.task) throw new Error(`Task ${id} vanished during claim`);
+      return {
+        task: concept as Concept & { task: TaskFields },
+        context: [],
+        scratch: {},
+      };
+    });
+  }
+
+  async taskUpdate(actor: string, input: TaskUpdateInput): Promise<TaskUpdateResult> {
+    parseActorId(actor);
+    if (input.reassign !== undefined) parseActorId(input.reassign);
+    await this.expireLeases();
+    return this.#changes.transact(actor, "task", `update task ${input.id}`, async (scope) => {
+      const loaded = await loadTask(scope, input.id);
+      const { holder, effective } = loaded;
+      const id = input.id;
+      const title = loaded.current.row.title;
+      const next: TaskState = { ...loaded.task, state: effective };
+      const events: [string, Record<string, unknown>][] = [];
+      const result: TaskUpdateResult = { id, state: effective };
+
+      if (input.result !== undefined && input.state !== "done") {
+        throw new LoredeskError("INVALID_TRANSITION", "result is only accepted with state: done", {
+          id,
+        });
+      }
+      if (input.state !== undefined) {
+        const action: TaskAction =
+          input.state === "open" ? "release" : input.state === "done" ? "done" : "cancel";
+        if (holder !== undefined && holder !== actor) {
+          throw new LoredeskError("LEASE_HELD", `${id} is claimed by ${holder}`, {
+            id,
+            lease_owner: holder,
+          });
+        }
+        next.state = transition(effective, action);
+        if (action === "done") {
+          // ASSUMPTION: a missing result is reported as INVALID_TRANSITION (no dedicated code).
+          if (input.result === undefined || input.result.trim() === "") {
+            throw new LoredeskError("INVALID_TRANSITION", "result is required when state = done", {
+              id,
+            });
+          }
+          next.result = input.result;
+          events.push(["task.done", { title, result: input.result }]);
+        } else if (action === "cancel") {
+          events.push(["task.cancelled", { title }]);
+        } else {
+          events.push(["task.released", { title }]);
+        }
+      }
+      if (input.reassign !== undefined) {
+        if (isFinished(next.state)) {
+          throw new LoredeskError(
+            "INVALID_TRANSITION",
+            `Cannot reassign a task that is ${next.state}`,
+            { id },
+          );
+        }
+        if (input.reassign !== loaded.task.assignee) {
+          next.assignee = input.reassign;
+          events.push([
+            "task.assigned",
+            { title, assignee: input.reassign, previous: loaded.task.assignee ?? null },
+          ]);
+        }
+      }
+
+      let extendedUntil: string | undefined;
+      if (input.extend_lease_seconds !== undefined) {
+        if (holder === undefined) {
+          throw new LoredeskError("INVALID_TRANSITION", `${id} is not claimed`, { id });
+        }
+        if (holder !== actor) {
+          throw new LoredeskError("LEASE_HELD", `${id} is claimed by ${holder}`, {
+            id,
+            lease_owner: holder,
+          });
+        }
+        const base =
+          loaded.row.lease_until !== null && loaded.row.lease_until > scope.now
+            ? loaded.row.lease_until
+            : scope.now;
+        const wanted = addSeconds(base, clampLease(input.extend_lease_seconds));
+        const cap = addSeconds(scope.now, MAX_LEASE_SECONDS);
+        extendedUntil = wanted < cap ? wanted : cap;
+      }
+
+      if (!sameTask(loaded.task, next)) {
+        await this.#putTask(
+          scope,
+          loaded.current,
+          next,
+          next.state === "claimed" ? undefined : null,
+        );
+      }
+      if (extendedUntil !== undefined && next.state === "claimed") {
+        await scope.setLease(id, { owner: actor, until: extendedUntil });
+      }
+      for (const [kind, payload] of events) await scope.event(kind, id, payload);
+      if (input.comment !== undefined) {
+        // ASSUMPTION: comments are events (task.commented), not part of the versioned body.
+        await scope.event("task.commented", id, { title, comment: input.comment });
+      }
+
+      result.state = next.state;
+      if (isFinished(next.state) && !isFinished(effective)) {
+        const unblocked = await this.#onFinished(scope, id, next);
+        if (unblocked !== undefined) result.unblocked_parent = unblocked;
+      }
+      return result;
+    });
+  }
+
+  /** Cascades after a task is done or cancelled. */
+  async #onFinished(scope: ChangeScope, id: string, task: TaskState): Promise<string | undefined> {
+    if (task.blocks === undefined) return undefined;
+    return this.#unblock(scope, task.blocks, id);
+  }
+
+  /** Returns a blocked task to open once every task blocking it is finished. */
+  async #unblock(scope: ChangeScope, waitingId: string, byId: string): Promise<string | undefined> {
+    const waiting = await scope.load(waitingId);
+    if (!waiting?.state.task || waiting.state.task.state !== "blocked") return undefined;
+    const blockers = await scope.tx.all<{ state: TaskStateName }>(
+      "SELECT state FROM tasks WHERE blocks = ?",
+      [waitingId],
+    );
+    // ASSUMPTION: a cancelled blocking task also releases the waiting task.
+    if (blockers.some((b) => !isFinished(b.state))) return undefined;
+    await this.#putTask(
+      scope,
+      waiting,
+      { ...waiting.state.task, state: transition("blocked", "unblock") },
+      null,
+    );
+    await scope.event("task.unblocked", waitingId, { title: waiting.row.title, by: byId });
+    return waitingId;
+  }
+
+  async #putTask(
+    scope: ChangeScope,
+    current: CurrentConcept,
+    task: TaskState,
+    lease: { owner: string; until: string } | null | undefined,
+  ): Promise<void> {
+    await scope.put(
+      current.row.id,
+      { ...current.state, task },
+      lease === undefined ? {} : { lease },
+    );
+  }
+
+  async #nextInQueue(
+    scope: ChangeScope,
+    actor: string,
+    input: TaskClaimInput,
+  ): Promise<string | undefined> {
+    const params: SqlValue[] = [scope.now, actor];
+    let filters = "";
+    if (input.project !== undefined) {
+      filters += " AND t.project_id = ?";
+      params.push(input.project);
+    }
+    if (input.kind !== undefined) {
+      filters += " AND t.kind = ?";
+      params.push(input.kind);
+    }
+    // ASSUMPTION: queue order is priority, then due date (none last), then tasks
+    // assigned to me before unassigned ones, then oldest first.
+    const row = await scope.tx.get<{ concept_id: string }>(
+      `SELECT t.concept_id FROM tasks t JOIN concepts c ON c.id = t.concept_id
+       WHERE (t.state = 'open' OR (t.state = 'claimed' AND (t.lease_until IS NULL OR t.lease_until <= ?)))
+         AND t.ready = 1 AND (t.assignee = ? OR t.assignee IS NULL)${filters}
+       ORDER BY t.priority, t.due_at IS NULL, t.due_at, t.assignee IS NULL, c.created_at, c.id
+       LIMIT 1`,
+      params,
+    );
+    return row?.concept_id;
+  }
+
+  async #newTaskId(scope: ChangeScope): Promise<string> {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const id = generateTaskId(this.#random);
+      const taken = await scope.tx.get(
+        "SELECT 1 AS x FROM concept_revisions WHERE concept_id = ? LIMIT 1",
+        [id],
+      );
+      if (!taken) return id;
+    }
+    throw new Error("Could not generate a free task id");
+  }
+}
