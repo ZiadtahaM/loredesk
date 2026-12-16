@@ -1,4 +1,16 @@
 export { type Clock, createFakeClock, type FakeClock, systemClock } from "./clock.js";
+export {
+  type ChangeKind,
+  ChangeService,
+} from "./concepts/change-service.js";
+export type {
+  Concept,
+  ConceptState,
+  ReadInput,
+  ReadResult,
+  WriteInput,
+  WriteResult,
+} from "./concepts/types.js";
 export { ERROR_CODES, type ErrorCode, isLoredeskError, LoredeskError } from "./errors.js";
 export {
   CONCEPT_STATUSES,
@@ -27,6 +39,7 @@ export {
   validateSlug,
 } from "./ids.js";
 export { type ExtractedLink, extractLinks, resolveLinkTarget } from "./links.js";
+export { foldDiacritics } from "./search/fold.js";
 export { loadBundledMigrations, type Migration, migrate } from "./storage/migrate.js";
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";
