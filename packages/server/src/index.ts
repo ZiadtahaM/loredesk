@@ -32,3 +32,4 @@ export {
 } from "./node-server.js";
 export { type RegisterRestOptions, registerRestRoutes } from "./rest/routes.js";
 export { createTarGz } from "./rest/tar.js";
+export { registerStaticUi, resolveDefaultUiDir } from "./static-ui.js";

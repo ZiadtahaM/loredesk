@@ -6,10 +6,26 @@ import {
   type DiffOutput,
   DiffOutputSchema,
   ErrorEnvelopeSchema,
+  type GraphOutput,
+  GraphOutputSchema,
+  type GraphQueryInput,
   InboxOutputSchema,
+  type ListActorsOutput,
+  ListActorsOutputSchema,
   type ListChangesOutput,
   ListChangesOutputSchema,
   type ListChangesQuery,
+  type ListConceptsOutput,
+  ListConceptsOutputSchema,
+  type ListConceptsQuery,
+  type ListEventsOutput,
+  ListEventsOutputSchema,
+  type ListEventsQuery,
+  type ListProjectsOutput,
+  ListProjectsOutputSchema,
+  type ListTasksOutput,
+  ListTasksOutputSchema,
+  type ListTasksQuery,
   OrientOutputSchema,
   ProjectCreateOutputSchema,
   type RevertInput,
@@ -219,6 +235,68 @@ export class LoredeskClient {
     const qs = params.toString();
     const res = await this.#raw("GET", `/api/v1/export${qs ? `?${qs}` : ""}`);
     return new Uint8Array(await res.arrayBuffer());
+  }
+
+  graph(query: GraphQueryInput = {}): Promise<GraphOutput> {
+    const params = new URLSearchParams();
+    if (query.center !== undefined) params.set("center", query.center);
+    if (query.depth !== undefined) params.set("depth", String(query.depth));
+    if (query.as_of !== undefined) params.set("as_of", query.as_of);
+    if (query.folders !== undefined && query.folders.length > 0) {
+      params.set("folders", query.folders.map((f) => (f === "" ? "(root)" : f)).join(","));
+    }
+    if (query.types !== undefined && query.types.length > 0) {
+      params.set("types", query.types.join(","));
+    }
+    if (query.include_archived !== undefined) {
+      params.set("include_archived", String(query.include_archived));
+    }
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return this.#json("GET", `/api/v1/graph${qs ? `?${qs}` : ""}`, GraphOutputSchema);
+  }
+
+  listConcepts(query: ListConceptsQuery = {}): Promise<ListConceptsOutput> {
+    const params = new URLSearchParams();
+    if (query.under !== undefined) params.set("under", query.under);
+    if (query.type !== undefined) params.set("type", query.type);
+    if (query.status !== undefined) params.set("status", query.status);
+    if (query.include_archived !== undefined) {
+      params.set("include_archived", String(query.include_archived));
+    }
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return this.#json("GET", `/api/v1/concepts${qs ? `?${qs}` : ""}`, ListConceptsOutputSchema);
+  }
+
+  listProjects(): Promise<ListProjectsOutput> {
+    return this.#json("GET", "/api/v1/projects", ListProjectsOutputSchema);
+  }
+
+  listTasks(query: ListTasksQuery = {}): Promise<ListTasksOutput> {
+    const params = new URLSearchParams();
+    if (query.project !== undefined) params.set("project", query.project);
+    if (query.assignee !== undefined) params.set("assignee", query.assignee);
+    if (query.state !== undefined) params.set("state", query.state);
+    if (query.kind !== undefined) params.set("kind", query.kind);
+    if (query.parent !== undefined) params.set("parent", query.parent);
+    if (query.blocks !== undefined) params.set("blocks", query.blocks);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return this.#json("GET", `/api/v1/tasks${qs ? `?${qs}` : ""}`, ListTasksOutputSchema);
+  }
+
+  listEvents(query: ListEventsQuery = {}): Promise<ListEventsOutput> {
+    const params = new URLSearchParams();
+    if (query.concept_id !== undefined) params.set("concept_id", query.concept_id);
+    if (query.kind !== undefined) params.set("kind", query.kind);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return this.#json("GET", `/api/v1/events${qs ? `?${qs}` : ""}`, ListEventsOutputSchema);
+  }
+
+  listActors(): Promise<ListActorsOutput> {
+    return this.#json("GET", "/api/v1/actors", ListActorsOutputSchema);
   }
 
   async #json<T>(

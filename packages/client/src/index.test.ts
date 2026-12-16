@@ -121,6 +121,25 @@ describe("@loredesk/client", () => {
     const rev = await patryk.revert("c-2");
     expect(rev.reverted[0]?.version).toBe(3);
 
+    // Graph and list endpoints via client
+    const graph = await patryk.graph({ folders: ["company"] });
+    expect(graph.nodes.map((n) => n.id)).toEqual(["company/pricing"]);
+
+    const concepts = await patryk.listConcepts({ under: "company" });
+    expect(concepts.concepts.map((c) => c.id)).toEqual(["company/pricing"]);
+
+    const projects = await patryk.listProjects();
+    expect(projects.projects.map((p) => p.id)).toEqual(["projects/acme"]);
+
+    const tasks = await patryk.listTasks({ project: "projects/acme" });
+    expect(tasks.tasks.map((t) => t.id)).toContain(t1.id);
+
+    const events = await patryk.listEvents({ concept_id: t1.id });
+    expect(events.events.length).toBeGreaterThan(0);
+
+    const actors = await patryk.listActors();
+    expect(actors.actors.map((a) => a.id)).toContain("agent:sales");
+
     // Export tar.gz
     const tgz = await patryk.exportTarGz({ as_of: "v1-pricing" });
     const tar = gunzipSync(tgz).toString("utf8");

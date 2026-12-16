@@ -1,7 +1,11 @@
 import {
   type Desk,
+  GraphQuerySchema,
   InboxInputSchema,
   ListChangesQuerySchema,
+  ListConceptsQuerySchema,
+  ListEventsQuerySchema,
+  ListTasksQuerySchema,
   LoredeskError,
   mapError,
   ProjectCreateInputSchema,
@@ -44,11 +48,33 @@ async function parseJsonBody(request: Request, allowEmpty = false): Promise<unkn
   }
 }
 
+function nonEmptyParam(value: string | null): string | undefined {
+  if (value === null || value.trim() === "") return undefined;
+  return value;
+}
+
 function parseBoolParam(value: string | undefined): boolean | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined || value === "") return undefined;
   if (value === "true" || value === "1") return true;
   if (value === "false" || value === "0") return false;
   throw new TypeError(`Expected boolean query parameter, got '${value}'`);
+}
+
+function parseListParam(
+  url: URL,
+  name: string,
+  mapItem?: (raw: string) => string,
+): string[] | undefined {
+  const items = url.searchParams
+    .getAll(name)
+    .flatMap((v) =>
+      v
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s !== ""),
+    )
+    .map((s) => (mapItem ? mapItem(s) : s));
+  return items.length > 0 ? items : undefined;
 }
 
 function parseIntParam(name: string, value: string | undefined): number | undefined {
@@ -102,7 +128,7 @@ function normalizeTaskIdParam(raw: string): string {
 
 /**
  * Registers the v0.1 REST API routes from docs/spec.md under `/api/v1`.
- * Webhooks, sleeps, and graph views are out of scope for T4.3.
+ * Webhooks and sleeps arrive in v0.2.
  */
 export function registerRestRoutes(app: Hono, options: RegisterRestOptions): void {
   const { desk } = options;
@@ -142,6 +168,25 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         as_of: url.searchParams.get("as_of") ?? undefined,
       });
       return c.json(await desk.search.search(stripUndefined(input)));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/concepts?under=&type=&status=&include_archived=&limit=
+  app.get("/api/v1/concepts", async (c) => {
+    try {
+      await actorOf(c);
+      const url = new URL(c.req.url);
+      const query = ListConceptsQuerySchema.parse({
+        under: nonEmptyParam(url.searchParams.get("under")),
+        type: nonEmptyParam(url.searchParams.get("type")),
+        status: nonEmptyParam(url.searchParams.get("status")),
+        include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      const concepts = await desk.changes.listConcepts(stripUndefined(query));
+      return c.json({ concepts });
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -236,6 +281,17 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
+  // GET /api/v1/projects
+  app.get("/api/v1/projects", async (c) => {
+    try {
+      await actorOf(c);
+      const projects = await desk.projects.listProjects();
+      return c.json({ projects });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
   // POST /api/v1/projects
   app.post("/api/v1/projects", async (c) => {
     try {
@@ -243,6 +299,27 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const input = ProjectCreateInputSchema.parse(await parseJsonBody(c.req.raw));
       const result = await desk.projects.projectCreate(actor, stripUndefined(input));
       return c.json(result, 201);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/tasks?project=&assignee=&state=&kind=&parent=&blocks=&limit=
+  app.get("/api/v1/tasks", async (c) => {
+    try {
+      await actorOf(c);
+      const url = new URL(c.req.url);
+      const query = ListTasksQuerySchema.parse({
+        project: nonEmptyParam(url.searchParams.get("project")),
+        assignee: nonEmptyParam(url.searchParams.get("assignee")),
+        state: nonEmptyParam(url.searchParams.get("state")),
+        kind: nonEmptyParam(url.searchParams.get("kind")),
+        parent: nonEmptyParam(url.searchParams.get("parent")),
+        blocks: nonEmptyParam(url.searchParams.get("blocks")),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      const tasks = await desk.tasks.listTasks(stripUndefined(query));
+      return c.json({ tasks });
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -337,14 +414,66 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/changes/{id}/revert
-  app.post("/api/v1/changes/:id/revert", async (c) => {
+  // POST /api/v1/changes/{id}/revert (supports both c-<n> and <concept-id>@<version>)
+  app.post("/api/v1/changes/*", async (c) => {
     try {
+      const rawTail = extractRawTail(c.req.url, "/api/v1/changes/");
+      if (!rawTail.endsWith("/revert") || rawTail.length <= "/revert".length) {
+        throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
+      }
       const actor = await actorOf(c);
-      const target = decodePathParam(c.req.param("id"));
+      const target = decodePathParam(rawTail.slice(0, -"/revert".length));
       const body = RevertInputSchema.parse(await parseJsonBody(c.req.raw, true));
       const result = await desk.changes.revert(actor, target, stripUndefined(body));
       return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/events?concept_id=&kind=&limit=
+  app.get("/api/v1/events", async (c) => {
+    try {
+      await actorOf(c);
+      const url = new URL(c.req.url);
+      const query = ListEventsQuerySchema.parse({
+        concept_id: nonEmptyParam(url.searchParams.get("concept_id")),
+        kind: nonEmptyParam(url.searchParams.get("kind")),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      const events = await desk.changes.listEvents(stripUndefined(query));
+      return c.json({ events });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/actors
+  app.get("/api/v1/actors", async (c) => {
+    try {
+      await actorOf(c);
+      const actors = await desk.actors.listActors();
+      return c.json({ actors });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=
+  app.get("/api/v1/graph", async (c) => {
+    try {
+      await actorOf(c);
+      const url = new URL(c.req.url);
+      const query = GraphQuerySchema.parse({
+        center: nonEmptyParam(url.searchParams.get("center")),
+        depth: parseIntParam("depth", url.searchParams.get("depth") ?? undefined),
+        as_of: nonEmptyParam(url.searchParams.get("as_of")),
+        folders: parseListParam(url, "folders", (f) => (f === "(root)" ? "" : f)),
+        types: parseListParam(url, "types"),
+        include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      return c.json(await desk.graph.getGraph(stripUndefined(query)));
     } catch (error) {
       return errorResponse(c, error);
     }

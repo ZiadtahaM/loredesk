@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,8 +10,14 @@ import {
   DiffOutputSchema,
   ERROR_HTTP_STATUS,
   ErrorEnvelopeSchema,
+  GraphOutputSchema,
   InboxOutputSchema,
+  ListActorsOutputSchema,
   ListChangesOutputSchema,
+  ListConceptsOutputSchema,
+  ListEventsOutputSchema,
+  ListProjectsOutputSchema,
+  ListTasksOutputSchema,
   OrientOutputSchema,
   openDatabase,
   ProjectCreateOutputSchema,
@@ -480,5 +486,174 @@ describe("REST API contract tests", () => {
       await req(app, "POST", "/api/v1/sleeps", { actor: "human:patryk", body: {} }),
       "NOT_FOUND",
     );
+  });
+
+  it("serves GET /api/v1/graph, list endpoints, id@version revert, and static UI with SPA fallback", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const uiDir = await mkdtemp(join(tmpdir(), "loredesk-ui-static-"));
+    cleanups.push(() => rm(uiDir, { recursive: true, force: true }));
+    await mkdir(join(uiDir, "assets"), { recursive: true });
+    await writeFile(join(uiDir, "index.html"), '<!doctype html><div id="app">ok</div>');
+    await writeFile(join(uiDir, "assets", "app.js"), "console.log('ui');");
+
+    const app = createApp({ desk, uiDir });
+
+    await req(app, "PUT", "/api/v1/concepts/company/pricing", {
+      actor: "human:patryk",
+      body: {
+        type: "Policy",
+        title: "Pricing v1",
+        body: "See [ACME](../customers/acme.md).",
+      },
+    });
+    await req(app, "PUT", "/api/v1/concepts/customers/acme", {
+      actor: "human:patryk",
+      body: {
+        type: "Customer",
+        title: "ACME",
+        body: "Enterprise client.",
+      },
+    });
+    await req(app, "PUT", "/api/v1/concepts/company/pricing", {
+      actor: "human:patryk",
+      headers: { "if-match": '"1"' },
+      body: {
+        type: "Policy",
+        title: "Pricing v2",
+        body: "Updated pricing without links.",
+      },
+    });
+    await req(app, "POST", "/api/v1/projects", {
+      actor: "human:patryk",
+      body: { slug: "q1", title: "Q1 Plan", goal: "Ship UI", kinds: ["epic", "task"] },
+    });
+    const createdTask = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "agent:sales",
+          body: {
+            title: "Approve discount",
+            body: "Check [pricing](../company/pricing.md).",
+            project: "projects/q1",
+            assignee: "human:patryk",
+          },
+        })
+      ).json(),
+    );
+    await req(app, "PATCH", `/api/v1/tasks/${createdTask.id}`, {
+      actor: "human:patryk",
+      body: { comment: "Looking into it" },
+    });
+
+    // Empty query params on /api/v1/graph match spec URL form cleanly
+    const graphAllRes = await req(
+      app,
+      "GET",
+      "/api/v1/graph?center=&depth=&as_of=&folders=&types=",
+      { actor: "human:patryk" },
+    );
+    expect(graphAllRes.status).toBe(200);
+    const graphAll = GraphOutputSchema.parse(await graphAllRes.json());
+    expect(graphAll.truncated).toBe(false);
+    expect(graphAll.nodes.map((n) => n.id)).toContain("company/pricing");
+    expect(graphAll.nodes.map((n) => n.id)).toContain("customers/acme");
+
+    // Local graph + as_of
+    const graphAsOfRes = await req(
+      app,
+      "GET",
+      "/api/v1/graph?center=company/pricing&depth=1&as_of=c-2",
+      {
+        actor: "human:patryk",
+      },
+    );
+    expect(graphAsOfRes.status).toBe(200);
+    const graphAsOf = GraphOutputSchema.parse(await graphAsOfRes.json());
+    expect(graphAsOf.as_of).toBe("c-2");
+    expect(graphAsOf.nodes.map((n) => n.id).sort()).toEqual(["company/pricing", "customers/acme"]);
+    expect(graphAsOf.edges).toHaveLength(1);
+
+    // Folders + types filters
+    const graphFiltered = GraphOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/graph?folders=customers&types=Customer", {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(graphFiltered.nodes.map((n) => n.id)).toEqual(["customers/acme"]);
+
+    // List endpoints
+    const conceptsRes = ListConceptsOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts?under=company", { actor: "human:patryk" })
+      ).json(),
+    );
+    expect(conceptsRes.concepts.map((c) => c.id)).toEqual(["company/pricing"]);
+
+    const projectsRes = ListProjectsOutputSchema.parse(
+      await (await req(app, "GET", "/api/v1/projects", { actor: "human:patryk" })).json(),
+    );
+    expect(projectsRes.projects.map((p) => p.id)).toEqual(["projects/q1"]);
+    expect(projectsRes.projects[0]?.task_counts.open).toBe(1);
+
+    const tasksRes = ListTasksOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/tasks?project=projects/q1&assignee=human:patryk", {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(tasksRes.tasks.map((t) => t.id)).toEqual([createdTask.id]);
+
+    const eventsRes = ListEventsOutputSchema.parse(
+      await (
+        await req(app, "GET", `/api/v1/events?concept_id=${encodeURIComponent(createdTask.id)}`, {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(eventsRes.events.some((e) => e.kind === "task.commented")).toBe(true);
+
+    const actorsRes = ListActorsOutputSchema.parse(
+      await (await req(app, "GET", "/api/v1/actors", { actor: "human:patryk" })).json(),
+    );
+    expect(actorsRes.actors.map((a) => a.id)).toContain("human:patryk");
+    expect(actorsRes.actors.map((a) => a.id)).toContain("agent:sales");
+
+    // Revert concept to specific version (id@version)
+    const revVerRes = await req(app, "POST", "/api/v1/changes/company/pricing@1/revert", {
+      actor: "human:patryk",
+      body: { log: "restore v1" },
+    });
+    expect(revVerRes.status).toBe(200);
+    const revVer = RevertOutputSchema.parse(await revVerRes.json());
+    expect(revVer.reverted).toEqual([{ id: "company/pricing", version: 3, deleted: false }]);
+
+    // Static UI & SPA fallback
+    const rootRes = await app.request("/");
+    expect(rootRes.status).toBe(200);
+    expect(rootRes.headers.get("content-type")).toContain("text/html");
+    expect(await rootRes.text()).toContain('<div id="app">ok</div>');
+
+    const spaRes = await app.request("/concepts/company/pricing");
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers.get("content-type")).toContain("text/html");
+
+    const assetRes = await app.request("/assets/app.js");
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("content-type")).toContain("application/javascript");
+    expect(assetRes.headers.get("cache-control")).toContain("immutable");
+
+    const missingAsset = await app.request("/assets/nope.js");
+    expect(missingAsset.status).toBe(404);
+
+    // Path traversal blocked
+    const traversal = await app.request("/../package.json");
+    expect(traversal.status).toBe(404);
   });
 });

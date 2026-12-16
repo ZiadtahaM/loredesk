@@ -16,6 +16,8 @@ export interface StartNodeServerOptions {
   clock?: Clock;
   agentWrites?: AgentWriteMode;
   defaultActor?: string;
+  /** Directory containing built static web UI (`index.html`), or `false` to disable. */
+  uiDir?: string | false;
   /** Write `<dbPath>.server.json` for single-writer stdio MCP discovery (default true for file DBs). */
   writeDiscovery?: boolean;
 }
@@ -55,6 +57,7 @@ export async function startNodeServer(
     desk,
     dbPath,
     ...(options.defaultActor !== undefined ? { defaultActor: options.defaultActor } : {}),
+    ...(options.uiDir !== undefined ? { uiDir: options.uiDir } : {}),
   });
 
   const stopSweep = desk.scratch.startSweep();

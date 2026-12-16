@@ -66,6 +66,7 @@ export function formatStartupBanner(options: {
   const dbStatus = options.firstRun ? "created" : "opened";
   const lines = [
     `Loredesk v${CLI_VERSION} listening on ${options.url}`,
+    `  Web UI:   ${options.url}`,
     `  Database: ${options.dbPath} (${dbStatus})`,
     `  REST API: ${options.url}/api/v1`,
     `  MCP HTTP: ${options.url}/mcp`,
