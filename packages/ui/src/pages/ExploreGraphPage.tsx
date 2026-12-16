@@ -3,6 +3,7 @@ import { IconPause, IconPlay, IconSearch } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { type SigmaCameraController, SigmaGraph } from "../components/SigmaGraph.js";
 import { TopBar } from "../components/TopBar.js";
+import { TurningPages } from "../components/TurningPages.js";
 import type { ApiClient } from "../lib/api.js";
 import { buildTimelineTicks, folderLabel } from "../lib/format.js";
 import {
@@ -653,8 +654,12 @@ export function ExploreGraphPage({
                 }}
               />
             ) : (
-              <div class="muted" style={{ padding: "64px 20px", textAlign: "center" }}>
-                Loading desk graph...
+              <div
+                class="muted ld-loading-state ld-loading-state-center"
+                style={{ padding: "64px 20px" }}
+              >
+                <TurningPages mode="loop" size={28} />
+                <span>Loading desk graph...</span>
               </div>
             )}
 
