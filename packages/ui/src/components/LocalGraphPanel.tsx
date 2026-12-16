@@ -8,10 +8,16 @@ import { SigmaGraph } from "./SigmaGraph.js";
 export interface LocalGraphPanelProps {
   api: ApiClient;
   conceptId: string;
+  isDark?: boolean;
   onNavigate: (conceptId: string) => void;
 }
 
-export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelProps) {
+export function LocalGraphPanel({
+  api,
+  conceptId,
+  isDark = false,
+  onNavigate,
+}: LocalGraphPanelProps) {
   const [depth, setDepth] = useState<1 | 2>(1);
   const [data, setData] = useState<GraphOutput | null>(null);
   const [loading, setLoading] = useState(true);
@@ -80,6 +86,7 @@ export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelP
             labelRenderedSizeThreshold={0}
             selectedNodeId={conceptId}
             dimUnmatched={false}
+            isDark={isDark}
             onClickNode={(nodeId) => {
               if (nodeId !== conceptId) onNavigate(nodeId);
             }}
@@ -88,7 +95,11 @@ export function LocalGraphPanel({ api, conceptId, onNavigate }: LocalGraphPanelP
       </div>
 
       <div class="space-between muted" style={{ fontSize: "11px" }}>
-        <span>{data ? `${data.nodes.length} node(s) · ${data.edges.length} link(s)` : "—"}</span>
+        <span>
+          {data
+            ? `${data.nodes.length} ${data.nodes.length === 1 ? "node" : "nodes"} · ${data.edges.length} ${data.edges.length === 1 ? "link" : "links"}`
+            : "—"}
+        </span>
         <Link href="/graph">Open in Explore →</Link>
       </div>
     </div>

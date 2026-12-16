@@ -75,6 +75,191 @@ export function priorityLabel(priority: number): string {
   }
 }
 
+export function shortPriorityLabel(priority: number): string {
+  switch (priority) {
+    case 0:
+      return "Urgent";
+    case 1:
+      return "High";
+    case 2:
+      return "Normal";
+    default:
+      return "Low";
+  }
+}
+
+export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return iso;
+  const diffSec = Math.round((nowMs - t) / 1000);
+  if (diffSec < 60) return "now";
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDay = Math.round(diffHr / 24);
+  if (diffDay < 30) return `${diffDay}d`;
+  const diffMo = Math.round(diffDay / 30);
+  if (diffMo < 12) return `${diffMo}mo`;
+  return `${Math.round(diffDay / 365)}y`;
+}
+
+export function formatRelativeTimeLong(iso: string, nowMs = Date.now()): string {
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return iso;
+  const diffSec = Math.round((nowMs - t) / 1000);
+  if (diffSec < 60) return "just now";
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} min ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} ${diffHr === 1 ? "hour" : "hours"} ago`;
+  const diffDay = Math.round(diffHr / 24);
+  if (diffDay < 30) return `${diffDay} ${diffDay === 1 ? "day" : "days"} ago`;
+  return formatShortDate(iso);
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+export function formatDayMonth(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()] ?? ""}`;
+}
+
+export function formatClockTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+const TWO_DAYS_MS = 2 * 86_400_000;
+
+function dedupePreserveOrder(values: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const v of values) {
+    if (v !== "" && !seen.has(v)) {
+      seen.add(v);
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds up to 5 deduplicated tick labels for the Explore "As of" timeline slider.
+ * Uses date labels ("16 Dec") when the timeline spans >= 2 days, HH:MM times when
+ * spanning < 2 days with distinct minutes, and change IDs ("c-1") when all sampled
+ * changes fall within the same minute. Never repeats identical labels.
+ */
+export function buildTimelineTicks(timeline: readonly { id: string; at: string }[]): string[] {
+  const n = timeline.length;
+  if (n === 0) return [];
+
+  const rawIndices =
+    n <= 5
+      ? Array.from({ length: n }, (_, i) => i)
+      : [
+          0,
+          Math.floor((n - 1) * 0.25),
+          Math.floor((n - 1) * 0.5),
+          Math.floor((n - 1) * 0.75),
+          n - 1,
+        ];
+  const sampled = [...new Set(rawIndices)]
+    .map((i) => timeline[i])
+    .filter((item): item is { id: string; at: string } => item !== undefined);
+
+  if (sampled.length === 0) return [];
+
+  const firstMs = new Date(timeline[0]?.at ?? "").getTime();
+  const lastMs = new Date(timeline[n - 1]?.at ?? "").getTime();
+  const hasValidSpan = !Number.isNaN(firstMs) && !Number.isNaN(lastMs);
+
+  if (hasValidSpan && lastMs - firstMs >= TWO_DAYS_MS) {
+    return dedupePreserveOrder(sampled.map((c) => formatDayMonth(c.at)));
+  }
+
+  const timeLabels = dedupePreserveOrder(sampled.map((c) => formatClockTime(c.at)));
+  if (sampled.length === 1 || timeLabels.length >= 2) {
+    return timeLabels;
+  }
+
+  return dedupePreserveOrder(sampled.map((c) => c.id));
+}
+
+export function formatListTime(iso: string, nowMs = Date.now()): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const diffHr = Math.abs(nowMs - d.getTime()) / 3_600_000;
+  if (diffHr < 24) return formatClockTime(iso);
+  return formatDayMonth(iso);
+}
+
+export function formatDueDate(iso: string, nowMs = Date.now()): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const diffDays = Math.round((d.getTime() - nowMs) / 86_400_000);
+  if (diffDays === 0) return "today";
+  if (diffDays === 1) return "tomorrow";
+  if (diffDays === -1) return "yesterday";
+  return `${DAYS[d.getUTCDay()] ?? ""}, ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()] ?? ""}`;
+}
+
+export function formatLeaseRemaining(leaseUntil: string, nowMs = Date.now()): string | null {
+  const t = new Date(leaseUntil).getTime();
+  if (Number.isNaN(t)) return null;
+  const diffMin = Math.round((t - nowMs) / 60_000);
+  if (diffMin <= 0) return "expiring";
+  if (diffMin < 60) return `${diffMin} min left`;
+  const diffHr = Math.round(diffMin / 60);
+  return `${diffHr}h left`;
+}
+
+export function shortTaskId(id: string): string {
+  return id.startsWith("tasks/") ? id.slice("tasks/".length) : id;
+}
+
+export function stripActorPrefix(actorId: string): string {
+  return actorId.replace(/^(agent|human):/, "");
+}
+
+export function actorDisplayName(actorId: string, knownName?: string): string {
+  if (knownName && knownName.trim() !== "") return knownName.trim();
+  const slug = stripActorPrefix(actorId);
+  return slug
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+export function actorInitials(actorId: string, knownName?: string): string {
+  const name = actorDisplayName(actorId, knownName);
+  const words = name.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0]?.[0] ?? ""}${words[1]?.[0] ?? ""}`.toUpperCase();
+  }
+  return name.slice(0, 2).toUpperCase();
+}
+
+export function deriveDeskName(dbPath?: string): string {
+  if (!dbPath || dbPath === ":memory:") return "Loredesk";
+  const base = dbPath.split(/[\\/]/).pop() ?? "";
+  const stem = base.replace(/\.(db|sqlite3?|lore)$/i, "");
+  if (!stem || stem.toLowerCase() === "lore" || stem.toLowerCase() === "loredesk") {
+    return "Loredesk";
+  }
+  return stem
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
 export function folderLabel(folder: string): string {
   return folder === "" ? "(root)" : folder;
 }

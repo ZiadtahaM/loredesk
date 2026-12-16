@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildCompactDiffLines } from "./components/DiffView.js";
 import {
   conceptHref,
   packageName,
@@ -8,7 +9,14 @@ import {
   tasksHref,
 } from "./index.js";
 import { createApiClient } from "./lib/api.js";
-import { isValidActorId, priorityLabel, stripMarkdownSnippet } from "./lib/format.js";
+import {
+  buildTimelineTicks,
+  isValidActorId,
+  priorityLabel,
+  stripMarkdownSnippet,
+} from "./lib/format.js";
+import { graphHref } from "./lib/router.js";
+import { isOpenHumanTask, isTaskBlockedOnHuman } from "./pages/ProjectDetailPage.js";
 
 describe("@loredesk/ui", () => {
   it("loads the package entry point", () => {
@@ -135,5 +143,129 @@ describe("@loredesk/ui", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("supports history route, graph center/depth params, and tag/health API calls", async () => {
+    expect(parseRoute("/history", "")).toEqual({ page: "history" });
+    expect(parseRoute("/graph", "?center=company/pricing&depth=2&select=customers/acme")).toEqual({
+      page: "graph",
+      center: "company/pricing",
+      depth: 2,
+      select: "customers/acme",
+    });
+    expect(graphHref({ select: "company/pricing" })).toBe("/graph?select=company%2Fpricing");
+    expect(parseRoute("/concepts/company/pricing", "?as_of=c-5")).toEqual({
+      page: "concept",
+      id: "company/pricing",
+      edit: false,
+      asOf: "c-5",
+    });
+
+    const calls: { method: string; url: string }[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      calls.push({ method: init?.method ?? "GET", url });
+      if (url.endsWith("/api/v1/tags")) {
+        return new Response(JSON.stringify({ name: "v1-release", change: "c-9" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, db: "./lore.db", auth: "local" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof globalThis.fetch;
+
+    try {
+      const api = createApiClient("human:patryk", "http://127.0.0.1:4747");
+      const tagRes = await api.createTag("v1-release");
+      const healthRes = await api.health();
+      expect(tagRes).toEqual({ name: "v1-release", change: "c-9" });
+      expect(healthRes).toEqual({ ok: true, db: "./lore.db", auth: "local" });
+      expect(calls).toEqual([
+        { method: "POST", url: "http://127.0.0.1:4747/api/v1/tags" },
+        { method: "GET", url: "http://127.0.0.1:4747/api/v1/health" },
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("deduplicates timeline ticks across multi-day, intra-day, and sub-minute spans", () => {
+    const multiDay = [
+      { id: "c-1", at: "2026-12-02T10:00:00Z" },
+      { id: "c-2", at: "2026-12-06T10:00:00Z" },
+      { id: "c-3", at: "2026-12-10T10:00:00Z" },
+      { id: "c-4", at: "2026-12-14T10:00:00Z" },
+      { id: "c-5", at: "2026-12-16T10:00:00Z" },
+    ];
+    expect(buildTimelineTicks(multiDay)).toEqual(["2 Dec", "6 Dec", "10 Dec", "14 Dec", "16 Dec"]);
+
+    const sameDayHours = [
+      { id: "c-1", at: "2026-12-16T09:00:00Z" },
+      { id: "c-2", at: "2026-12-16T10:30:00Z" },
+      { id: "c-3", at: "2026-12-16T12:15:00Z" },
+      { id: "c-4", at: "2026-12-16T13:45:00Z" },
+      { id: "c-5", at: "2026-12-16T15:00:00Z" },
+    ];
+    expect(buildTimelineTicks(sameDayHours)).toEqual(["09:00", "10:30", "12:15", "13:45", "15:00"]);
+
+    const sameMinute = Array.from({ length: 26 }, (_, i) => ({
+      id: `c-${i + 1}`,
+      at: `2026-12-16T13:54:${String(i).padStart(2, "0")}Z`,
+    }));
+    const ticks = buildTimelineTicks(sameMinute);
+    expect(ticks).toEqual(["c-1", "c-7", "c-13", "c-19", "c-26"]);
+    expect(new Set(ticks).size).toBe(ticks.length);
+  });
+
+  it("compacts unified diffs to changed lines plus 1 line of context with ellipsis rows", () => {
+    const patch = [
+      "Index: company/pricing",
+      "===================================================================",
+      "--- company/pricing\tv1",
+      "+++ company/pricing\tv2",
+      "@@ -1,10 +1,10 @@",
+      " ## Discounts",
+      " ",
+      "-- Agents may give up to 8%",
+      "+- Agents may give up to 10%",
+      " unchanged A",
+      " unchanged B",
+      " unchanged C",
+      " unchanged D",
+      "-- Old footer",
+      "+- New footer",
+      " trailing keep",
+      " trailing skip",
+    ].join("\n");
+
+    const rows = buildCompactDiffLines(patch, 1);
+    expect(rows).toEqual([
+      { kind: "ellipsis", text: "⋯" },
+      { kind: "context", text: " " },
+      { kind: "del", text: "-- Agents may give up to 8%" },
+      { kind: "add", text: "+- Agents may give up to 10%" },
+      { kind: "context", text: " unchanged A" },
+      { kind: "ellipsis", text: "⋯" },
+      { kind: "context", text: " unchanged D" },
+      { kind: "del", text: "-- Old footer" },
+      { kind: "add", text: "+- New footer" },
+      { kind: "context", text: " trailing keep" },
+      { kind: "ellipsis", text: "⋯" },
+    ]);
+  });
+
+  it("classifies open human-assigned project tasks as blocked on humans while keeping agent tasks ready", () => {
+    expect(isOpenHumanTask({ state: "open", assignee: "human:anna" })).toBe(true);
+    expect(isTaskBlockedOnHuman({ state: "open", assignee: "human:anna" })).toBe(true);
+    expect(isOpenHumanTask({ state: "done", assignee: "human:anna" })).toBe(false);
+    expect(isTaskBlockedOnHuman({ state: "done", assignee: "human:anna" })).toBe(false);
+    expect(isOpenHumanTask({ state: "open", assignee: "agent:coder-1" })).toBe(false);
+    expect(isTaskBlockedOnHuman({ state: "open", assignee: "agent:coder-1" })).toBe(false);
+    expect(isOpenHumanTask({ state: "open" })).toBe(false);
+    expect(isTaskBlockedOnHuman({ state: "open" }, { assignee: "human:patryk" })).toBe(true);
   });
 });

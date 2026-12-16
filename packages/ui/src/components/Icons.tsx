@@ -1,0 +1,336 @@
+export function LoredeskLogo({ size = 28 }: { size?: number }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 64 64"
+      width={size}
+      height={size}
+      role="img"
+      aria-label="Loredesk"
+      style={{ flexShrink: 0, display: "block" }}
+    >
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="#4338ca" />
+      <path
+        d="M22 16 V42 Q22 48 28 48 H40"
+        fill="none"
+        stroke="#ffffff"
+        stroke-width="7"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      <circle cx="43" cy="19" r="6" fill="#f2b36b" />
+    </svg>
+  );
+}
+
+interface IconProps {
+  size?: number;
+  class?: string;
+}
+
+export function IconSearch({ size = 14, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <circle cx="7" cy="7" r="4.8" />
+      <path d="M10.7 10.7L14 14" />
+    </svg>
+  );
+}
+
+export function IconInbox({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <rect x="2" y="2.5" width="12" height="11" rx="2" />
+      <path d="M2 9.5h3.5l1.2 1.8h2.6l1.2-1.8H14" />
+    </svg>
+  );
+}
+
+export function IconKnowledge({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M4 2.2h6.5L13 4.7v9.1a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1z" />
+      <path d="M5.5 7h5M5.5 9.8h5M5.5 12.2h3" />
+    </svg>
+  );
+}
+
+export function IconGraph({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <circle cx="4" cy="4.2" r="1.8" />
+      <circle cx="12" cy="4.2" r="1.8" />
+      <circle cx="8" cy="12" r="1.8" />
+      <path d="M5.6 5.2L7 10.4M10.4 5.2L9 10.4M5.8 4.2h4.4" />
+    </svg>
+  );
+}
+
+export function IconProjects({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <rect x="2.2" y="2.2" width="4.6" height="4.6" rx="1" />
+      <rect x="9.2" y="2.2" width="4.6" height="4.6" rx="1" />
+      <rect x="2.2" y="9.2" width="4.6" height="4.6" rx="1" />
+      <rect x="9.2" y="9.2" width="4.6" height="4.6" rx="1" />
+    </svg>
+  );
+}
+
+export function IconHistory({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="8" r="5.8" />
+      <path d="M8 4.8V8l2.2 1.6" />
+    </svg>
+  );
+}
+
+export function IconClockAlert({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="8" r="5.8" />
+      <path d="M8 4.8V8.2l2 1.3" />
+    </svg>
+  );
+}
+
+export function IconSun({ size = 14, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="8" r="3" />
+      <path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" />
+    </svg>
+  );
+}
+
+export function IconMoon({ size = 14, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M13.2 9.6A5.4 5.4 0 1 1 6.4 2.8a4.3 4.3 0 0 0 6.8 6.8z" />
+    </svg>
+  );
+}
+
+export function IconChevron({
+  size = 13,
+  open = true,
+  class: cls,
+}: IconProps & { open?: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.7"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      style={{
+        transform: open ? "rotate(0deg)" : "rotate(-90deg)",
+        transition: "transform 0.12s ease",
+      }}
+      aria-hidden="true"
+    >
+      <path d="M4.2 6.2L8 10l3.8-3.8" />
+    </svg>
+  );
+}
+
+export function IconPlay({ size = 12, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="currentColor"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M4.5 3.2l8.5 4.8-8.5 4.8V3.2z" />
+    </svg>
+  );
+}
+
+export function IconPause({ size = 12, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="currentColor"
+      class={cls}
+      aria-hidden="true"
+    >
+      <rect x="4" y="3" width="3" height="10" rx="0.8" />
+      <rect x="9.5" y="3" width="3" height="10" rx="0.8" />
+    </svg>
+  );
+}
+
+export function IconCheckCircle({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" width={size} height={size} fill="none" class={cls} aria-hidden="true">
+      <circle cx="8" cy="8" r="6.5" fill="var(--status-done)" />
+      <path
+        d="M5.2 8.2l1.9 1.9 3.7-4"
+        stroke="#fff"
+        stroke-width="1.7"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function IconClaimedRing({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" width={size} height={size} fill="none" class={cls} aria-hidden="true">
+      <circle cx="8" cy="8" r="5.8" stroke="var(--status-claimed)" stroke-width="1.7" />
+      <circle cx="8" cy="8" r="2.4" fill="var(--status-claimed)" />
+    </svg>
+  );
+}
+
+export function IconReadyRing({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" width={size} height={size} fill="none" class={cls} aria-hidden="true">
+      <circle cx="8" cy="8" r="5.8" stroke="var(--status-ready)" stroke-width="1.7" />
+    </svg>
+  );
+}
+
+export function IconWaitingRing({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" width={size} height={size} fill="none" class={cls} aria-hidden="true">
+      <circle
+        cx="8"
+        cy="8"
+        r="5.8"
+        stroke="var(--ink-muted)"
+        stroke-width="1.6"
+        stroke-dasharray="2.6 2.6"
+      />
+    </svg>
+  );
+}
+
+export function IconBlockedDot({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" width={size} height={size} fill="none" class={cls} aria-hidden="true">
+      <circle cx="8" cy="8" r="6.5" fill="var(--status-blocked)" />
+      <rect x="5.8" y="5.5" width="1.6" height="5" rx="0.6" fill="#fff" />
+      <rect x="8.6" y="5.5" width="1.6" height="5" rx="0.6" fill="#fff" />
+    </svg>
+  );
+}
+
+export function IconCancelledRing({ size = 15, class: cls }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" width={size} height={size} fill="none" class={cls} aria-hidden="true">
+      <circle cx="8" cy="8" r="5.8" stroke="var(--ink-muted)" stroke-width="1.5" />
+      <path d="M5.5 5.5l5 5" stroke="var(--ink-muted)" stroke-width="1.5" stroke-linecap="round" />
+    </svg>
+  );
+}

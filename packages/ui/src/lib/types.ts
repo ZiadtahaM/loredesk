@@ -315,3 +315,14 @@ export interface ProjectCreateInput {
   tags?: string[];
   kinds?: string[];
 }
+
+export interface TagOutput {
+  name: string;
+  change: string;
+}
+
+export interface HealthOutput {
+  ok: boolean;
+  db: string;
+  auth: "local" | "token";
+}

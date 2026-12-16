@@ -3,6 +3,10 @@ import type { GraphNode, GraphOutput } from "./types.js";
 
 export interface SigmaNodeAttributes {
   label: string;
+  title?: string;
+  showLabel?: boolean;
+  /** Numeric priority score from the active size metric for label collision ordering. */
+  metricScore?: number;
   x: number;
   y: number;
   size: number;
@@ -17,6 +21,223 @@ export interface SigmaNodeAttributes {
   degree: number;
   orphan: boolean;
   isCenter?: boolean;
+}
+
+export interface LabelCandidate {
+  id: string;
+  label: string;
+  /** Viewport X coordinate in CSS pixels. */
+  x: number;
+  /** Viewport Y coordinate in CSS pixels. */
+  y: number;
+  /** Rendered node radius in CSS pixels. */
+  nodeRadius: number;
+  /** Measured label text width in CSS pixels. */
+  textWidth: number;
+  /** Label text height in CSS pixels. */
+  textHeight: number;
+  /** Higher value wins collisions (e.g. hovered > selected > neighbors > size metric). */
+  priority: number;
+  /** Whether to try alternate slots (above/right/left) when the default below slot collides. */
+  allowOffset?: boolean;
+  /** Always place even if colliding (reserved for the actively hovered node). */
+  force?: boolean;
+  /** Whether the label should render in bold/accented weight (selected or hovered). */
+  emphasized?: boolean;
+  /** Opacity multiplier (e.g. dimmed non-highlighted nodes). */
+  opacity?: number;
+}
+
+export interface PlacedLabel {
+  id: string;
+  label: string;
+  /** Center X of the label text in CSS pixels. */
+  textX: number;
+  /** Baseline/middle Y of the label text in CSS pixels. */
+  textY: number;
+  /** Bounding box of the label including halo padding in CSS pixels. */
+  box: { left: number; top: number; right: number; bottom: number };
+  emphasized: boolean;
+  force: boolean;
+  opacity: number;
+}
+
+export interface NodeObstacle {
+  id: string;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface PlaceLabelsOptions {
+  viewportWidth: number;
+  viewportHeight: number;
+  /** Minimum margin from viewport edges. */
+  edgePadding?: { left: number; right: number; top: number; bottom: number };
+  /** Extra horizontal/vertical clearance between placed label boxes. */
+  gapX?: number;
+  gapY?: number;
+  /** Horizontal/vertical padding around text for its halo box. */
+  padX?: number;
+  padY?: number;
+  /** Node circles that labels belonging to other nodes should avoid overlapping. */
+  nodeObstacles?: readonly NodeObstacle[];
+}
+
+function boxIntersectsCircle(
+  box: { left: number; top: number; right: number; bottom: number },
+  cx: number,
+  cy: number,
+  radius: number,
+): boolean {
+  const nearestX = Math.max(box.left, Math.min(cx, box.right));
+  const nearestY = Math.max(box.top, Math.min(cy, box.bottom));
+  const dx = cx - nearestX;
+  const dy = cy - nearestY;
+  return dx * dx + dy * dy < radius * radius;
+}
+
+function boxesIntersect(
+  a: { left: number; top: number; right: number; bottom: number },
+  b: { left: number; top: number; right: number; bottom: number },
+  gapX: number,
+  gapY: number,
+): boolean {
+  return !(
+    a.right + gapX <= b.left ||
+    b.right + gapX <= a.left ||
+    a.bottom + gapY <= b.top ||
+    b.bottom + gapY <= a.top
+  );
+}
+
+/**
+ * Greedy priority-ordered label placement with exact AABB collision avoidance.
+ * Labels default to centered below their node; high-priority labels (`allowOffset: true`)
+ * fall back to above / right / left slots before skipping so important hub and neighbor
+ * labels stay readable without ever overlapping.
+ */
+export function placeGraphLabels(
+  candidates: readonly LabelCandidate[],
+  options: PlaceLabelsOptions,
+): PlacedLabel[] {
+  const edge = options.edgePadding ?? { left: 8, right: 8, top: 52, bottom: 16 };
+  const gapX = options.gapX ?? 8;
+  const gapY = options.gapY ?? 5;
+  const padX = options.padX ?? 5;
+  const padY = options.padY ?? 2;
+
+  const sorted = candidates
+    .slice()
+    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+
+  const placed: PlacedLabel[] = [];
+  const minLeft = edge.left;
+  const maxRight = Math.max(minLeft + 40, options.viewportWidth - edge.right);
+  const minTop = edge.top;
+  const maxBottom = Math.max(minTop + 20, options.viewportHeight - edge.bottom);
+
+  const clampCenterX = (cx: number, halfW: number): number => {
+    const lo = minLeft + halfW;
+    const hi = maxRight - halfW;
+    if (lo > hi) return (minLeft + maxRight) / 2;
+    return Math.max(lo, Math.min(hi, cx));
+  };
+
+  const makeBox = (cx: number, cy: number, halfW: number, halfH: number) => ({
+    left: cx - halfW,
+    top: cy - halfH,
+    right: cx + halfW,
+    bottom: cy + halfH,
+  });
+
+  const fitsViewport = (box: { left: number; top: number; right: number; bottom: number }) =>
+    box.left >= minLeft - 1 &&
+    box.right <= maxRight + 1 &&
+    box.top >= minTop - 1 &&
+    box.bottom <= maxBottom + 1;
+
+  for (const c of sorted) {
+    if (c.label.trim() === "") continue;
+    // Skip nodes well outside the visible viewport
+    if (
+      c.x < -c.textWidth ||
+      c.x > options.viewportWidth + c.textWidth ||
+      c.y < -40 ||
+      c.y > options.viewportHeight + 40
+    ) {
+      continue;
+    }
+
+    const halfW = c.textWidth / 2 + padX;
+    const halfH = c.textHeight / 2 + padY;
+    const nodeGap = c.nodeRadius + halfH + 5;
+
+    const belowX = clampCenterX(c.x, halfW);
+    const belowY = c.y + nodeGap;
+
+    const slots: Array<{ cx: number; cy: number }> = [{ cx: belowX, cy: belowY }];
+    if (c.allowOffset) {
+      const aboveY = c.y - nodeGap;
+      const rightX = c.x + c.nodeRadius + halfW + 6;
+      const leftX = c.x - c.nodeRadius - halfW - 6;
+      slots.push(
+        { cx: belowX, cy: aboveY },
+        { cx: clampCenterX(rightX, halfW), cy: c.y },
+        { cx: clampCenterX(leftX, halfW), cy: c.y },
+        { cx: clampCenterX(c.x + halfW * 0.55, halfW), cy: belowY + 3 },
+        { cx: clampCenterX(c.x - halfW * 0.55, halfW), cy: belowY + 3 },
+      );
+    }
+
+    let chosen: { cx: number; cy: number; box: PlacedLabel["box"] } | null = null;
+    const obstacles = options.nodeObstacles ?? [];
+    for (const slot of slots) {
+      const box = makeBox(slot.cx, slot.cy, halfW, halfH);
+      if (!c.force && !fitsViewport(box)) continue;
+      let hit = false;
+      for (const other of placed) {
+        if (boxesIntersect(box, other.box, gapX, gapY)) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit && obstacles.length > 0) {
+        for (const obs of obstacles) {
+          if (obs.id === c.id) continue;
+          if (boxIntersectsCircle(box, obs.x, obs.y, obs.radius + 3)) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (!hit) {
+        chosen = { cx: slot.cx, cy: slot.cy, box };
+        break;
+      }
+    }
+
+    if (!chosen && c.force) {
+      const clampedY = Math.max(minTop + halfH, Math.min(maxBottom - halfH, belowY));
+      const box = makeBox(belowX, clampedY, halfW, halfH);
+      chosen = { cx: belowX, cy: clampedY, box };
+    }
+
+    if (chosen) {
+      placed.push({
+        id: c.id,
+        label: c.label,
+        textX: chosen.cx,
+        textY: chosen.cy,
+        box: chosen.box,
+        emphasized: Boolean(c.emphasized),
+        force: Boolean(c.force),
+        opacity: c.opacity ?? 1,
+      });
+    }
+  }
+
+  return placed;
 }
 
 export interface SigmaEdgeAttributes {
@@ -163,11 +384,11 @@ export function computeNodeSize(
       : options.totalNodes !== undefined && options.totalNodes > 300
         ? 0.8
         : 1;
-  const base = (3.5 + s * 8.5 + Math.min(4, Math.log2(1 + safeDegree) * 1.1)) * densityScale;
+  const base = (3.6 + s * 7.8 + Math.min(5.5, Math.log2(1 + safeDegree) * 1.45)) * densityScale;
   if (options.isCenter) {
     return Math.min(18, Math.max(10, base * 1.25));
   }
-  return Math.min(15, Math.max(2.6, base));
+  return Math.min(15.5, Math.max(2.6, base));
 }
 
 /** Edge stroke thickness (in screen pixels at zoom 1) driven directly by link weight (0..1). */
@@ -185,12 +406,18 @@ const LOCAL_RING1_RADIUS = 100;
 const LOCAL_RING2_RADIUS = 210;
 const LOCAL_OUTER_RADIUS = 280;
 
+export interface BuildLocalOptions {
+  /** Label nodes by concept id (e.g. "company/pricing") or title (default "title"). */
+  labelMode?: "title" | "id";
+}
+
 /**
  * Builds a radial 1-to-2-hop Graphology graph centered on `centerId` for the Concept side panel.
  */
 export function buildLocalGraph(
   data: GraphOutput,
   centerId: string,
+  options: BuildLocalOptions = {},
 ): Graph<SigmaNodeAttributes, SigmaEdgeAttributes> {
   const graph = new Graph<SigmaNodeAttributes, SigmaEdgeAttributes>({
     type: "directed",
@@ -325,7 +552,9 @@ export function buildLocalGraph(
         ? rawPos.y
         : (hashUnit(node.id, "ly") - 0.5) * LOCAL_RING2_RADIUS;
     graph.addNode(node.id, {
-      label: nodeLabel(node),
+      label: options.labelMode === "id" ? node.id : nodeLabel(node),
+      ...(node.title ? { title: node.title } : {}),
+      showLabel: true,
       x,
       y,
       size: computeNodeSize(node.salience, node.degree, {
@@ -362,8 +591,15 @@ export function buildLocalGraph(
   return graph;
 }
 
+export type GraphSizeMetric = "salience" | "reads" | "degree";
+
 export interface BuildExploreOptions {
   hideOrphans?: boolean;
+  hideDrafts?: boolean;
+  hideTasks?: boolean;
+  sizeBy?: GraphSizeMetric;
+  /** Maximum number of top nodes to label by default (default 12). */
+  maxLabels?: number;
   /** Full folder list across the desk/timeline so cluster positions stay stable during as_of replay. */
   stableFolders?: readonly string[];
 }
@@ -436,9 +672,25 @@ export function buildExploreGraph(
     multi: false,
   });
 
-  const nodes = (options.hideOrphans ? data.nodes.filter((n) => !n.orphan) : data.nodes)
+  const nodes = data.nodes
+    .filter((n) => {
+      if (options.hideOrphans && n.orphan) return false;
+      if (options.hideDrafts && n.status === "draft") return false;
+      if (options.hideTasks && (n.folder === "tasks" || n.id.startsWith("tasks/"))) return false;
+      return true;
+    })
     .slice()
     .sort((a, b) => a.id.localeCompare(b.id));
+
+  const sizeBy = options.sizeBy ?? "salience";
+  let maxReads = 1;
+  let maxDegree = 1;
+  if (sizeBy === "reads" || sizeBy === "degree") {
+    for (const n of nodes) {
+      if (n.reads > maxReads) maxReads = n.reads;
+      if (n.degree > maxDegree) maxDegree = n.degree;
+    }
+  }
 
   const folderList = [
     ...new Set(
@@ -454,30 +706,69 @@ export function buildExploreGraph(
     ...nodes.map((node) => node.folder),
   ]);
 
-  // Cluster spread scales smoothly with average nodes per folder
+  // Select top ~12 nodes by the active size metric (preferring non-orphan hubs on ties)
+  const maxLabels = options.maxLabels ?? 12;
+  const metricValue = (n: GraphNode): number => {
+    if (sizeBy === "reads") return n.reads;
+    if (sizeBy === "degree") return n.degree;
+    return n.salience;
+  };
+  const labeledIds = new Set(
+    nodes
+      .slice()
+      .sort(
+        (a, b) =>
+          metricValue(b) - metricValue(a) ||
+          Number(a.orphan) - Number(b.orphan) ||
+          b.degree - a.degree ||
+          b.reads - a.reads ||
+          b.salience - a.salience ||
+          a.id.localeCompare(b.id),
+      )
+      .slice(0, maxLabels)
+      .map((n) => n.id),
+  );
+
+  // Cluster spread scales smoothly with average nodes per folder; small/medium graphs get
+  // generous breathing room so sibling nodes and labels inside a folder separate cleanly.
   const folderCount = Math.max(1, folderList.length);
   const avgPerFolder = Math.max(1, data.total_nodes / folderCount);
-  const clusterSpread = 32 + Math.sqrt(avgPerFolder) * 4.8;
+  const isCompactDesk = data.total_nodes <= 200;
+  const clusterSpread = isCompactDesk
+    ? 68 + Math.sqrt(avgPerFolder) * 14
+    : 44 + Math.sqrt(avgPerFolder) * 7.5;
 
-  // Assign each folder a stable cluster center on a ring wide enough that clusters stay distinct
-  const baseRingRadius = 120 + Math.sqrt(Math.max(10, data.total_nodes)) * 3.8;
-  const minChordRing =
-    folderCount <= 1 ? 0 : (clusterSpread * 1.35) / Math.sin(Math.PI / folderCount);
-  const ringRadius = folderCount === 1 ? 0 : Math.max(baseRingRadius, minChordRing);
+  // When a desk has >= 5 folders including a central "company" folder, place "company" at the
+  // hub (0, 0) and distribute the remaining folders on an outer ring; deterministic across replay.
+  const centerFolder = folderCount >= 5 && folderList.includes("company") ? "company" : null;
+  const outerFolders = centerFolder ? folderList.filter((f) => f !== centerFolder) : folderList;
+  const outerCount = outerFolders.length;
+
+  const baseRingRadius = isCompactDesk
+    ? 280 + Math.sqrt(Math.max(10, data.total_nodes)) * 10
+    : 220 + Math.sqrt(Math.max(10, data.total_nodes)) * 6.5;
+  const minChordRing = outerCount <= 1 ? 0 : (clusterSpread * 2.4) / Math.sin(Math.PI / outerCount);
+  const centerClearance = centerFolder ? clusterSpread * 2.65 : 0;
+  const ringRadius = outerCount === 0 ? 0 : Math.max(baseRingRadius, minChordRing, centerClearance);
 
   const clusterCenters = new Map<string, { x: number; y: number }>();
-  folderList.forEach((folder, idx) => {
-    const angle = (2 * Math.PI * idx) / folderCount - Math.PI / 2;
+  if (centerFolder !== null) {
+    clusterCenters.set(centerFolder, { x: 0, y: 0 });
+  }
+  outerFolders.forEach((folder, idx) => {
+    const angle = (2 * Math.PI * idx) / Math.max(1, outerCount) - Math.PI / 2;
     clusterCenters.set(folder, {
-      x: Math.cos(angle) * ringRadius,
-      y: Math.sin(angle) * ringRadius,
+      x: Math.cos(angle) * ringRadius * 0.96,
+      y: Math.sin(angle) * ringRadius * 1.06,
     });
   });
 
   // Spatial grid guarantees distinct, non-overlapping positions while preserving O(N) speed
-  const minGap = Math.max(6, Math.min(28, (clusterSpread * 1.25) / Math.sqrt(avgPerFolder)));
-  const sizeMultiplier = nodes.length > 500 ? 0.9 : 1.4;
-  const grid = new SpatialGrid(Math.max(minGap, 32));
+  const minGap = isCompactDesk
+    ? Math.max(24, Math.min(58, (clusterSpread * 1.45) / Math.sqrt(avgPerFolder)))
+    : Math.max(8, Math.min(34, (clusterSpread * 1.35) / Math.sqrt(avgPerFolder)));
+  const sizeMultiplier = data.total_nodes > 500 ? 1.0 : isCompactDesk ? 2.4 : 1.75;
+  const grid = new SpatialGrid(Math.max(minGap, 44));
 
   for (const node of nodes) {
     let center = clusterCenters.get(node.folder);
@@ -490,7 +781,15 @@ export function buildExploreGraph(
       clusterCenters.set(node.folder, center);
     }
 
-    const size = computeNodeSize(node.salience, node.degree, { totalNodes: nodes.length });
+    const metricSalience =
+      sizeBy === "reads"
+        ? Math.log1p(Math.max(0, node.reads)) / Math.log1p(maxReads)
+        : sizeBy === "degree"
+          ? Math.log1p(Math.max(0, node.degree)) / Math.log1p(maxDegree)
+          : node.salience;
+    const size = computeNodeSize(metricSalience, sizeBy === "salience" ? node.degree : 0, {
+      totalNodes: nodes.length,
+    });
 
     // Golden-angle jitter inside cluster; high-degree/high-salience nodes sit closer to center,
     // orphans sit near the outer rim of their folder cluster.
@@ -529,7 +828,15 @@ export function buildExploreGraph(
     grid.insert({ x, y, size });
 
     graph.addNode(node.id, {
-      label: nodeLabel(node),
+      label: node.id,
+      ...(node.title ? { title: node.title } : {}),
+      showLabel: labeledIds.has(node.id),
+      metricScore:
+        metricValue(node) * 1000 +
+        (node.orphan ? 0 : 100) +
+        node.degree * 10 +
+        node.reads +
+        node.salience,
       x,
       y,
       size,

@@ -6,6 +6,7 @@ import {
   computeEdgeSize,
   computeNodeSize,
   folderColor,
+  placeGraphLabels,
 } from "./graph-layout.js";
 import type { GraphOutput } from "./types.js";
 
@@ -295,6 +296,115 @@ describe("graph-layout", () => {
         if (!a || !b) continue;
         expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(a.size + b.size);
       }
+    }
+  });
+
+  it("uses concept id as Explore label and limits default showLabel to top-N by size metric", () => {
+    const nodes = Array.from({ length: 20 }, (_, i) => ({
+      id: `company/doc-${String(i).padStart(2, "0")}`,
+      title: `Document ${i}`,
+      type: "Concept",
+      folder: "company",
+      status: "published" as const,
+      salience: i / 20,
+      reads: 20 - i,
+      degree: i % 5,
+      orphan: false,
+    }));
+    const data: GraphOutput = {
+      nodes,
+      edges: [],
+      truncated: false,
+      total_nodes: nodes.length,
+      folders: ["company"],
+      types: ["Concept"],
+    };
+
+    const bySalience = buildExploreGraph(data, { sizeBy: "salience", maxLabels: 5 });
+    expect(bySalience.getNodeAttribute("company/doc-19", "label")).toBe("company/doc-19");
+    expect(bySalience.getNodeAttribute("company/doc-19", "title")).toBe("Document 19");
+    const salienceLabeled: string[] = [];
+    bySalience.forEachNode((id, attrs) => {
+      if (attrs.showLabel) salienceLabeled.push(id);
+    });
+    expect(salienceLabeled.sort()).toEqual([
+      "company/doc-15",
+      "company/doc-16",
+      "company/doc-17",
+      "company/doc-18",
+      "company/doc-19",
+    ]);
+
+    const byReads = buildExploreGraph(data, { sizeBy: "reads", maxLabels: 3 });
+    const readsLabeled: string[] = [];
+    byReads.forEachNode((id, attrs) => {
+      if (attrs.showLabel) readsLabeled.push(id);
+    });
+    expect(readsLabeled.sort()).toEqual(["company/doc-00", "company/doc-01", "company/doc-02"]);
+  });
+
+  it("places labels by priority without overlapping placed boxes or other node circles", () => {
+    const placed = placeGraphLabels(
+      [
+        {
+          id: "company/pricing",
+          label: "company/pricing",
+          x: 260,
+          y: 260,
+          nodeRadius: 12,
+          textWidth: 110,
+          textHeight: 14,
+          priority: 5_000_000,
+          allowOffset: true,
+          force: true,
+          emphasized: true,
+        },
+        {
+          id: "customers/acme",
+          label: "customers/acme",
+          x: 268,
+          y: 268,
+          nodeRadius: 9,
+          textWidth: 105,
+          textHeight: 14,
+          priority: 1_000_000,
+          allowOffset: true,
+        },
+        {
+          id: "customers/acme/quote-2026-12",
+          label: "customers/acme/quote-2026-12",
+          x: 266,
+          y: 266,
+          nodeRadius: 8,
+          textWidth: 190,
+          textHeight: 14,
+          priority: 100_000,
+          allowOffset: false,
+        },
+      ],
+      {
+        viewportWidth: 600,
+        viewportHeight: 600,
+        nodeObstacles: [
+          { id: "company/pricing", x: 260, y: 260, radius: 12 },
+          { id: "customers/acme", x: 268, y: 268, radius: 9 },
+        ],
+      },
+    );
+
+    // Selected node wins its preferred below slot; neighbor offsets cleanly above; low-priority colliding label is skipped
+    expect(placed.map((p) => p.id)).toEqual(["company/pricing", "customers/acme"]);
+    const [a, b] = placed;
+    expect(a).toBeDefined();
+    expect(b).toBeDefined();
+    if (a && b) {
+      const overlaps = !(
+        a.box.right <= b.box.left ||
+        b.box.right <= a.box.left ||
+        a.box.bottom <= b.box.top ||
+        b.box.bottom <= a.box.top
+      );
+      expect(overlaps).toBe(false);
     }
   });
 });

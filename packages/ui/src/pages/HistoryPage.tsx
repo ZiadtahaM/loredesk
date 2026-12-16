@@ -1,0 +1,242 @@
+import type { TargetedEvent } from "preact";
+import { useCallback, useEffect, useState } from "preact/hooks";
+import { Link } from "../components/Link.js";
+import { TopBar } from "../components/TopBar.js";
+import type { ApiClient } from "../lib/api.js";
+import { ApiError } from "../lib/api.js";
+import { formatRelativeTimeLong, formatTimestamp } from "../lib/format.js";
+import { graphHref } from "../lib/router.js";
+import type { ChangeSummary } from "../lib/types.js";
+
+export interface HistoryPageProps {
+  api: ApiClient;
+  deskName?: string;
+  onDeskChanged?: () => void;
+}
+
+const CHANGE_KINDS = ["", "write", "task", "import", "revert", "sleep"] as const;
+
+export function HistoryPage({ api, deskName = "Loredesk", onDeskChanged }: HistoryPageProps) {
+  const [changes, setChanges] = useState<ChangeSummary[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
+  const [kindFilter, setKindFilter] = useState<string>("");
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [revertingId, setRevertingId] = useState<string | null>(null);
+
+  const [showTagForm, setShowTagForm] = useState(false);
+  const [tagName, setTagName] = useState("");
+  const [tagging, setTagging] = useState(false);
+
+  const loadInitial = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.listChanges({
+        limit: 50,
+        ...(kindFilter ? { kind: kindFilter } : {}),
+      });
+      setChanges(res.changes);
+      setNextCursor(res.next_cursor);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [api, kindFilter]);
+
+  useEffect(() => {
+    void loadInitial();
+  }, [loadInitial]);
+
+  const handleLoadMore = async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const res = await api.listChanges({
+        limit: 50,
+        before: nextCursor,
+        ...(kindFilter ? { kind: kindFilter } : {}),
+      });
+      setChanges((prev) => [...prev, ...res.changes]);
+      setNextCursor(res.next_cursor);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const handleRevert = async (changeId: string) => {
+    setRevertingId(changeId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.revert(changeId, `revert ${changeId} from UI`);
+      setNotice(
+        res.change
+          ? `Reverted ${changeId} as ${res.change} (${res.reverted.length} concept(s)).`
+          : `No changes needed to revert ${changeId}.`,
+      );
+      await loadInitial();
+      onDeskChanged?.();
+    } catch (err: unknown) {
+      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+    } finally {
+      setRevertingId(null);
+    }
+  };
+
+  const handleCreateTag = async (e: TargetedEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const cleaned = tagName.trim();
+    if (!cleaned) return;
+    setTagging(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.createTag(cleaned);
+      setNotice(`Tagged desk state ${res.change} as “${res.name}”.`);
+      setTagName("");
+      setShowTagForm(false);
+    } catch (err: unknown) {
+      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+    } finally {
+      setTagging(false);
+    }
+  };
+
+  return (
+    <div class="page-body-flush">
+      <TopBar
+        breadcrumbs={[{ label: deskName, href: "/" }, { label: "History" }]}
+        actions={
+          <button type="button" class="btn" onClick={() => setShowTagForm((v) => !v)}>
+            {showTagForm ? "Cancel" : "Tag current state"}
+          </button>
+        }
+      />
+
+      <div class="page-body">
+        <div class="stack" style={{ gap: "16px", maxWidth: "960px" }}>
+          <div class="space-between">
+            <div class="project-header-line" style={{ marginBottom: 0 }}>
+              <h1 class="page-title">History</h1>
+              <span class="muted" style={{ fontSize: "13px" }}>
+                Desk change log
+              </span>
+            </div>
+
+            <div class="segmented">
+              {CHANGE_KINDS.map((k) => (
+                <button
+                  key={k || "all"}
+                  type="button"
+                  class={`segmented-item${kindFilter === k ? " active" : ""}`}
+                  onClick={() => setKindFilter(k)}
+                >
+                  {k || "All"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {error && (
+            <div class="banner banner-error" role="alert">
+              {error}
+            </div>
+          )}
+          {notice && (
+            <div class="banner banner-success" role="status">
+              {notice}
+            </div>
+          )}
+
+          {showTagForm && (
+            <form class="card stack" onSubmit={handleCreateTag}>
+              <strong>Tag current desk state</strong>
+              <div class="row" style={{ flexWrap: "nowrap" }}>
+                <input
+                  class="input mono"
+                  placeholder="e.g. before-q2"
+                  aria-label="Tag name"
+                  value={tagName}
+                  onInput={(e) => setTagName(e.currentTarget.value)}
+                  required
+                />
+                <button
+                  type="submit"
+                  class="btn btn-primary"
+                  disabled={tagging || tagName.trim() === ""}
+                >
+                  {tagging ? "Tagging..." : "Create tag"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {loading ? (
+            <div class="card muted">Loading history...</div>
+          ) : changes.length === 0 ? (
+            <div class="card muted">No changes recorded yet.</div>
+          ) : (
+            <div class="project-tree-card">
+              {changes.map((ch) => (
+                <div key={ch.id} class="tree-row" style={{ padding: "12px 16px" }}>
+                  <div class="stack" style={{ gap: "3px", minWidth: 0, flex: 1 }}>
+                    <div class="row" style={{ gap: "8px" }}>
+                      <span class="badge badge-policy mono">{ch.id}</span>
+                      <span class="badge badge-neutral">{ch.kind}</span>
+                      <strong style={{ fontSize: "13.5px" }}>
+                        {ch.message || `${ch.kind} change`}
+                      </strong>
+                      {ch.reverts && (
+                        <span class="muted mono" style={{ fontSize: "11.5px" }}>
+                          reverts {ch.reverts}
+                        </span>
+                      )}
+                    </div>
+                    <div class="row muted" style={{ fontSize: "12px", gap: "8px" }}>
+                      <span class="mono">{ch.actor ?? "system"}</span>
+                      <span>·</span>
+                      <span title={formatTimestamp(ch.at)}>{formatRelativeTimeLong(ch.at)}</span>
+                    </div>
+                  </div>
+                  <div class="row" style={{ gap: "6px", flexShrink: 0 }}>
+                    <Link href={graphHref({ asOf: ch.id })} class="btn btn-sm">
+                      Graph as of
+                    </Link>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={revertingId !== null}
+                      onClick={() => void handleRevert(ch.id)}
+                    >
+                      {revertingId === ch.id ? "Reverting..." : "Revert"}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {nextCursor && (
+            <div>
+              <button
+                type="button"
+                class="btn"
+                disabled={loadingMore}
+                onClick={() => void handleLoadMore()}
+              >
+                {loadingMore ? "Loading..." : "Load older changes"}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
