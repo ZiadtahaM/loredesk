@@ -41,7 +41,7 @@ export function TokenLoginScreen({
       <div class="auth-card card">
         <div class="auth-card-header">
           <div class="auth-brand">
-            <LoredeskLogo size={32} />
+            <LoredeskLogo size={32} variant={isDark ? "indigo" : "ink"} />
             <div class="auth-brand-text">
               <span class="auth-desk-name">{deskName}</span>
               <span class="auth-desk-sub">

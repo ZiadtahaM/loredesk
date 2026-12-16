@@ -764,7 +764,7 @@ export function App() {
     return (
       <div class="auth-gate">
         <div class="auth-loading" role="status" aria-live="polite">
-          <LoredeskLogo size={28} />
+          <LoredeskLogo size={28} variant={isDark ? "indigo" : "ink"} />
           <span class="muted">Connecting to Loredesk…</span>
         </div>
       </div>
@@ -776,7 +776,7 @@ export function App() {
       <div class="auth-gate">
         <div class="auth-card card stack" style={{ gap: "14px" }}>
           <div class="auth-brand">
-            <LoredeskLogo size={32} />
+            <LoredeskLogo size={32} variant={isDark ? "indigo" : "ink"} />
             <div class="auth-brand-text">
               <span class="auth-desk-name">Loredesk</span>
               <span class="auth-desk-sub">Connection error</span>
