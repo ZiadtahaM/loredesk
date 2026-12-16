@@ -1,0 +1,72 @@
+# Loredesk examples
+
+Ready-to-use client configurations and a minimal polling agent runtime for Loredesk.
+
+## Connection modes
+
+Loredesk supports two ways to connect MCP clients:
+
+- **Local stdio** (single machine): the client spawns `npx -y loredesk mcp --as <actor>`. If a local Loredesk server is already running for the same database, the stdio process proxies to it automatically; otherwise it opens the database itself. No token is required on loopback.
+- **Network / token** (shared or remote desk): the client connects over Streamable HTTP to `<base-url>/mcp` with `Authorization: Bearer <token>` (stored in `LOREDESK_TOKEN`).
+
+You do not need to edit these files by hand — Loredesk can print ready-to-paste snippets (and issue a token in network mode):
+
+```bash
+npx loredesk connect agent:assistant
+npx loredesk connect agent:assistant --url https://desk.example.com
+```
+
+## Claude Code
+
+- Local stdio: copy [`claude-code/.mcp.json`](claude-code/.mcp.json) to `.mcp.json` in your project root.
+- Network token mode: copy [`claude-code/.mcp.remote.json`](claude-code/.mcp.remote.json) to `.mcp.json`, replace the URL with your desk URL, and export `LOREDESK_TOKEN`.
+
+## Codex
+
+- Local stdio: copy [`codex/config.toml`](codex/config.toml) into `~/.codex/config.toml`.
+- Network token mode: copy [`codex/config.remote.toml`](codex/config.remote.toml) into `~/.codex/config.toml`, replace the URL with your desk URL, and export `LOREDESK_TOKEN`.
+
+## Polling runtime
+
+[`polling-runtime/runtime.ts`](polling-runtime/runtime.ts) is an about 60-line zero-dependency TypeScript agent loop that speaks newline-delimited JSON-RPC 2.0 to `loredesk mcp` over stdio. It demonstrates the agent–human handoff loop:
+
+1. Calls `orient` and remembers `inbox_cursor`.
+2. Claims the next ready task via `task_claim` (or creates `"Prepare ACME quote"` and claims it if the queue is empty).
+3. Creates a blocking question task for a human (`blocks: <task id>`), which moves the agent's own task to `blocked`.
+4. Polls `inbox` until a `task.unblocked` event arrives for its task.
+5. Reads the human's answer via `task_list { blocks }`, reclaims its task, and marks it `done` with the answer.
+
+Requires Node.js >= 22.16 and has no extra dependencies. Node 22.16 does not run `.ts` files directly, so start it with `--experimental-strip-types` (the flag is accepted, and unnecessary, on newer Node versions where type stripping is on by default).
+
+### Running it
+
+Start a local desk in one terminal so you can answer the task in the web UI (`http://localhost:4747`):
+
+```bash
+npx loredesk
+```
+
+Run the polling runtime in another terminal:
+
+```bash
+node --experimental-strip-types examples/polling-runtime/runtime.ts
+```
+
+When running from a local repository checkout after building the CLI, point `LOREDESK_CLI` at the built entry point:
+
+```bash
+LOREDESK_CLI=./packages/cli/dist/bin.js node --experimental-strip-types examples/polling-runtime/runtime.ts
+```
+
+Once the agent prints that it asked `human:patryk`, open `http://localhost:4747` (or use MCP/REST as `human:patryk`), complete that task with your answer as the result, and watch the runtime pick up the answer and finish its own task.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LOREDESK_AS` | `agent:poller` | Agent actor id |
+| `LOREDESK_HUMAN` | `human:patryk` | Human actor id to ask |
+| `LOREDESK_DB` | `./lore.db` | SQLite database path passed through to `loredesk mcp` |
+| `LOREDESK_CLI` | *(unset -> `npx -y loredesk`)* | Path to a local CLI binary (e.g. `packages/cli/dist/bin.js`) |
+| `LOREDESK_POLL_MS` | `2000` | Inbox polling interval in milliseconds |
+| `LOREDESK_TIMEOUT_MS` | `0` *(no limit)* | Stop polling and exit with code `2` after this many milliseconds |

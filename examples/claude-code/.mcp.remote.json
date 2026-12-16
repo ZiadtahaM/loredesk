@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "loredesk": {
+      "type": "http",
+      "url": "https://desk.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${LOREDESK_TOKEN}"
+      }
+    }
+  }
+}
