@@ -113,11 +113,11 @@ function computeFittedCameraState(
 
   if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return fallback;
 
-  // Leave breathing room for labels below bottom nodes, search overlay at top, and zoom toolbar
-  const padLeft = monoLabels ? 46 : 28;
-  const padRight = monoLabels ? 46 : 28;
-  const padTop = monoLabels ? 62 : 24;
-  const padBottom = monoLabels ? 50 : 28;
+  // Leave breathing room for labels around outer clusters, search overlay at top, and zoom toolbar
+  const padLeft = monoLabels ? 72 : 28;
+  const padRight = monoLabels ? 72 : 28;
+  const padTop = monoLabels ? 66 : 24;
+  const padBottom = monoLabels ? 56 : 28;
 
   const availW = Math.max(120, width - padLeft - padRight);
   const availH = Math.max(120, height - padTop - padBottom);
@@ -318,17 +318,10 @@ export function SigmaGraph({
       const pt = instance.graphToViewport({ x: attrs.x, y: attrs.y });
       if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
 
-      const renderedRadius = Math.max(4, instance.scaleSize(attrs.size)) + (isSelected ? 4 : 0);
-      if (
-        isHovered ||
-        isSelected ||
-        isHoverNeighbor ||
-        isSelectedNeighbor ||
-        isSearchMatch ||
-        !hasHighlight
-      ) {
-        nodeObstacles.push({ id: nodeId, x: pt.x, y: pt.y, radius: renderedRadius });
-      }
+      const baseRadius = Math.max(4, instance.scaleSize(attrs.size));
+      const renderedRadius = baseRadius + (isSelected ? 6 : isHovered ? 5 : 0);
+      // Every visible node circle (including its selection/hover ring) is an obstacle for all labels
+      nodeObstacles.push({ id: nodeId, x: pt.x, y: pt.y, radius: renderedRadius });
 
       const include =
         isHovered ||
@@ -342,40 +335,33 @@ export function SigmaGraph({
 
       const metric = attrs.metricScore ?? attrs.size * 100 + attrs.degree * 10 + attrs.salience;
       let priority = metric;
-      let allowOffset = false;
+      const allowOffset = true;
       let force = false;
       let emphasized = false;
-      let opacity = 1;
+      let muted = false;
 
       if (isHovered) {
         priority = 10_000_000;
-        allowOffset = true;
         force = true;
         emphasized = true;
       } else if (isSelected) {
         priority = 5_000_000;
-        allowOffset = true;
-        force = true;
         emphasized = true;
       } else if (isHoverNeighbor) {
         priority = 2_000_000 + metric;
-        allowOffset = true;
       } else if (isSelectedNeighbor) {
         priority = 1_000_000 + selectedEdgeWeight * 10_000 + metric;
-        allowOffset = true;
       } else if (isSearchMatch) {
         priority = 500_000 + metric;
-        allowOffset = true;
       } else if (attrs.showLabel) {
         priority = 100_000 + metric;
-        allowOffset = true;
         if (dimUnmatchedRef.current && hasHighlight) {
-          opacity = 0.45;
+          muted = true;
         }
       } else {
         priority = metric;
         if (dimUnmatchedRef.current && hasHighlight) {
-          opacity = 0.35;
+          muted = true;
         }
       }
 
@@ -394,7 +380,8 @@ export function SigmaGraph({
         allowOffset,
         force,
         emphasized,
-        opacity,
+        muted,
+        opacity: 1,
       });
     });
 
@@ -403,17 +390,19 @@ export function SigmaGraph({
       viewportHeight: height,
       edgePadding: { left: 10, right: 10, top: 54, bottom: 20 },
       gapX: 8,
-      gapY: 5,
+      gapY: 6,
       padX: 5,
       padY: 2,
       nodeObstacles,
     });
 
     // Draw lower-priority labels first so emphasized/hovered labels always sit cleanly on top
-    const haloFill = dark ? "rgba(17, 17, 16, 0.84)" : "rgba(255, 255, 255, 0.86)";
-    const haloStroke = dark ? "rgba(17, 17, 16, 0.94)" : "rgba(255, 255, 255, 0.94)";
+    const haloFill = dark ? "rgba(17, 17, 16, 0.88)" : "rgba(255, 255, 255, 0.90)";
+    const haloStroke = dark ? "rgba(17, 17, 16, 0.96)" : "rgba(255, 255, 255, 0.96)";
     const hoverBorder = dark ? "#3a3a36" : "#d5d4ce";
     const textInk = dark ? "#ededea" : "#1b1a17";
+    // Non-neighbor labels stay clearly readable (~75% contrast of normal text) instead of fading out
+    const mutedTextInk = dark ? "#b8b8b2" : "#4b4a45";
 
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -447,7 +436,7 @@ export function SigmaGraph({
       ctx.strokeStyle = haloStroke;
       ctx.strokeText(item.label, item.textX, item.textY);
 
-      ctx.fillStyle = textInk;
+      ctx.fillStyle = item.muted ? mutedTextInk : textInk;
       ctx.fillText(item.label, item.textX, item.textY);
       ctx.restore();
     }
@@ -528,25 +517,34 @@ export function SigmaGraph({
                 !state.isHighlighted &&
                 !state.isHovered
                   ? graphState.isDark
-                    ? 0.28
-                    : 0.22
+                    ? 0.82
+                    : 0.8
                   : 1,
             },
             edges: {
               ...DEFAULT_STYLES.edges,
+              size: (attrs, state) =>
+                state.isHighlighted ? Math.max(1.75, attrs.size * 1.6) : attrs.size,
               color: (attrs, state, graphState) => {
                 if (state.isHighlighted) return graphState.isDark ? "#818cf8" : "#4f46e5";
-                if (graphState.isDark) return attrs.weight >= 0.75 ? "#4a4a46" : "#2f2f2c";
+                if (graphState.isDark) {
+                  return attrs.crossFolder
+                    ? "#282826"
+                    : attrs.weight >= 0.75
+                      ? "#4a4a46"
+                      : "#3a3a36";
+                }
+                if (attrs.crossFolder) return "#e2e5eb";
                 return attrs.color;
               },
-              opacity: (_attrs, state, graphState) =>
+              opacity: (attrs, state, graphState) =>
                 graphState.dimUnmatched &&
                 graphState.hasHighlighted &&
                 !state.isHighlighted &&
                 !state.isHovered
-                  ? graphState.isDark
-                    ? 0.2
-                    : 0.16
+                  ? attrs.crossFolder
+                    ? 0.55
+                    : 0.72
                   : 1,
             },
           },

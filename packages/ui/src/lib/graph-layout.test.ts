@@ -399,12 +399,209 @@ describe("graph-layout", () => {
     expect(b).toBeDefined();
     if (a && b) {
       const overlaps = !(
-        a.box.right <= b.box.left ||
-        b.box.right <= a.box.left ||
-        a.box.bottom <= b.box.top ||
-        b.box.bottom <= a.box.top
+        a.box.right + 4 <= b.box.left ||
+        b.box.right + 4 <= a.box.left ||
+        a.box.bottom + 4 <= b.box.top ||
+        b.box.bottom + 4 <= a.box.top
       );
       expect(overlaps).toBe(false);
     }
+  });
+
+  it("avoids all node circles (including ring radius) and hides a label when all 4 directions collide", () => {
+    // Node at (300, 300) surrounded on below/above/right/left by close obstacle nodes
+    const placedBlocked = placeGraphLabels(
+      [
+        {
+          id: "company/pricing",
+          label: "company/pricing",
+          x: 300,
+          y: 300,
+          nodeRadius: 16,
+          textWidth: 100,
+          textHeight: 14,
+          priority: 5_000_000,
+          allowOffset: true,
+        },
+      ],
+      {
+        viewportWidth: 600,
+        viewportHeight: 600,
+        nodeObstacles: [
+          { id: "company/pricing", x: 300, y: 300, radius: 16 },
+          { id: "below", x: 300, y: 332, radius: 10 },
+          { id: "above", x: 300, y: 268, radius: 10 },
+          { id: "right", x: 365, y: 300, radius: 10 },
+          { id: "left", x: 235, y: 300, radius: 10 },
+        ],
+      },
+    );
+    expect(placedBlocked).toEqual([]);
+
+    // When only below is blocked by another node circle, label moves cleanly above without touching it
+    const placedAbove = placeGraphLabels(
+      [
+        {
+          id: "company/pricing",
+          label: "company/pricing",
+          x: 300,
+          y: 300,
+          nodeRadius: 16,
+          textWidth: 100,
+          textHeight: 14,
+          priority: 5_000_000,
+          allowOffset: true,
+          muted: true,
+        },
+      ],
+      {
+        viewportWidth: 600,
+        viewportHeight: 600,
+        nodeObstacles: [
+          { id: "company/pricing", x: 300, y: 300, radius: 16 },
+          { id: "company/pricing-policy", x: 300, y: 332, radius: 10 },
+        ],
+      },
+    );
+    expect(placedAbove).toHaveLength(1);
+    expect(placedAbove[0]?.textY).toBeLessThan(300);
+    expect(placedAbove[0]?.muted).toBe(true);
+  });
+
+  it("clusters folders deterministically around hubs and styles cross-folder edges thinner", () => {
+    const data: GraphOutput = {
+      nodes: [
+        {
+          id: "company/pricing",
+          title: "Pricing",
+          type: "Policy",
+          folder: "company",
+          status: "published",
+          salience: 0.5,
+          reads: 0,
+          degree: 8,
+          orphan: false,
+        },
+        {
+          id: "company/policy",
+          title: "Policy",
+          type: "Policy",
+          folder: "company",
+          status: "published",
+          salience: 0.5,
+          reads: 0,
+          degree: 3,
+          orphan: false,
+        },
+        {
+          id: "offer/services",
+          title: "Services",
+          type: "Offer",
+          folder: "offer",
+          status: "published",
+          salience: 0.5,
+          reads: 0,
+          degree: 6,
+          orphan: false,
+        },
+        {
+          id: "offer/prices",
+          title: "Prices",
+          type: "Offer",
+          folder: "offer",
+          status: "published",
+          salience: 0.5,
+          reads: 0,
+          degree: 2,
+          orphan: false,
+        },
+        {
+          id: "clients/acme",
+          title: "ACME",
+          type: "Client",
+          folder: "clients",
+          status: "published",
+          salience: 0.5,
+          reads: 0,
+          degree: 4,
+          orphan: false,
+        },
+        {
+          id: "processes/quoting",
+          title: "Quoting",
+          type: "Process",
+          folder: "processes",
+          status: "published",
+          salience: 0.5,
+          reads: 0,
+          degree: 3,
+          orphan: false,
+        },
+        {
+          id: "decisions/001",
+          title: "Decision 1",
+          type: "Decision",
+          folder: "decisions",
+          status: "published",
+          salience: 0.5,
+          reads: 0,
+          degree: 2,
+          orphan: false,
+        },
+      ],
+      edges: [
+        { source: "company/pricing", target: "company/policy", weight: 0.5 },
+        { source: "offer/services", target: "offer/prices", weight: 0.5 },
+        { source: "company/pricing", target: "offer/prices", weight: 0.5 },
+        { source: "company/pricing", target: "clients/acme", weight: 0.5 },
+      ],
+      truncated: false,
+      total_nodes: 7,
+      folders: ["clients", "company", "decisions", "offer", "processes"],
+      types: ["Client", "Decision", "Offer", "Policy", "Process"],
+    };
+
+    const g1 = buildExploreGraph(data);
+    const g2 = buildExploreGraph(data);
+
+    // Deterministic coordinates
+    g1.forEachNode((id, a1) => {
+      const a2 = g2.getNodeAttributes(id);
+      expect(a1.x).toBe(a2.x);
+      expect(a1.y).toBe(a2.y);
+    });
+
+    // Exactly one hub label per folder by default
+    const shown: string[] = [];
+    g1.forEachNode((id, attrs) => {
+      if (attrs.showLabel) shown.push(id);
+    });
+    expect(shown.sort()).toEqual([
+      "clients/acme",
+      "company/pricing",
+      "decisions/001",
+      "offer/services",
+      "processes/quoting",
+    ]);
+
+    // Intra-folder siblings stay closer to their folder hub than to other folder hubs
+    const dist = (a: string, b: string) =>
+      Math.hypot(
+        g1.getNodeAttribute(a, "x") - g1.getNodeAttribute(b, "x"),
+        g1.getNodeAttribute(a, "y") - g1.getNodeAttribute(b, "y"),
+      );
+    expect(dist("offer/prices", "offer/services")).toBeLessThan(
+      dist("offer/prices", "company/pricing"),
+    );
+    expect(dist("company/policy", "company/pricing")).toBeLessThan(
+      dist("company/policy", "offer/services"),
+    );
+
+    // Cross-folder edges are marked crossFolder and rendered thinner than intra-folder edges of equal weight
+    expect(g1.getEdgeAttribute("company/pricing", "offer/prices", "crossFolder")).toBe(true);
+    expect(g1.getEdgeAttribute("company/pricing", "company/policy", "crossFolder")).toBe(false);
+    expect(g1.getEdgeAttribute("company/pricing", "offer/prices", "size")).toBeLessThan(
+      g1.getEdgeAttribute("company/pricing", "company/policy", "size"),
+    );
   });
 });

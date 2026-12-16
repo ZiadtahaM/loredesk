@@ -1513,13 +1513,53 @@ textarea {
   padding: 4px 7px;
 }
 
+[data-theme="dark"] .decision-card .textarea {
+  background: var(--surface-subtle);
+}
+
 .decision-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   color: var(--ink-muted);
-  font-family: var(--font-mono);
   white-space: nowrap;
   flex-shrink: 0;
   margin-left: auto;
+  padding-right: 2px;
+}
+
+.decision-hint-text {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.decision-hint-sep {
+  opacity: 0.7;
+}
+
+.kbd-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.kbd-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-alt);
+  color: var(--ink-secondary);
+  box-shadow: 0 1px 0 var(--border);
 }
 
 /* Activity list */
@@ -1940,7 +1980,7 @@ textarea {
 }
 
 [data-theme="dark"] .explore-stats-text {
-  background: rgba(26, 26, 25, 0.85);
+  background: rgba(17, 17, 16, 0.86);
 }
 
 .explore-truncation {
@@ -2537,11 +2577,15 @@ textarea {
   line-height: 1.5;
 }
 
-.diff-compact .diff-patch {
-  padding: 4px 0;
+.diff-compact-body {
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  max-width: 100%;
+  box-sizing: border-box;
+  font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.48;
-  overflow-x: hidden;
 }
 
 .diff-compact .diff-fm-table {
@@ -2560,17 +2604,43 @@ textarea {
 }
 
 .diff-compact .diff-line {
-  padding: 2px 10px;
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-  word-break: normal;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 6px;
+  align-items: baseline;
+  padding: 4px 10px 4px 8px;
+  white-space: normal;
   min-width: 0;
   max-width: 100%;
 }
 
-.diff-sign {
-  font-weight: 600;
+.diff-compact .diff-line.diff-ellipsis {
+  display: block;
+  padding: 2px 10px;
+}
+
+.diff-gutter {
+  font-weight: 700;
+  text-align: center;
   user-select: none;
+}
+
+.diff-text {
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.diff-text strong {
+  font-weight: 700;
+}
+
+.diff-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.95em;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: rgba(128, 128, 128, 0.14);
 }
 
 .diff-more-btn {

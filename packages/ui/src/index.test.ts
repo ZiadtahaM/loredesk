@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildCompactDiffLines } from "./components/DiffView.js";
+import { buildCompactDiffLines, stripCompactMarkdownPrefix } from "./components/DiffView.js";
 import {
   conceptHref,
   packageName,
@@ -256,6 +256,16 @@ describe("@loredesk/ui", () => {
       { kind: "context", text: " trailing keep" },
       { kind: "ellipsis", text: "⋯" },
     ]);
+  });
+
+  it("strips leading Markdown list markers and heading hashes in compact diff lines", () => {
+    expect(stripCompactMarkdownPrefix("- Agents may give up to **8%**")).toBe(
+      "Agents may give up to **8%**",
+    );
+    expect(stripCompactMarkdownPrefix("* Bullet item")).toBe("Bullet item");
+    expect(stripCompactMarkdownPrefix("1. Ordered item")).toBe("Ordered item");
+    expect(stripCompactMarkdownPrefix("## Discounts")).toBe("Discounts");
+    expect(stripCompactMarkdownPrefix("  - Indented bullet")).toBe("Indented bullet");
   });
 
   it("classifies open human-assigned project tasks as blocked on humans while keeping agent tasks ready", () => {

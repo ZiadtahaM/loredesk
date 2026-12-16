@@ -390,7 +390,7 @@ export function ProjectDetailPage({ api, projectId, onTasksChanged }: ProjectDet
                 Graph
               </Link>
             </div>
-            <Link href={conceptHref(project.id)} class="btn btn-sm">
+            <Link href={conceptHref(project.id)} class="btn">
               Concept
             </Link>
             <button type="button" class="btn btn-primary" onClick={() => setShowNewTask((v) => !v)}>

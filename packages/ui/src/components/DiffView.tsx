@@ -1,3 +1,6 @@
+import type { PhrasingContent, Root, RootContent } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import type { ComponentChildren } from "preact";
 import type { DiffOutput } from "../lib/types.js";
 
 export interface DiffViewProps {
@@ -14,6 +17,80 @@ export interface CompactDiffRow {
 }
 
 const DIFF_HEADER_PREFIXES = ["Index:", "===", "+++", "---", "\\ No newline"];
+
+/**
+ * Strips leading Markdown block markers (heading hashes, list bullets/numbers, blockquote markers)
+ * from a single diff line for clean compact display.
+ */
+export function stripCompactMarkdownPrefix(line: string): string {
+  let text = line.trimStart();
+  text = text.replace(/^#{1,6}\s+/, "");
+  text = text.replace(/^>\s*/, "");
+  text = text.replace(/^(?:[-*+]|\d+[.)])\s+/, "");
+  return text;
+}
+
+function renderCompactPhrasing(nodes: readonly PhrasingContent[]): ComponentChildren[] {
+  return nodes.map((node, idx) => {
+    const key = `${node.type}-${idx}`;
+    switch (node.type) {
+      case "text":
+        return node.value;
+      case "strong":
+        return <strong key={key}>{renderCompactPhrasing(node.children)}</strong>;
+      case "emphasis":
+        return <em key={key}>{renderCompactPhrasing(node.children)}</em>;
+      case "inlineCode":
+        return (
+          <code key={key} class="diff-inline-code">
+            {node.value}
+          </code>
+        );
+      case "link":
+        return <span key={key}>{renderCompactPhrasing(node.children)}</span>;
+      case "image":
+        return node.alt ?? "";
+      case "break":
+        return " ";
+      case "html":
+        return node.value;
+      default:
+        return null;
+    }
+  });
+}
+
+function renderCompactBlocks(nodes: readonly RootContent[]): ComponentChildren[] {
+  const out: ComponentChildren[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (!node) continue;
+    if (node.type === "paragraph" || node.type === "heading") {
+      out.push(...renderCompactPhrasing(node.children));
+    } else if (node.type === "blockquote") {
+      out.push(...renderCompactBlocks(node.children));
+    } else if (node.type === "list") {
+      for (const item of node.children) {
+        out.push(...renderCompactBlocks(item.children as RootContent[]));
+      }
+    } else if (node.type === "code" || node.type === "html") {
+      out.push(node.value);
+    }
+  }
+  return out;
+}
+
+/**
+ * Renders a single compact diff line with leading Markdown list/heading markers stripped
+ * and inline Markdown emphasis (**bold**, *italic*, `code`, [text](link) -> text) formatted.
+ */
+export function renderCompactDiffContent(rawLine: string): ComponentChildren {
+  const cleaned = stripCompactMarkdownPrefix(rawLine);
+  if (cleaned === "") return " ";
+  const tree: Root = fromMarkdown(cleaned);
+  const rendered = renderCompactBlocks(tree.children);
+  return rendered.length > 0 ? rendered : cleaned;
+}
 
 /**
  * Extracts changed lines plus `contextLines` (default 1) of surrounding context
@@ -175,7 +252,7 @@ export function DiffView({ diff, compact = false, maxLines, onShowFullDiff }: Di
       {compact ? (
         compactRows.length > 0 ? (
           <>
-            <pre class="diff-patch">
+            <div class="diff-compact-body">
               {compactRows.map((row, idx) => {
                 if (row.kind === "ellipsis") {
                   return (
@@ -190,20 +267,22 @@ export function DiffView({ diff, compact = false, maxLines, onShowFullDiff }: Di
 
                 const hasSign = row.kind === "add" || row.kind === "del";
                 const sign = hasSign ? row.text.slice(0, 1) : "";
-                const content = hasSign
-                  ? row.text.slice(1).trimStart()
+                const rawContent = hasSign
+                  ? row.text.slice(1)
                   : row.text.startsWith(" ")
                     ? row.text.slice(1)
                     : row.text;
 
                 return (
                   <div key={idx} class={cls}>
-                    {hasSign && <span class="diff-sign">{sign} </span>}
-                    {content || " "}
+                    <span class="diff-gutter" aria-hidden="true">
+                      {sign}
+                    </span>
+                    <span class="diff-text">{renderCompactDiffContent(rawContent)}</span>
                   </div>
                 );
               })}
-            </pre>
+            </div>
             {hiddenCount > 0 &&
               (onShowFullDiff ? (
                 <button type="button" class="diff-more-btn" onClick={onShowFullDiff}>

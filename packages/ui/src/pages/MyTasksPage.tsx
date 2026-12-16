@@ -905,8 +905,20 @@ export function MyTasksPage({
                       )}
                     </div>
                     <span class="decision-hint">
-                      {selectedTask.blocks ? `Unblocks ${shortTaskId(selectedTask.blocks)} · ` : ""}
-                      ⌘↵
+                      {selectedTask.blocks && (
+                        <>
+                          <span class="decision-hint-text">
+                            Unblocks {shortTaskId(selectedTask.blocks)}
+                          </span>
+                          <span class="decision-hint-sep" aria-hidden="true">
+                            ·
+                          </span>
+                        </>
+                      )}
+                      <span class="kbd-group" title="Shortcut: ⌘ + Enter">
+                        <kbd class="kbd-chip">⌘</kbd>
+                        <kbd class="kbd-chip">Enter</kbd>
+                      </span>
                     </span>
                   </div>
 
