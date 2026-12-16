@@ -97,6 +97,9 @@ export async function startNodeServer(
     }
     await new Promise<void>((resolveClose) => {
       server.close(() => resolveClose());
+      if ("closeAllConnections" in server && typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
     });
     if (ownsDesk) {
       await desk.close();
