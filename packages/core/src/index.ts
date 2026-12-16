@@ -1,5 +1,31 @@
 export { type Clock, createFakeClock, type FakeClock, systemClock } from "./clock.js";
 export { ERROR_CODES, type ErrorCode, isLoredeskError, LoredeskError } from "./errors.js";
+export {
+  CONCEPT_STATUSES,
+  type ConceptDocument,
+  type ConceptStatus,
+  isConceptStatus,
+  MAPPED_KEYS,
+  type ParseResult,
+  parseConceptFile,
+  serializeConceptFile,
+} from "./frontmatter.js";
+export {
+  type ActorKind,
+  type ActorRef,
+  cryptoRandomBytes,
+  formatChangeId,
+  generateTaskId,
+  isValidConceptId,
+  MAX_CONCEPT_ID_LENGTH,
+  parseActorId,
+  parseChangeId,
+  projectId,
+  type RandomBytes,
+  RESERVED_SEGMENTS,
+  validateConceptId,
+  validateSlug,
+} from "./ids.js";
 export { loadBundledMigrations, type Migration, migrate } from "./storage/migrate.js";
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";

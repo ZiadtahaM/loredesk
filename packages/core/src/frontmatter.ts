@@ -1,0 +1,140 @@
+import { parse, stringify } from "yaml";
+
+export type ConceptStatus = "draft" | "published" | "archived";
+export const CONCEPT_STATUSES: readonly ConceptStatus[] = ["draft", "published", "archived"];
+
+/**
+ * An OKF concept file split into the parts Loredesk stores: OKF fields that map to
+ * columns, Loredesk namespaces, and everything else in `extra`, preserved as is.
+ */
+export interface ConceptDocument {
+  /** Only OKF-required field. Undefined when the file has no usable `type`. */
+  type?: string;
+  title?: string;
+  description?: string;
+  resource?: string;
+  timestamp?: string;
+  tags: string[];
+  /** Unknown frontmatter keys, in file order. */
+  extra: Record<string, unknown>;
+  /** `loredesk:` namespace (author, status, version, …). */
+  loredesk?: Record<string, unknown>;
+  /** `task:` namespace. */
+  task?: Record<string, unknown>;
+  /** `project:` namespace. */
+  project?: Record<string, unknown>;
+  body: string;
+}
+
+export interface ParseResult {
+  document: ConceptDocument;
+  /** True when the file had a frontmatter block that was used. */
+  hasFrontmatter: boolean;
+  warnings: string[];
+}
+
+const STRING_FIELDS = ["title", "description", "resource", "timestamp"] as const;
+const NAMESPACES = ["loredesk", "task", "project"] as const;
+/** Keys that never land in `extra` when they have the expected shape. */
+export const MAPPED_KEYS: readonly string[] = ["type", ...STRING_FIELDS, "tags", ...NAMESPACES];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function splitFrontmatter(text: string): { yaml: string; body: string } | undefined {
+  const source = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const lines = source.split("\n");
+  if (lines[0]?.replace(/\r$/, "").trimEnd() !== "---") return undefined;
+  for (let i = 1; i < lines.length; i++) {
+    const line = (lines[i] ?? "").replace(/\r$/, "").trimEnd();
+    if (line === "---" || line === "...") {
+      let body = lines.slice(i + 1).join("\n");
+      // One blank line after the fence is formatting, not content.
+      if (body.startsWith("\r\n")) body = body.slice(2);
+      else if (body.startsWith("\n")) body = body.slice(1);
+      const yaml = lines
+        .slice(1, i)
+        .map((l) => l.replace(/\r$/, ""))
+        .join("\n");
+      return { yaml, body };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Parses Markdown with optional YAML frontmatter. Never throws: OKF says a bad file
+ * must not fail an import, so problems become warnings and the text becomes the body.
+ */
+export function parseConceptFile(text: string): ParseResult {
+  const warnings: string[] = [];
+  const empty: ConceptDocument = { tags: [], extra: {}, body: text };
+  const split = splitFrontmatter(text);
+  if (!split) return { document: empty, hasFrontmatter: false, warnings };
+
+  let data: unknown;
+  try {
+    data = parse(split.yaml);
+  } catch (error) {
+    warnings.push(`Invalid YAML frontmatter, kept as body: ${(error as Error).message}`);
+    return { document: empty, hasFrontmatter: false, warnings };
+  }
+  if (data === null || data === undefined) data = {};
+  if (!isPlainObject(data)) {
+    warnings.push("Frontmatter is not a mapping, kept as body");
+    return { document: empty, hasFrontmatter: false, warnings };
+  }
+
+  const document: ConceptDocument = { tags: [], extra: {}, body: split.body };
+  for (const [key, value] of Object.entries(data)) {
+    if (key === "type") {
+      if (typeof value === "string" && value.trim() !== "") document.type = value;
+      else if (typeof value === "number" || typeof value === "boolean") {
+        // ASSUMPTION: a scalar non-string type is still meant as a type name.
+        document.type = String(value);
+        warnings.push(`'type' is not a string, read as "${document.type}"`);
+      } else {
+        document.extra[key] = value;
+        warnings.push("'type' is missing or not a string");
+      }
+    } else if ((STRING_FIELDS as readonly string[]).includes(key) && typeof value === "string") {
+      document[key as (typeof STRING_FIELDS)[number]] = value;
+    } else if (
+      key === "tags" &&
+      Array.isArray(value) &&
+      value.every((tag) => typeof tag === "string")
+    ) {
+      document.tags = value;
+    } else if ((NAMESPACES as readonly string[]).includes(key) && isPlainObject(value)) {
+      document[key as (typeof NAMESPACES)[number]] = value;
+    } else {
+      // Wrong-shaped known fields stay in extra so export writes them back unchanged.
+      document.extra[key] = value;
+    }
+  }
+  return { document, hasFrontmatter: true, warnings };
+}
+
+/** Serialises a concept back to Markdown with YAML frontmatter. */
+export function serializeConceptFile(document: ConceptDocument & { type: string }): string {
+  const data: Record<string, unknown> = { type: document.type };
+  for (const key of STRING_FIELDS) {
+    const value = document[key];
+    if (value !== undefined) data[key] = value;
+  }
+  if (document.tags.length > 0) data.tags = document.tags;
+  for (const [key, value] of Object.entries(document.extra)) {
+    if (!Object.hasOwn(data, key) && value !== undefined) data[key] = value;
+  }
+  for (const key of NAMESPACES) {
+    const value = document[key];
+    if (value !== undefined && !Object.hasOwn(data, key)) data[key] = value;
+  }
+  const yaml = stringify(data, { lineWidth: 0 });
+  return document.body === "" ? `---\n${yaml}---\n` : `---\n${yaml}---\n\n${document.body}`;
+}
+
+export function isConceptStatus(value: unknown): value is ConceptStatus {
+  return typeof value === "string" && (CONCEPT_STATUSES as readonly string[]).includes(value);
+}
