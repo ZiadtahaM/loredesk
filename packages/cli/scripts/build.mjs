@@ -53,6 +53,11 @@ await cp(migrationsSrc, migrationsDst, { recursive: true });
 await cp(uiDistSrc, uiDistDst, { recursive: true });
 await cp(templatesSrc, templatesDst, { recursive: true });
 
+execFileSync(process.execPath, [join(cliDir, "scripts/copy-readme.mjs")], {
+  cwd: cliDir,
+  stdio: "inherit",
+});
+
 console.log(
   `Built ${join(distDir, "bin.js")} + cli.js, copied SQL migrations, built Web UI, and templates.`,
 );

@@ -1,0 +1,28 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const cliDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const srcPath = resolve(cliDir, "../../README.md");
+const dstPath = join(cliDir, "README.md");
+
+const replacements = [
+  [
+    'src="docs/logo.png"',
+    'src="https://raw.githubusercontent.com/loredesk/loredesk/main/docs/logo.png"',
+  ],
+  ["](docs/demo.gif)", "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/demo.gif)"],
+  ["](docs/spec.md)", "](https://github.com/loredesk/loredesk/blob/main/docs/spec.md)"],
+];
+
+let content = await readFile(srcPath, "utf8");
+
+for (const [from, to] of replacements) {
+  if (!content.includes(from)) {
+    console.warn(`Warning: expected pattern not found in ${srcPath}: ${from}`);
+    continue;
+  }
+  content = content.replaceAll(from, to);
+}
+
+await writeFile(dstPath, content, "utf8");

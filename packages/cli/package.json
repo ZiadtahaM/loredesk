@@ -13,11 +13,9 @@
   "bin": {
     "loredesk": "./dist/bin.js"
   },
-  "exports": {
-    ".": "./src/index.ts"
-  },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepack": "node scripts/copy-readme.mjs",
     "typecheck": "tsc -p tsconfig.json"
   },
   "devDependencies": {
