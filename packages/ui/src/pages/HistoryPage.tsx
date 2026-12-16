@@ -2,6 +2,7 @@ import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
+import { TurningPages } from "../components/TurningPages.js";
 import type { ApiClient } from "../lib/api.js";
 import { ApiError } from "../lib/api.js";
 import { formatRelativeTimeLong, formatTimestamp } from "../lib/format.js";
@@ -179,7 +180,10 @@ export function HistoryPage({ api, deskName = "Loredesk", onDeskChanged }: Histo
           )}
 
           {loading ? (
-            <div class="card muted">Loading history...</div>
+            <div class="card muted ld-loading-state">
+              <TurningPages mode="loop" size={26} />
+              <span>Loading history...</span>
+            </div>
           ) : changes.length === 0 ? (
             <div class="card muted">No changes recorded yet.</div>
           ) : (

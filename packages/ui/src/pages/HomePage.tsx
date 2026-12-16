@@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { IconSearch } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
+import { TurningPages } from "../components/TurningPages.js";
 import type { ApiClient } from "../lib/api.js";
 import { ApiError } from "../lib/api.js";
 import {
@@ -350,7 +351,10 @@ export function HomePage({
                   </span>
                 </div>
                 {loading && !orient ? (
-                  <div class="muted">Loading desk...</div>
+                  <div class="muted ld-loading-state">
+                    <TurningPages mode="loop" size={24} />
+                    <span>Loading desk...</span>
+                  </div>
                 ) : orient && orient.sections.length === 0 ? (
                   <div class="muted">
                     No sections yet. Import an OKF bundle or create your first concept.
@@ -394,7 +398,10 @@ export function HomePage({
                     </button>
                   </div>
                   {loadingFolder ? (
-                    <div class="muted">Loading concepts...</div>
+                    <div class="muted ld-loading-state">
+                      <TurningPages mode="loop" size={24} />
+                      <span>Loading concepts...</span>
+                    </div>
                   ) : !folderConcepts || folderConcepts.length === 0 ? (
                     <div class="muted">No concepts in this section.</div>
                   ) : (

@@ -36,7 +36,7 @@ export function IconSearch({ size = 14, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.6"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -56,7 +56,7 @@ export function IconInbox({ size = 15, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -76,7 +76,7 @@ export function IconKnowledge({ size = 15, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -96,7 +96,7 @@ export function IconGraph({ size = 15, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -118,7 +118,7 @@ export function IconProjects({ size = 15, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -140,7 +140,7 @@ export function IconHistory({ size = 15, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -160,7 +160,7 @@ export function IconClockAlert({ size = 15, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -180,7 +180,7 @@ export function IconSun({ size = 14, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -200,7 +200,7 @@ export function IconMoon({ size = 14, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
@@ -223,13 +223,13 @@ export function IconChevron({
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.7"
+      stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
       style={{
         transform: open ? "rotate(0deg)" : "rotate(-90deg)",
-        transition: "transform 0.12s ease",
+        transition: "transform var(--motion-fast, 150ms ease-out)",
       }}
       aria-hidden="true"
     >
@@ -275,8 +275,8 @@ export function IconCheckCircle({ size = 15, class: cls }: IconProps) {
       <circle cx="8" cy="8" r="6.5" fill="var(--status-done)" />
       <path
         d="M5.2 8.2l1.9 1.9 3.7-4"
-        stroke="#fff"
-        stroke-width="1.7"
+        stroke="var(--on-accent)"
+        stroke-width="1.8"
         stroke-linecap="round"
         stroke-linejoin="round"
       />
@@ -308,7 +308,7 @@ export function IconWaitingRing({ size = 15, class: cls }: IconProps) {
         cx="8"
         cy="8"
         r="5.8"
-        stroke="var(--ink-muted)"
+        stroke="var(--text-muted)"
         stroke-width="1.6"
         stroke-dasharray="2.6 2.6"
       />
@@ -320,8 +320,8 @@ export function IconBlockedDot({ size = 15, class: cls }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" width={size} height={size} fill="none" class={cls} aria-hidden="true">
       <circle cx="8" cy="8" r="6.5" fill="var(--status-blocked)" />
-      <rect x="5.8" y="5.5" width="1.6" height="5" rx="0.6" fill="#fff" />
-      <rect x="8.6" y="5.5" width="1.6" height="5" rx="0.6" fill="#fff" />
+      <rect x="5.8" y="5.5" width="1.6" height="5" rx="0.6" fill="var(--on-accent)" />
+      <rect x="8.6" y="5.5" width="1.6" height="5" rx="0.6" fill="var(--on-accent)" />
     </svg>
   );
 }
@@ -329,8 +329,8 @@ export function IconBlockedDot({ size = 15, class: cls }: IconProps) {
 export function IconCancelledRing({ size = 15, class: cls }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" width={size} height={size} fill="none" class={cls} aria-hidden="true">
-      <circle cx="8" cy="8" r="5.8" stroke="var(--ink-muted)" stroke-width="1.5" />
-      <path d="M5.5 5.5l5 5" stroke="var(--ink-muted)" stroke-width="1.5" stroke-linecap="round" />
+      <circle cx="8" cy="8" r="5.8" stroke="var(--text-muted)" stroke-width="1.6" />
+      <path d="M5.5 5.5l5 5" stroke="var(--text-muted)" stroke-width="1.6" stroke-linecap="round" />
     </svg>
   );
 }

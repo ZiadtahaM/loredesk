@@ -4,6 +4,7 @@ import { IconClockAlert } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { Markdown } from "../components/Markdown.js";
 import { TopBar } from "../components/TopBar.js";
+import { TurningPages } from "../components/TurningPages.js";
 import type { ApiClient } from "../lib/api.js";
 import { ApiError } from "../lib/api.js";
 import {
@@ -129,6 +130,7 @@ export function MyTasksPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [answerSent, setAnswerSent] = useState(false);
 
   const [activeId, setActiveId] = useState<string | undefined>(selectedId);
   const [taskConcept, setTaskConcept] = useState<Concept | null>(null);
@@ -317,6 +319,7 @@ export function MyTasksPage({
   const selectTask = (id: string) => {
     setActiveId(id);
     setNotice(null);
+    setAnswerSent(false);
     setError(null);
     setNoteText("");
     setShowReassign(false);
@@ -372,6 +375,7 @@ export function MyTasksPage({
     setBusy(true);
     setError(null);
     setNotice(null);
+    setAnswerSent(false);
     try {
       if (selectedTask.state === "open") {
         await api.claimTask({ id: selectedTask.id });
@@ -381,6 +385,7 @@ export function MyTasksPage({
         result: combinedResult,
       });
       setNoteText("");
+      setAnswerSent(true);
       setNotice(
         res.unblocked_parent
           ? `Answered ${shortTaskId(selectedTask.id)} and unblocked ${shortTaskId(res.unblocked_parent)}.`
@@ -405,6 +410,7 @@ export function MyTasksPage({
     setBusy(true);
     setError(null);
     setNotice(null);
+    setAnswerSent(false);
     try {
       await api.claimTask({ id: selectedTask.id });
       setNotice(`Claimed ${shortTaskId(selectedTask.id)}.`);
@@ -422,6 +428,7 @@ export function MyTasksPage({
     setBusy(true);
     setError(null);
     setNotice(null);
+    setAnswerSent(false);
     try {
       await api.updateTask(selectedTask.id, { state: "open" });
       setNotice(`Released ${shortTaskId(selectedTask.id)} back to open.`);
@@ -439,6 +446,7 @@ export function MyTasksPage({
     setBusy(true);
     setError(null);
     setNotice(null);
+    setAnswerSent(false);
     try {
       const res = await api.updateTask(selectedTask.id, { state: "cancelled" });
       setNotice(
@@ -463,6 +471,7 @@ export function MyTasksPage({
     setBusy(true);
     setError(null);
     setNotice(null);
+    setAnswerSent(false);
     try {
       await api.updateTask(selectedTask.id, { comment: trimmed });
       setCommentText("");
@@ -487,6 +496,7 @@ export function MyTasksPage({
     setBusy(true);
     setError(null);
     setNotice(null);
+    setAnswerSent(false);
     try {
       await api.updateTask(selectedTask.id, { reassign: target });
       setShowReassign(false);
@@ -574,8 +584,12 @@ export function MyTasksPage({
             </div>
           )}
           {notice && (
-            <div class="banner banner-success" role="status">
-              {notice}
+            <div
+              class={`banner banner-success${answerSent ? " ld-banner-motion" : ""}`}
+              role="status"
+            >
+              {answerSent && <TurningPages key={notice} mode="once" size={24} />}
+              <span>{notice}</span>
             </div>
           )}
         </div>
@@ -585,8 +599,9 @@ export function MyTasksPage({
         {/* Left column: task cards + Waiting on agents mini list */}
         <div class="tasks-list-col">
           {loading ? (
-            <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
-              Loading tasks...
+            <div class="muted ld-loading-state" style={{ padding: "12px 4px", fontSize: "13px" }}>
+              <TurningPages mode="loop" size={24} />
+              <span>Loading tasks...</span>
             </div>
           ) : tabTasks.length === 0 ? (
             <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
@@ -720,7 +735,16 @@ export function MyTasksPage({
                 )}
                 <span class="meta-chip">
                   <span class="meta-chip-label">Created by</span>
-                  <strong class="mono">{selectedTask.created_by}</strong>
+                  <strong
+                    class="mono"
+                    style={
+                      selectedTask.created_by.startsWith("agent:")
+                        ? { color: "var(--accent-text)" }
+                        : undefined
+                    }
+                  >
+                    {selectedTask.created_by}
+                  </strong>
                 </span>
                 {selectedTask.lease_owner && selectedTask.state === "claimed" && (
                   <span class="meta-chip">
@@ -733,7 +757,7 @@ export function MyTasksPage({
               {selectedTask.blocks && (
                 <div class="blocking-callout">
                   <span class="blocking-callout-left">
-                    <IconClockAlert size={15} />
+                    <IconClockAlert size={16} />
                     <span>
                       <strong class="mono">{selectedTask.created_by}</strong> is waiting. Its task{" "}
                       {blockedTask?.title ? `“${blockedTask.title}”` : selectedTask.blocks} is
@@ -982,7 +1006,14 @@ export function MyTasksPage({
                             class={`activity-dot${ev.kind === "task.created" || ev.kind === "task.done" ? " activity-dot-accent" : ""}`}
                           />
                           <span>
-                            <span class="mono" style={{ color: "var(--ink)" }}>
+                            <span
+                              class="mono"
+                              style={{
+                                color: ev.actor?.startsWith("agent:")
+                                  ? "var(--accent-text)"
+                                  : "var(--text)",
+                              }}
+                            >
                               {ev.actor ?? "system"}
                             </span>{" "}
                             {describeEvent(ev)}

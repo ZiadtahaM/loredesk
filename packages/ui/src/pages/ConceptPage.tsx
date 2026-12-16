@@ -5,6 +5,7 @@ import { Link } from "../components/Link.js";
 import { LocalGraphPanel } from "../components/LocalGraphPanel.js";
 import { Markdown } from "../components/Markdown.js";
 import { type BreadcrumbItem, TopBar } from "../components/TopBar.js";
+import { TurningPages } from "../components/TurningPages.js";
 import type { ApiClient } from "../lib/api.js";
 import { ApiError } from "../lib/api.js";
 import { formatRelativeTime, formatRelativeTimeLong, formatTimestamp } from "../lib/format.js";
@@ -463,7 +464,10 @@ export function ConceptPage({
       <div class="page-body-flush">
         <TopBar breadcrumbs={breadcrumbs} />
         <div class="page-body">
-          <div class="card muted">Loading {conceptId}...</div>
+          <div class="card muted ld-loading-state">
+            <TurningPages mode="loop" size={26} />
+            <span>Loading {conceptId}...</span>
+          </div>
         </div>
       </div>
     );
@@ -682,7 +686,10 @@ export function ConceptPage({
                 </div>
 
                 {loadingHistory ? (
-                  <div class="muted">Loading revision history...</div>
+                  <div class="muted ld-loading-state">
+                    <TurningPages mode="loop" size={24} />
+                    <span>Loading revision history...</span>
+                  </div>
                 ) : (
                   <>
                     {revisions.length > 1 && (
@@ -722,7 +729,12 @@ export function ConceptPage({
                       </div>
                     )}
 
-                    {loadingDiff && <div class="muted">Computing diff...</div>}
+                    {loadingDiff && (
+                      <div class="muted ld-loading-state">
+                        <TurningPages mode="loop" size={24} />
+                        <span>Computing diff...</span>
+                      </div>
+                    )}
                     {diffResult && !loadingDiff && <DiffView diff={diffResult} />}
 
                     <div class="card" style={{ padding: "4px 14px" }}>

@@ -2,6 +2,7 @@ import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
+import { TurningPages } from "../components/TurningPages.js";
 import type { ApiClient } from "../lib/api.js";
 import { ApiError } from "../lib/api.js";
 import { formatRelativeTimeLong } from "../lib/format.js";
@@ -145,7 +146,10 @@ export function ProjectsPage({ api, deskName = "Loredesk" }: ProjectsPageProps) 
           )}
 
           {loading ? (
-            <div class="card muted">Loading projects...</div>
+            <div class="card muted ld-loading-state">
+              <TurningPages mode="loop" size={26} />
+              <span>Loading projects...</span>
+            </div>
           ) : projects.length === 0 ? (
             <div class="card muted">No projects yet. Create one above or via an agent.</div>
           ) : (

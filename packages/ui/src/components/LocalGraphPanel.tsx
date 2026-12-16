@@ -4,6 +4,7 @@ import { buildLocalGraph } from "../lib/graph-layout.js";
 import type { GraphOutput } from "../lib/types.js";
 import { Link } from "./Link.js";
 import { SigmaGraph } from "./SigmaGraph.js";
+import { TurningPages } from "./TurningPages.js";
 
 export interface LocalGraphPanelProps {
   api: ApiClient;
@@ -72,8 +73,9 @@ export function LocalGraphPanel({
 
       <div class={`local-graph-box${depth === 2 ? " local-graph-box-2hop" : ""}`}>
         {loading && !graph ? (
-          <div class="muted" style={{ padding: "12px", fontSize: "12px" }}>
-            Loading local graph...
+          <div class="muted ld-loading-state" style={{ padding: "12px", fontSize: "12px" }}>
+            <TurningPages mode="loop" size={24} />
+            <span>Loading local graph...</span>
           </div>
         ) : error ? (
           <div class="muted" style={{ padding: "12px", fontSize: "12px" }}>

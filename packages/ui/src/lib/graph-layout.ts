@@ -696,26 +696,12 @@ export interface SigmaEdgeAttributes {
 }
 
 export const FOLDER_PALETTE: readonly string[] = [
-  "#4f46e5", // indigo
-  "#0891b2", // cyan
-  "#059669", // emerald
-  "#d97706", // amber
-  "#dc2626", // red
-  "#7c3aed", // violet
-  "#db2777", // pink
-  "#2563eb", // blue
-  "#65a30d", // lime
-  "#ea580c", // orange
-  "#0d9488", // teal
-  "#9333ea", // purple
-  "#0284c7", // sky
-  "#16a34a", // green
-  "#ca8a04", // ochre
-  "#e11d48", // rose
-  "#4338ca", // deep indigo
-  "#0f766e", // dark teal
-  "#b45309", // burnt amber
-  "#c026d3", // fuchsia
+  "#5b5bd6", // indigo
+  "#e5743b", // orange
+  "#1f9d5c", // green
+  "#c2398f", // magenta
+  "#2f7be5", // blue
+  "#b08918", // ochre
 ];
 
 const ROOT_FOLDER_COLOR = "#64748b";
@@ -783,7 +769,7 @@ function hashUnit(key: string, salt: string): number {
 
 /**
  * Assigns distinct, deterministic hex colors to every folder in `folders` by sorted index
- * across the 20-color palette, falling back to golden-angle HSL beyond 20 folders.
+ * across the 6-color palette, falling back to golden-angle HSL beyond 6 folders.
  */
 export function buildFolderColorMap(folders: readonly string[]): Map<string, string> {
   const map = new Map<string, string>([["", ROOT_FOLDER_COLOR]]);
@@ -806,7 +792,7 @@ export function folderColor(folder: string, allFolders?: readonly string[]): str
     return paletteColorAt(Math.max(idx, 0));
   }
   const index = hashString(folder) % FOLDER_PALETTE.length;
-  return FOLDER_PALETTE[index] ?? "#4f46e5";
+  return FOLDER_PALETTE[index] ?? "#5b5bd6";
 }
 
 function clamp01(value: number): number {
@@ -1093,7 +1079,7 @@ export function buildLocalGraph(
           ? Math.min(7.2, Math.max(4.8, baseSize * 0.54))
           : Math.min(6.0, Math.max(4.2, baseSize * 0.46))
       : baseSize;
-    const centerColor = compact && options.isDark ? "#6366f1" : "#1e1b4b";
+    const centerColor = compact && options.isDark ? "#5b5bd6" : "#16161d";
     graph.addNode(node.id, {
       label: options.labelMode === "id" ? node.id : nodeLabel(node),
       ...(node.title ? { title: node.title } : {}),
@@ -1122,7 +1108,7 @@ export function buildLocalGraph(
     const rawEdgeSize = computeEdgeSize(edge.weight, data.nodes.length);
     const attrs: SigmaEdgeAttributes = {
       size: compact ? Math.max(0.7, rawEdgeSize * 0.62) : rawEdgeSize,
-      color: "#cbd5e1",
+      color: "#d5d5dd",
       weight: edge.weight,
     };
     if (edge.kind !== undefined) attrs.kind = edge.kind;
@@ -1700,7 +1686,7 @@ export function buildExploreGraph(
     const baseEdgeSize = computeEdgeSize(edge.weight, nodes.length);
     const attrs: SigmaEdgeAttributes = {
       size: crossFolder ? Math.max(0.5, baseEdgeSize * 0.42) : Math.max(0.8, baseEdgeSize * 0.65),
-      color: crossFolder ? "#e2e5eb" : edge.weight >= 0.75 ? "#94a3b8" : "#cbd2dc",
+      color: crossFolder ? "#e6e6eb" : "#d5d5dd",
       weight: edge.weight,
       crossFolder,
     };
