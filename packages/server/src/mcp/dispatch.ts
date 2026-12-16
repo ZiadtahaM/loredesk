@@ -1,10 +1,12 @@
 import {
   type Desk,
   LoredeskError,
+  renderBundle,
   stripUndefined,
   TOOL_CONTRACTS,
   type ToolName,
 } from "@loredesk/core";
+import { createTarGz } from "../rest/tar.js";
 
 function isToolName(name: string): name is ToolName {
   return Object.hasOwn(TOOL_CONTRACTS, name);
@@ -126,6 +128,24 @@ export async function callTool(
       TOOL_CONTRACTS.actors.input.parse(args);
       const actors = await desk.actors.listActors();
       return { actors };
+    }
+    case "export": {
+      const input = TOOL_CONTRACTS.export.input.parse(args);
+      const rendered = await renderBundle(
+        desk.storage,
+        stripUndefined({
+          clock: desk.clock,
+          asOf: input.as_of,
+          includeDrafts: input.include_drafts,
+        }),
+      );
+      const archive = createTarGz(rendered.files, desk.clock.now());
+      return {
+        filename: "loredesk-export.tar.gz",
+        content_type: "application/gzip",
+        encoding: "base64",
+        data: Buffer.from(archive).toString("base64"),
+      };
     }
   }
 }

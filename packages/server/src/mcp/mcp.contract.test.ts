@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import {
   createDesk,
   createFakeClock,
@@ -68,6 +69,28 @@ async function connectInMemory(
   };
 }
 
+function extractTarGzEntries(archive: Uint8Array): Map<string, string> {
+  const tar = gunzipSync(archive);
+  const files = new Map<string, string>();
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((b) => b === 0)) break;
+    const rawName = Buffer.from(header.subarray(0, 100)).toString("utf8").replace(/\0.*$/, "");
+    const rawPrefix = Buffer.from(header.subarray(345, 500)).toString("utf8").replace(/\0.*$/, "");
+    const fullPath = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
+    const rawSize = Buffer.from(header.subarray(124, 136))
+      .toString("utf8")
+      .replace(/\0.*$/, "")
+      .trim();
+    const size = Number.parseInt(rawSize, 8);
+    offset += 512;
+    files.set(fullPath, Buffer.from(tar.subarray(offset, offset + size)).toString("utf8"));
+    offset += Math.ceil(size / 512) * 512;
+  }
+  return files;
+}
+
 describe("MCP contract tests", () => {
   const cleanups: (() => Promise<void>)[] = [];
 
@@ -77,7 +100,7 @@ describe("MCP contract tests", () => {
     }
   });
 
-  it("exposes all 20 tools matching the contract snapshot and validates every tool output", async () => {
+  it("exposes all 21 tools matching the contract snapshot and validates every tool output", async () => {
     const clock = createFakeClock("2026-12-16T09:00:00.000Z");
     const storage = await openDatabase({ path: ":memory:", clock });
     const desk = createDesk({ storage, clock });
@@ -1188,7 +1211,7 @@ describe("MCP contract tests", () => {
     );
     expect(tagRow?.created_by).toBe("human:patryk");
 
-    // 2. Stdio proxy with Bearer token exposes all 20 tools and attributes revert to token actor
+    // 2. Stdio proxy with Bearer token exposes all 21 tools and attributes revert to token actor
     const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
     const proxyHandle = await startStdioMcp({
       url: running.url,
@@ -1217,5 +1240,180 @@ describe("MCP contract tests", () => {
       kind: "revert",
       message: "revert via token proxy",
     });
+  });
+
+  it("exports the exact same OKF tar.gz bundle as GET /api/v1/export across default, include_drafts, and as_of", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const running = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => running.close());
+
+    const patryk = await connectInMemory(running.desk, "human:patryk");
+    cleanups.push(() => patryk.close());
+
+    // c-1: published pricing v1
+    await callOk(patryk.client, "write", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      body: "Standard cap 10%.",
+      log: "v1 pricing",
+    });
+    const tsAfterC1 = clock.now();
+    await callOk(patryk.client, "tag", { name: "release-1" });
+
+    // c-2: update pricing to v2
+    clock.advance(60_000);
+    await callOk(patryk.client, "write", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      body: "Standard cap 12% with approval.",
+      expected_version: 1,
+      log: "v2 pricing",
+    });
+
+    // c-3: draft concept (excluded by default)
+    clock.advance(60_000);
+    await callOk(patryk.client, "write", {
+      id: "company/secret-draft",
+      type: "Proposal",
+      title: "Secret Draft",
+      status: "draft",
+      body: "Not ready for publishing.",
+    });
+
+    const fetchRestExport = async (query = ""): Promise<Buffer> => {
+      const res = await fetch(`${running.url}/api/v1/export${query}`, {
+        headers: { [ACTOR_HEADER]: "human:patryk" },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("application/gzip");
+      return Buffer.from(await res.arrayBuffer());
+    };
+
+    // 1. Default export (excludes drafts) matches REST byte-for-byte
+    const mcpDefault = await callOk(patryk.client, "export", {});
+    expect(mcpDefault.filename).toBe("loredesk-export.tar.gz");
+    expect(mcpDefault.content_type).toBe("application/gzip");
+    expect(mcpDefault.encoding).toBe("base64");
+    const mcpDefaultBytes = Buffer.from(mcpDefault.data, "base64");
+    const restDefaultBytes = await fetchRestExport();
+    expect(mcpDefaultBytes.equals(restDefaultBytes)).toBe(true);
+
+    const defaultFiles = extractTarGzEntries(mcpDefaultBytes);
+    expect(defaultFiles.has("index.md")).toBe(true);
+    expect(defaultFiles.has("log.md")).toBe(true);
+    expect(defaultFiles.get("company/pricing.md")).toContain("Standard cap 12% with approval.");
+    expect(defaultFiles.has("company/secret-draft.md")).toBe(false);
+
+    // 2. include_drafts: false explicitly excludes drafts and matches REST byte-for-byte
+    const mcpNoDrafts = await callOk(patryk.client, "export", { include_drafts: false });
+    const restNoDraftsBytes = await fetchRestExport("?include_drafts=false");
+    expect(Buffer.from(mcpNoDrafts.data, "base64").equals(restNoDraftsBytes)).toBe(true);
+    expect(
+      extractTarGzEntries(Buffer.from(mcpNoDrafts.data, "base64")).has("company/secret-draft.md"),
+    ).toBe(false);
+
+    // 3. include_drafts: true includes drafts and matches REST byte-for-byte
+    const mcpWithDrafts = await callOk(patryk.client, "export", { include_drafts: true });
+    const restWithDraftsBytes = await fetchRestExport("?include_drafts=true");
+    const mcpWithDraftsBytes = Buffer.from(mcpWithDrafts.data, "base64");
+    expect(mcpWithDraftsBytes.equals(restWithDraftsBytes)).toBe(true);
+    const withDraftsFiles = extractTarGzEntries(mcpWithDraftsBytes);
+    expect(withDraftsFiles.get("company/secret-draft.md")).toContain("Not ready for publishing.");
+
+    // 4. as_of by change id, tag name, and ISO date all match REST byte-for-byte
+    for (const asOf of ["c-1", "release-1", tsAfterC1]) {
+      const mcpAsOf = await callOk(patryk.client, "export", { as_of: asOf });
+      const restAsOfBytes = await fetchRestExport(`?as_of=${encodeURIComponent(asOf)}`);
+      const mcpAsOfBytes = Buffer.from(mcpAsOf.data, "base64");
+      expect(mcpAsOfBytes.equals(restAsOfBytes)).toBe(true);
+      const asOfFiles = extractTarGzEntries(mcpAsOfBytes);
+      expect(asOfFiles.get("company/pricing.md")).toContain("Standard cap 10%.");
+      expect(asOfFiles.has("company/secret-draft.md")).toBe(false);
+    }
+
+    // 5. Unknown as_of tag returns NOT_FOUND error envelope
+    const unknownAsOf = await callErr(patryk.client, "export", { as_of: "no-such-tag" });
+    expect(unknownAsOf.error.code).toBe("NOT_FOUND");
+  });
+
+  it("requires a valid Bearer token for MCP export in token mode (401 without token)", async () => {
+    const clock = createFakeClock("2026-12-16T11:00:00.000Z");
+    const running = await startNodeServer({
+      dbPath: ":memory:",
+      host: "127.0.0.1",
+      port: 0,
+      clock,
+      requireToken: true,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => running.close());
+
+    await running.desk.changes.write("human:patryk", {
+      id: "company/secret",
+      type: "Policy",
+      body: "Confidential pricing.",
+    });
+
+    const issued = await running.desk.actors.issueToken("agent:remote");
+    const token = issued.token ?? "";
+
+    // 1. Direct HTTP POST /mcp tools/call export without token -> 401 UNAUTHORIZED, no bundle leaked
+    const callExportBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "export", arguments: {} },
+    });
+
+    const noAuthRes = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: callExportBody,
+    });
+    expect(noAuthRes.status).toBe(401);
+    const noAuthJson = await noAuthRes.json();
+    expect(ErrorEnvelopeSchema.parse(noAuthJson).error.code).toBe("UNAUTHORIZED");
+    expect(JSON.stringify(noAuthJson)).not.toContain("loredesk-export.tar.gz");
+
+    // 2. Spoofed X-Loredesk-Actor without Bearer token -> 401 UNAUTHORIZED
+    const spoofRes = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        [ACTOR_HEADER]: "human:patryk",
+      },
+      body: callExportBody,
+    });
+    expect(spoofRes.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await spoofRes.json()).error.code).toBe("UNAUTHORIZED");
+
+    // 3. Valid Bearer token over Streamable HTTP /mcp succeeds and matches authenticated REST export
+    const httpTransport = new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+      requestInit: {
+        headers: { authorization: `Bearer ${token}` },
+      },
+    });
+    const httpClient = new Client({ name: "token-export-http", version: "0.1.0" });
+    await httpClient.connect(httpTransport);
+    cleanups.push(() => httpClient.close());
+
+    const mcpExport = await callOk(httpClient, "export", {});
+    const restRes = await fetch(`${running.url}/api/v1/export`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(restRes.status).toBe(200);
+    const restBytes = Buffer.from(await restRes.arrayBuffer());
+    expect(Buffer.from(mcpExport.data, "base64").equals(restBytes)).toBe(true);
   });
 });

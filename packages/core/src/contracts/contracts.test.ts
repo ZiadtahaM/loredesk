@@ -10,6 +10,7 @@ import {
   ERROR_HTTP_STATUS,
   ErrorEnvelopeSchema,
   EventsInputSchema,
+  ExportInputSchema,
   formatErrorEnvelope,
   generateMcpTools,
   HistoryInputSchema,
@@ -37,7 +38,7 @@ import {
 } from "./index.js";
 
 describe("MCP tool contracts", () => {
-  it("defines exactly the 20 tools from docs/spec.md in order", () => {
+  it("defines exactly the 21 tools from docs/spec.md in order", () => {
     expect(TOOL_NAMES).toEqual([
       "orient",
       "search",
@@ -59,6 +60,7 @@ describe("MCP tool contracts", () => {
       "tag",
       "events",
       "actors",
+      "export",
     ]);
     expect(Object.keys(TOOL_CONTRACTS)).toEqual([...TOOL_NAMES]);
   });
@@ -181,6 +183,12 @@ describe("MCP tool contracts", () => {
     });
     expect(() => EventsInputSchema.parse({ limit: 201 })).toThrow(z.ZodError);
     expect(ActorsInputSchema.parse({})).toEqual({});
+    expect(ExportInputSchema.parse({})).toEqual({});
+    expect(ExportInputSchema.parse({ as_of: "before-q1", include_drafts: true })).toEqual({
+      as_of: "before-q1",
+      include_drafts: true,
+    });
+    expect(() => ExportInputSchema.parse({ include_drafts: "yes" })).toThrow(z.ZodError);
   });
 
   it("derives REST body schemas from the tool contracts", () => {

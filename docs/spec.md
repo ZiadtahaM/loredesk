@@ -182,7 +182,7 @@ While every desk-level decision (reading, writing, publishing drafts, answering 
 - **Starting the server and setting desk policy** (`loredesk` / `loredesk serve`, `--host`, `--port`, `--db`, `--require-token`, `--agent-writes draft|published`): controls process lifecycle, bind address, auth mode, and write policy.
 - **Issuing or rotating actor tokens in OSS** (`loredesk connect <actor> --url <base> [--rotate]`, `loredesk actor add <id> --print-token`): writes the token hash directly to the local SQLite database so unauthenticated remote token issuance is impossible.
 - **Importing from a local directory** (`loredesk import <dir>`): reads OKF/Markdown files from the desk host filesystem.
-- **Exporting to a local directory** (`loredesk export <dir>`): writes an OKF bundle to the desk host filesystem. (Remote agents with a token can still fetch the same OKF bundle as a `.tar.gz` archive via `GET /api/v1/export`.)
+- **Exporting to a local directory** (`loredesk export <dir>`): writes an OKF bundle to the desk host filesystem. (Remote agents with a token can still fetch the same OKF bundle as a `.tar.gz` archive via the MCP `export` tool or `GET /api/v1/export`.)
 
 ### Concept status
 
@@ -536,9 +536,9 @@ Our [discount policy](../company/pricing.md) caps discounts at 10% without appro
 
 ## MCP tools
 
-Twenty tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
+Twenty-one tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
 
-`read` and `search` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
+`read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
 All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`.
 
@@ -875,6 +875,22 @@ List registered actors. Never exposes plaintext tokens or token hashes (reports 
             has_token: boolean; created_at: string }[] }
 ```
 
+### `export`
+
+Export the desk as an OKF bundle (`.tar.gz` archive, base64-encoded) without writing to the host disk. Produces the exact same bundle as `GET /api/v1/export`, with the same auth and permissions. Drafts are excluded unless `include_drafts: true`.
+
+```ts
+// input
+{ as_of?: string; include_drafts?: boolean /* default false */ }
+// output
+{
+  filename: "loredesk-export.tar.gz",
+  content_type: "application/gzip",
+  encoding: "base64",
+  data: string // base64-encoded .tar.gz bytes
+}
+```
+
 ### Sleeper tools
 
 Exposed only to actors with the `sleeper` role (`loredesk mcp --as agent:night --role sleeper`).
@@ -976,7 +992,7 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/actors` | `actors` (list registered actors; never exposes tokens or hashes) |
 | `POST` | `/api/v1/tags` | `tag` (tag the current state) |
 | `POST` | `/api/v1/sleeps` · `PATCH` `/api/v1/sleeps/{id}` | sleep begin / apply / end |
-| `GET` | `/api/v1/export?as_of=` | OKF bundle as `.tar.gz`, at any point in history |
+| `GET` | `/api/v1/export?as_of=&include_drafts=` | `export` (OKF bundle as `.tar.gz`, at any point in history) |
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
 | `POST` | `/api/v1/webhooks` | register webhook |
 
@@ -1149,7 +1165,7 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 ## Roadmap
 
-- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 20 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), OKF import/export, templates, web UI with local graph and Explore graph with time travel
+- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), OKF import/export, templates, web UI with local graph and Explore graph with time travel
 - [ ] v0.2 graph modes – last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, usage heat
 - [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, draft-only mode, GitHub webhook recipe, web UI token login for `token` mode
 - [ ] v0.3 – Loredesk Cloud on Cloudflare (D1)

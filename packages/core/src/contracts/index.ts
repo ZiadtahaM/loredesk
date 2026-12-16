@@ -99,6 +99,8 @@ export {
   DiffInputSchema,
   EventsInputSchema,
   EventsOutputSchema,
+  ExportInputSchema,
+  ExportOutputSchema,
   generateMcpTools,
   HistoryInputSchema,
   InboxInputSchema,

@@ -662,5 +662,23 @@
       "properties": {},
       "additionalProperties": false
     }
+  },
+  {
+    "name": "export",
+    "description": "Export the desk as an OKF bundle (.tar.gz archive, base64-encoded), matching GET /api/v1/export. Supports optional as_of time travel and include_drafts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "as_of": {
+          "description": "Export history as of a change id (c-193), tag name, or ISO date",
+          "type": "string"
+        },
+        "include_drafts": {
+          "description": "Include draft concepts in the exported bundle (default false)",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
   }
 ]

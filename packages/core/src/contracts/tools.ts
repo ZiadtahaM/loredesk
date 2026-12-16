@@ -541,6 +541,26 @@ export const ActorsOutputSchema = z.object({
   actors: z.array(ActorSummarySchema),
 });
 
+// --- 21. export ---
+
+export const ExportInputSchema = z.object({
+  as_of: z
+    .string()
+    .optional()
+    .describe("Export history as of a change id (c-193), tag name, or ISO date"),
+  include_drafts: z
+    .boolean()
+    .optional()
+    .describe("Include draft concepts in the exported bundle (default false)"),
+});
+
+export const ExportOutputSchema = z.object({
+  filename: z.literal("loredesk-export.tar.gz"),
+  content_type: z.literal("application/gzip"),
+  encoding: z.literal("base64"),
+  data: z.string(),
+});
+
 // --- Tool registry & MCP JSON Schema generation ---
 
 export const TOOL_NAMES = [
@@ -564,6 +584,7 @@ export const TOOL_NAMES = [
   "tag",
   "events",
   "actors",
+  "export",
 ] as const;
 
 export type ToolName = (typeof TOOL_NAMES)[number];
@@ -716,6 +737,13 @@ export const TOOL_CONTRACTS = {
     input: ActorsInputSchema,
     output: ActorsOutputSchema,
   },
+  export: {
+    name: "export",
+    description:
+      "Export the desk as an OKF bundle (.tar.gz archive, base64-encoded), matching GET /api/v1/export. Supports optional as_of time travel and include_drafts.",
+    input: ExportInputSchema,
+    output: ExportOutputSchema,
+  },
 } as const satisfies Record<ToolName, ToolContract>;
 
 export type ToolInput<T extends ToolName> = z.infer<(typeof TOOL_CONTRACTS)[T]["input"]>;
@@ -740,7 +768,7 @@ export function toMcpJsonSchema(schema: z.ZodType): McpJsonSchema {
   return rest as McpJsonSchema;
 }
 
-/** Generates the ordered list of all 20 MCP tool definitions and their JSON Schemas. */
+/** Generates the ordered list of all 21 MCP tool definitions and their JSON Schemas. */
 export function generateMcpTools(): McpToolDefinition[] {
   return TOOL_NAMES.map((name) => {
     const contract = TOOL_CONTRACTS[name];
