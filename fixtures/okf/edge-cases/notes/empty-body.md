@@ -1,0 +1,4 @@
+---
+type: Stub
+placeholder: true
+---
