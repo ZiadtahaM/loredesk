@@ -120,12 +120,14 @@ export class InboxService {
   }
 
   /**
-   * Events relevant to the actor: tasks assigned to them, tasks they created,
-   * tasks they blocked on (they created a task that blocks it), comments on any
-   * of these, and expiry of their own leases.
+   * Events relevant to the actor: tasks assigned to them, tasks they currently
+   * hold by a live lease, tasks they created, tasks they blocked on (they
+   * created a task that blocks it), comments on any of these, and expiry of
+   * their own leases.
    */
   async inbox(actor: string, input: InboxInput = {}): Promise<InboxResult> {
     parseActorId(actor);
+    const now = this.#clock.now();
     const since = Math.max(0, Math.trunc(input.since ?? 0));
     const limit = Math.min(
       Math.max(Math.trunc(input.limit ?? DEFAULT_INBOX_LIMIT), 1),
@@ -145,10 +147,11 @@ export class InboxService {
            AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired')
            AND (e.actor IS NULL OR e.actor <> ?)
            AND (t.assignee = ? OR t.created_by = ?
+                OR (t.state = 'claimed' AND t.lease_owner = ? AND t.lease_until IS NOT NULL AND t.lease_until > ?)
                 OR EXISTS (SELECT 1 FROM tasks b WHERE b.blocks = t.concept_id AND b.created_by = ?)
                 OR (e.kind = 'lease.expired' AND json_extract(e.payload, '$.owner') = ?))
          ORDER BY e.seq LIMIT ?`,
-        [since, head, actor, actor, actor, actor, actor, limit],
+        [since, head, actor, actor, actor, actor, now, actor, actor, limit],
       );
       const events = rows.map((row) => ({
         seq: row.seq,

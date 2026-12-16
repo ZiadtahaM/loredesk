@@ -596,7 +596,7 @@ Errors: `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
 | Relation | Meaning | Effect |
 |---|---|---|
-| `parent` | structure: this story belongs to that epic | progress rolls up on `read` (`task.children`); a parent auto-completes (`task.done` with `auto: true`) when all children are done or cancelled |
+| `parent` | structure: this story belongs to that epic | progress rolls up on `read` (`task.children`); an `open` parent auto-completes (`task.done` with `auto: true`) when all children are done or cancelled (a `claimed` parent with a live lease or a `blocked` parent stays in its state until it returns to `open`, so the lease holder keeps their claim and can finish it with a `result`) |
 | `depends_on` | order: do X before Y | Y is not `ready` and never returned by `task_claim` until X is done, cancelled or removed (emits `task.ready`) |
 | `blocks` | someone waits for this answer | the waiting task goes to `blocked` and returns to `open` when every task blocking it is done or cancelled |
 
@@ -633,7 +633,7 @@ Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (ex
 { id: string; state: string; unblocked_parent?: string }
 ```
 
-Transitioning to `done` requires the task to be `claimed` (parents still auto-complete when all their children finish). Cancellation is allowed from `open`, `claimed`, or `blocked`, but a task assigned to another actor cannot be marked `done` or `cancelled` (`NOT_ASSIGNED_TO_YOU`).
+Transitioning to `done` requires the task to be `claimed` (`open` parents still auto-complete when all their children finish; a `claimed` parent with a live lease stays `claimed` until the lease holder finishes it or the lease is released or expires). Cancellation is allowed from `open`, `claimed`, or `blocked`, but a task assigned to another actor cannot be marked `done`, `cancelled`, or reassigned (`NOT_ASSIGNED_TO_YOU`). Reassignment is allowed by the current assignee or by any actor on an unassigned task, is rejected while another actor holds a live lease (`LEASE_HELD`), and releases the caller's own live lease back to `open` when reassigning a claimed task to another actor.
 
 Errors: `INVALID_TRANSITION`, `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
@@ -651,7 +651,7 @@ How a persistent agent wakes up and knows what changed since last time.
   next_cursor: number }
 ```
 
-You get events for: tasks assigned to you, tasks you created, tasks you blocked on, and comments on any of these. Actors with the `sleeper` role also get `sleep.due`.
+You get events for: tasks assigned to you, tasks you currently hold by a live lease, tasks you created, tasks you blocked on, and comments on any of these. Actors with the `sleeper` role also get `sleep.due`.
 
 ### `scratch`
 
@@ -776,6 +776,8 @@ The same operations over HTTP for your own runtime or scripts. Auth: `Authorizat
 | `POST` | `/api/v1/webhooks` | register webhook |
 
 MCP over HTTP is served at `/mcp`. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`).
+
+Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id}` returns the concept when `{id}` itself is an existing concept (or when `as_of` / `with_backlinks` is passed), and treats trailing `/history` or `/diff` as the history or diff sub-route otherwise (supplying `from` and `to` always selects the diff sub-route).
 
 ### Graph endpoint contract
 

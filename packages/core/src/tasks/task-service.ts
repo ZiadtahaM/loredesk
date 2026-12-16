@@ -154,6 +154,7 @@ export class TaskService {
           null,
         );
         await scope.event("lease.expired", row.concept_id, { owner: row.lease_owner });
+        await this.#maybeAutoComplete(scope, row.concept_id);
       }
       return rows.map((r) => r.concept_id);
     });
@@ -391,6 +392,27 @@ export class TaskService {
             { id },
           );
         }
+        if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
+          throw new LoredeskError(
+            "NOT_ASSIGNED_TO_YOU",
+            `${id} is assigned to ${loaded.task.assignee}`,
+            {
+              id,
+              assignee: loaded.task.assignee,
+            },
+          );
+        }
+        if (holder !== undefined && holder !== actor) {
+          throw new LoredeskError("LEASE_HELD", `${id} is claimed by ${holder}`, {
+            id,
+            lease_owner: holder,
+          });
+        }
+        if (next.state === "claimed" && holder === actor && input.reassign !== actor) {
+          // Handing off a claimed task releases the live lease so assignee and lease_owner stay consistent.
+          next.state = transition(next.state, "release");
+          events.push(["task.released", { title }]);
+        }
         if (input.reassign !== loaded.task.assignee) {
           next.assignee = input.reassign;
           events.push([
@@ -466,7 +488,7 @@ export class TaskService {
 
       let extendedUntil: string | undefined;
       if (input.extend_lease_seconds !== undefined) {
-        if (holder === undefined) {
+        if (holder === undefined || next.state !== "claimed") {
           throw new LoredeskError("INVALID_TRANSITION", `${id} is not claimed`, { id });
         }
         if (holder !== actor) {
@@ -504,9 +526,16 @@ export class TaskService {
 
       result.state = next.state;
       const newlyFinished = isFinished(next.state) && !isFinished(effective);
+      const releasedToOpen = effective === "claimed" && next.state === "open";
       if (newlyFinished) {
         const unblocked = await this.#onFinished(scope, id, next);
         if (unblocked !== undefined) result.unblocked_parent = unblocked;
+      } else if (releasedToOpen) {
+        const auto = await this.#maybeAutoComplete(scope, id);
+        if (auto.completed) {
+          result.state = "done";
+          if (auto.unblocked !== undefined) result.unblocked_parent = auto.unblocked;
+        }
       } else if (parentChanged && isFinished(next.state) && next.parent !== undefined) {
         await this.#maybeAutoComplete(scope, next.parent);
       }
@@ -650,22 +679,28 @@ export class TaskService {
     return unblocked;
   }
 
-  /** Auto-completes a parent when it has children and all of them are finished. */
-  async #maybeAutoComplete(scope: ChangeScope, parentId: string): Promise<void> {
+  /** Auto-completes an open parent when it has children and all of them are finished. */
+  async #maybeAutoComplete(
+    scope: ChangeScope,
+    parentId: string,
+  ): Promise<{ completed: boolean; unblocked?: string }> {
     const parent = await loadTask(scope, parentId);
-    if (!canTransition(parent.effective, "auto_complete")) return;
+    if (!canTransition(parent.effective, "auto_complete")) return { completed: false };
     const children = await scope.tx.all<{ state: TaskStateName }>(
       "SELECT state FROM tasks WHERE parent_id = ?",
       [parentId],
     );
-    if (children.length === 0 || children.some((c) => !isFinished(c.state))) return;
+    if (children.length === 0 || children.some((c) => !isFinished(c.state))) {
+      return { completed: false };
+    }
     const next: TaskState = {
       ...parent.task,
       state: transition(parent.effective, "auto_complete"),
     };
     await this.#putTask(scope, parent.current, next, null);
     await scope.event("task.done", parentId, { title: parent.current.row.title, auto: true });
-    await this.#onFinished(scope, parentId, next);
+    const unblocked = await this.#onFinished(scope, parentId, next);
+    return unblocked !== undefined ? { completed: true, unblocked } : { completed: true };
   }
 
   /** Returns a blocked task to open once every task blocking it is finished. */

@@ -383,32 +383,93 @@ describe("task_update", () => {
       state: "cancelled",
     });
 
-    // Live lease held by someone else cannot be bypassed even by the assignee (e.g. after reassign).
-    const leased = await tasks.taskCreate(HUMAN, { title: "Leased then reassigned", body: "" });
-    await tasks.taskClaim(OTHER, { id: leased.id });
-    await tasks.taskUpdate(HUMAN, { id: leased.id, reassign: AGENT });
+    // Reassign bypass is blocked: another actor cannot reassign someone else's assigned task.
+    const assignedForReassign = await tasks.taskCreate(HUMAN, {
+      title: "Sales only",
+      body: "",
+      assignee: AGENT,
+    });
     expect(
-      await errorCode(() => tasks.taskUpdate(AGENT, { id: leased.id, state: "done", result: "x" })),
-    ).toBe("LEASE_HELD");
-    expect(
-      await errorCode(() => tasks.taskUpdate(AGENT, { id: leased.id, state: "cancelled" })),
-    ).toBe("LEASE_HELD");
-    // Lease holder cannot finish or cancel after reassignment to another actor either.
-    expect(
-      await errorCode(() => tasks.taskUpdate(OTHER, { id: leased.id, state: "done", result: "x" })),
+      await errorCode(() =>
+        tasks.taskUpdate(OTHER, { id: assignedForReassign.id, reassign: OTHER }),
+      ),
     ).toBe("NOT_ASSIGNED_TO_YOU");
     expect(
-      await errorCode(() => tasks.taskUpdate(OTHER, { id: leased.id, state: "cancelled" })),
+      await errorCode(() =>
+        tasks.taskUpdate(HUMAN, { id: assignedForReassign.id, reassign: OTHER }),
+      ),
     ).toBe("NOT_ASSIGNED_TO_YOU");
-    // Once lease expires, done from open is still rejected until the assignee claims it.
-    desk.clock.advance(20 * MIN);
+    expect((await task(assignedForReassign.id)).assignee).toBe(AGENT);
+
+    // Assignee can reassign their own open task, and reassigning their claimed task releases the lease.
+    await tasks.taskClaim(AGENT, { id: assignedForReassign.id });
     expect(
-      await errorCode(() => tasks.taskUpdate(AGENT, { id: leased.id, state: "done", result: "x" })),
+      await errorCode(() =>
+        tasks.taskUpdate(OTHER, { id: assignedForReassign.id, reassign: OTHER }),
+      ),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: assignedForReassign.id,
+          reassign: OTHER,
+          extend_lease_seconds: 600,
+        }),
+      ),
     ).toBe("INVALID_TRANSITION");
-    await tasks.taskClaim(AGENT, { id: leased.id });
+    expect(await tasks.taskUpdate(AGENT, { id: assignedForReassign.id, reassign: OTHER })).toEqual({
+      id: assignedForReassign.id,
+      state: "open",
+    });
+    expect(await task(assignedForReassign.id)).toMatchObject({
+      state: "open",
+      assignee: OTHER,
+    });
+    expect((await task(assignedForReassign.id)).lease_owner).toBeUndefined();
+    expect((await task(assignedForReassign.id)).lease_until).toBeUndefined();
+    // New assignee can now claim and complete it.
+    await tasks.taskClaim(OTHER, { id: assignedForReassign.id });
     expect(
-      await tasks.taskUpdate(AGENT, { id: leased.id, state: "done", result: "Done." }),
-    ).toEqual({ id: leased.id, state: "done" });
+      await tasks.taskUpdate(OTHER, { id: assignedForReassign.id, state: "done", result: "Done." }),
+    ).toEqual({ id: assignedForReassign.id, state: "done" });
+
+    // Unassigned task with a live lease cannot be reassigned by another actor (LEASE_HELD).
+    const leased = await tasks.taskCreate(HUMAN, { title: "Leased unassigned", body: "" });
+    await tasks.taskClaim(OTHER, { id: leased.id });
+    expect(await errorCode(() => tasks.taskUpdate(HUMAN, { id: leased.id, reassign: AGENT }))).toBe(
+      "LEASE_HELD",
+    );
+    expect(await errorCode(() => tasks.taskUpdate(AGENT, { id: leased.id, reassign: AGENT }))).toBe(
+      "LEASE_HELD",
+    );
+    expect(await task(leased.id)).toMatchObject({ state: "claimed", lease_owner: OTHER });
+    expect((await task(leased.id)).assignee).toBeUndefined();
+
+    // The lease holder of an unassigned task can assign it to themselves without losing their lease.
+    expect(await tasks.taskUpdate(OTHER, { id: leased.id, reassign: OTHER })).toEqual({
+      id: leased.id,
+      state: "claimed",
+    });
+    expect(await task(leased.id)).toMatchObject({
+      state: "claimed",
+      assignee: OTHER,
+      lease_owner: OTHER,
+    });
+
+    // Once a live lease on an unassigned task expires, any actor may reassign it.
+    const expiring = await tasks.taskCreate(HUMAN, { title: "Expiring unassigned", body: "" });
+    await tasks.taskClaim(OTHER, { id: expiring.id });
+    desk.clock.advance(20 * MIN);
+    expect(await tasks.taskUpdate(HUMAN, { id: expiring.id, reassign: AGENT })).toEqual({
+      id: expiring.id,
+      state: "open",
+    });
+    expect(await task(expiring.id)).toMatchObject({ state: "open", assignee: AGENT });
+    expect((await task(expiring.id)).lease_owner).toBeUndefined();
+    await tasks.taskClaim(AGENT, { id: expiring.id });
+    expect(
+      await tasks.taskUpdate(AGENT, { id: expiring.id, state: "done", result: "Done." }),
+    ).toEqual({ id: expiring.id, state: "done" });
   });
 
   it("reassigns and comments", async () => {
@@ -940,6 +1001,114 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     await tasks.taskUpdate(HUMAN, { id: blocker.id, state: "done", result: "approved" });
     // Unblocking sees all children finished and auto-completes s4.
     expect((await task(s4.id)).state).toBe("done");
+  });
+
+  it("does not auto-complete a claimed parent with a live lease until finished, released, or expired", async () => {
+    const inbox = new InboxService({ storage: desk.storage, clock: desk.clock });
+    const { id: dev } = await projects.projectCreate(HUMAN, {
+      slug: "dev-lease",
+      title: "Dev",
+      goal: "",
+      kinds: ["epic", "story", "task"],
+    });
+
+    // Case 1: lease holder finishes the claimed parent themselves after another actor closes the last child.
+    const story1 = await tasks.taskCreate(HUMAN, {
+      title: "Claimed story 1",
+      body: "",
+      project: dev,
+      kind: "story",
+    });
+    const child1 = await tasks.taskCreate(HUMAN, {
+      title: "Child 1",
+      body: "",
+      parent: story1.id,
+    });
+    await tasks.taskClaim(AGENT, { id: story1.id });
+    await tasks.taskClaim(OTHER, { id: child1.id });
+    await tasks.taskUpdate(OTHER, { id: child1.id, state: "done", result: "Child finished." });
+
+    const stillClaimed = await task(story1.id);
+    expect(stillClaimed).toMatchObject({
+      state: "claimed",
+      lease_owner: AGENT,
+      children: {
+        total: 1,
+        by_state: { open: 0, claimed: 0, blocked: 0, done: 1, cancelled: 0 },
+        percent_done: 100,
+      },
+    });
+    expect(stillClaimed.lease_until).toBeDefined();
+    expect(stillClaimed.result).toBeUndefined();
+
+    expect(
+      await tasks.taskUpdate(AGENT, {
+        id: story1.id,
+        state: "done",
+        result: "Reviewed and signed off.",
+      }),
+    ).toEqual({ id: story1.id, state: "done" });
+    expect(await task(story1.id)).toMatchObject({
+      state: "done",
+      result: "Reviewed and signed off.",
+    });
+
+    // Case 2: lease holder explicitly releases the claimed parent after all children finish -> auto-completes.
+    const story2 = await tasks.taskCreate(HUMAN, {
+      title: "Claimed story 2",
+      body: "",
+      project: dev,
+      kind: "story",
+    });
+    const child2 = await tasks.taskCreate(HUMAN, {
+      title: "Child 2",
+      body: "",
+      parent: story2.id,
+    });
+    await tasks.taskClaim(AGENT, { id: story2.id });
+    await tasks.taskClaim(OTHER, { id: child2.id });
+    await tasks.taskUpdate(OTHER, { id: child2.id, state: "done", result: "Done." });
+    expect((await task(story2.id)).state).toBe("claimed");
+
+    expect(await tasks.taskUpdate(AGENT, { id: story2.id, state: "open" })).toEqual({
+      id: story2.id,
+      state: "done",
+    });
+    expect((await task(story2.id)).state).toBe("done");
+
+    // Case 3: live lease expires after all children finish -> lease.expired is recorded, then parent + epic auto-complete.
+    const epic = await tasks.taskCreate(HUMAN, {
+      title: "Parent epic",
+      body: "",
+      project: dev,
+      kind: "epic",
+    });
+    const story3 = await tasks.taskCreate(HUMAN, {
+      title: "Claimed story 3",
+      body: "",
+      kind: "story",
+      parent: epic.id,
+    });
+    const child3 = await tasks.taskCreate(HUMAN, {
+      title: "Child 3",
+      body: "",
+      parent: story3.id,
+    });
+    await tasks.taskClaim(AGENT, { id: story3.id });
+    await tasks.taskClaim(OTHER, { id: child3.id });
+    await tasks.taskUpdate(OTHER, { id: child3.id, state: "done", result: "Done." });
+    expect((await task(story3.id)).state).toBe("claimed");
+    expect((await task(epic.id)).state).toBe("open");
+
+    const beforeExpiry = (await inbox.orient(AGENT)).inbox_cursor;
+    desk.clock.advance(20 * MIN);
+    await tasks.expireLeases();
+    expect((await task(story3.id)).state).toBe("done");
+    expect((await task(epic.id)).state).toBe("done");
+    const agentInbox = await inbox.inbox(AGENT, { since: beforeExpiry });
+    expect(agentInbox.events.map((e) => [e.kind, e.concept_id])).toEqual([
+      ["lease.expired", story3.id],
+    ]);
   });
 
   it("exports kind and parent in task: frontmatter without derived or lease fields", async () => {

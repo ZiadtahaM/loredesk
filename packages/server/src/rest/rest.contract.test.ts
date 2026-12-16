@@ -656,4 +656,168 @@ describe("REST API contract tests", () => {
     const traversal = await app.request("/../package.json");
     expect(traversal.status).toBe(404);
   });
+
+  it("supports concept ids ending in /history and /diff while keeping history and diff routes available", async () => {
+    const clock = createFakeClock("2026-12-16T11:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+    const app = createApp({ desk });
+
+    // Create concepts whose ids end in /history and /diff (2 versions each).
+    for (const id of ["company/history", "company/diff"]) {
+      const c1 = await req(app, "PUT", `/api/v1/concepts/${id}`, {
+        actor: "human:patryk",
+        body: { type: "Note", title: `${id} v1`, body: "Version 1" },
+      });
+      expect(c1.status).toBe(201);
+      const c2 = await req(app, "PUT", `/api/v1/concepts/${id}`, {
+        actor: "human:patryk",
+        headers: { "if-match": '"1"' },
+        body: { type: "Note", title: `${id} v2`, body: "Version 2" },
+      });
+      expect(c2.status).toBe(200);
+    }
+
+    // Normal unencoded GET returns the concept itself, as does encoded slash.
+    const histConceptRes = await req(app, "GET", "/api/v1/concepts/company/history", {
+      actor: "human:patryk",
+    });
+    expect(histConceptRes.status).toBe(200);
+    expect(histConceptRes.headers.get("etag")).toBe('"2"');
+    const histConcept = ConceptSchema.parse(await histConceptRes.json());
+    expect(histConcept).toMatchObject({ id: "company/history", version: 2, body: "Version 2" });
+
+    const histEncodedRes = await req(app, "GET", "/api/v1/concepts/company%2Fhistory", {
+      actor: "human:patryk",
+    });
+    expect(histEncodedRes.status).toBe(200);
+    expect(ConceptSchema.parse(await histEncodedRes.json()).id).toBe("company/history");
+
+    const histAsOfRes = await req(app, "GET", "/api/v1/concepts/company/history?as_of=c-1", {
+      actor: "human:patryk",
+    });
+    expect(histAsOfRes.status).toBe(200);
+    expect(ConceptSchema.parse(await histAsOfRes.json())).toMatchObject({
+      id: "company/history",
+      version: 1,
+      body: "Version 1",
+    });
+
+    const diffConceptRes = await req(app, "GET", "/api/v1/concepts/company/diff", {
+      actor: "human:patryk",
+    });
+    expect(diffConceptRes.status).toBe(200);
+    expect(diffConceptRes.headers.get("etag")).toBe('"2"');
+    const diffConcept = ConceptSchema.parse(await diffConceptRes.json());
+    expect(diffConcept).toMatchObject({ id: "company/diff", version: 2, body: "Version 2" });
+
+    const diffEncodedRes = await req(app, "GET", "/api/v1/concepts/company%2Fdiff", {
+      actor: "human:patryk",
+    });
+    expect(diffEncodedRes.status).toBe(200);
+    expect(ConceptSchema.parse(await diffEncodedRes.json()).id).toBe("company/diff");
+
+    // History and diff routes remain available for those concepts.
+    const histOfHist = ConceptHistoryOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/history/history", { actor: "human:patryk" })
+      ).json(),
+    );
+    expect(histOfHist.id).toBe("company/history");
+    expect(histOfHist.revisions.map((r) => r.version)).toEqual([2, 1]);
+
+    const diffOfHist = DiffOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/history/diff?from=1&to=2", {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(diffOfHist.id).toBe("company/history");
+    expect(diffOfHist.patch).toContain("Version 2");
+
+    const histOfDiff = ConceptHistoryOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/diff/history", { actor: "human:patryk" })
+      ).json(),
+    );
+    expect(histOfDiff.id).toBe("company/diff");
+    expect(histOfDiff.revisions.map((r) => r.version)).toEqual([2, 1]);
+
+    const diffOfDiff = DiffOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/diff/diff?from=1&to=2", {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(diffOfDiff.id).toBe("company/diff");
+    expect(diffOfDiff.patch).toContain("Version 2");
+
+    // When a parent concept `company` also exists, GET /company/diff returns the concept while ?from=&to= returns company's diff.
+    await req(app, "PUT", "/api/v1/concepts/company", {
+      actor: "human:patryk",
+      body: { type: "Note", body: "Company v1" },
+    });
+    await req(app, "PUT", "/api/v1/concepts/company", {
+      actor: "human:patryk",
+      headers: { "if-match": '"1"' },
+      body: { type: "Note", body: "Company v2" },
+    });
+    const companyDiffConcept = ConceptSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/diff", { actor: "human:patryk" })
+      ).json(),
+    );
+    expect(companyDiffConcept.id).toBe("company/diff");
+    const companyDiff = DiffOutputSchema.parse(
+      await (
+        await req(app, "GET", "/api/v1/concepts/company/diff?from=1&to=2", {
+          actor: "human:patryk",
+        })
+      ).json(),
+    );
+    expect(companyDiff.id).toBe("company");
+    expect(companyDiff.patch).toContain("Company v2");
+
+    // Non-existent /history falls through to NOT_FOUND; non-existent /diff without from/to returns 400.
+    const missingHist = await req(app, "GET", "/api/v1/concepts/company/missing/history", {
+      actor: "human:patryk",
+    });
+    expect(missingHist.status).toBe(404);
+    const missingDiffParams = await req(app, "GET", "/api/v1/concepts/company/missing/diff", {
+      actor: "human:patryk",
+    });
+    expect(missingDiffParams.status).toBe(400);
+
+    // Live-leased unassigned task events appear in GET /api/v1/inbox for the lease holder.
+    const created = TaskCreateOutputSchema.parse(
+      await (
+        await req(app, "POST", "/api/v1/tasks", {
+          actor: "human:patryk",
+          body: { title: "Leased inbox check", body: "Work this." },
+        })
+      ).json(),
+    );
+    await req(app, "POST", "/api/v1/tasks/claim", {
+      actor: "agent:sales",
+      body: { id: created.id },
+    });
+    const cursor = OrientOutputSchema.parse(
+      await (await req(app, "GET", "/api/v1/orient", { actor: "agent:sales" })).json(),
+    ).inbox_cursor;
+    await req(app, "PATCH", `/api/v1/tasks/${created.id}`, {
+      actor: "human:patryk",
+      body: { comment: "Ping from REST" },
+    });
+    const leasedInbox = InboxOutputSchema.parse(
+      await (
+        await req(app, "GET", `/api/v1/inbox?since=${cursor}`, { actor: "agent:sales" })
+      ).json(),
+    );
+    expect(leasedInbox.events.map((e) => [e.kind, e.concept_id])).toEqual([
+      ["task.commented", created.id],
+    ]);
+  });
 });

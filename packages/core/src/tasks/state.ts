@@ -18,7 +18,6 @@ export const TASK_TRANSITIONS: Readonly<
     expire: "open",
     block: "blocked",
     done: "done",
-    auto_complete: "done",
     cancel: "cancelled",
   },
   blocked: { block: "blocked", unblock: "open", cancel: "cancelled" },

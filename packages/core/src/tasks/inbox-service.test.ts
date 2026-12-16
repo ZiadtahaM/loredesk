@@ -90,6 +90,47 @@ describe("inbox", () => {
     expect(result.events[3]?.summary).toBe('The lease of agent:sales on "For sales" expired');
   });
 
+  it("includes events and comments for tasks the actor currently holds by a live lease", async () => {
+    const unassigned = await tasks.taskCreate(HUMAN, {
+      title: "Unassigned leased task",
+      body: "",
+    });
+    await tasks.taskClaim(AGENT, { id: unassigned.id });
+    const orientView = await inbox.orient(AGENT);
+    expect(orientView.my_open_tasks.map((t) => t.id)).toContain(unassigned.id);
+
+    // Another actor comments while AGENT holds the live lease (without being assignee or creator).
+    await tasks.taskUpdate(HUMAN, { id: unassigned.id, comment: "Check the latest terms." });
+    await tasks.taskUpdate(AGENT, { id: unassigned.id, comment: "On it!" });
+    await tasks.taskUpdate(OTHER, { id: unassigned.id, comment: "Also check EU VAT." });
+
+    const sinceClaim = await inbox.inbox(AGENT, { since: orientView.inbox_cursor });
+    expect(sinceClaim.events.map((e) => [e.kind, e.concept_id, e.actor])).toEqual([
+      ["task.commented", unassigned.id, HUMAN],
+      ["task.commented", unassigned.id, OTHER],
+    ]);
+    expect(sinceClaim.events[0]?.summary).toBe(
+      'human:patryk commented on "Unassigned leased task": Check the latest terms.',
+    );
+
+    // Full inbox without since also shows the task's events from other actors while the lease is live.
+    const full = await inbox.inbox(AGENT);
+    expect(full.events.map((e) => [e.kind, e.concept_id, e.actor])).toEqual([
+      ["task.created", unassigned.id, HUMAN],
+      ["task.commented", unassigned.id, HUMAN],
+      ["task.commented", unassigned.id, OTHER],
+    ]);
+
+    // Once the lease expires, AGENT no longer holds a live lease and stops receiving new comments.
+    desk.clock.advance(20 * MIN);
+    await tasks.taskUpdate(HUMAN, { id: unassigned.id, comment: "After lease expiry" });
+    const afterExpiry = await inbox.inbox(AGENT, { since: sinceClaim.next_cursor });
+    // Note: taskUpdate called expireLeases() first, so AGENT gets lease.expired, not the post-expiry comment.
+    expect(afterExpiry.events.map((e) => [e.kind, e.concept_id, e.actor])).toEqual([
+      ["lease.expired", unassigned.id, "system"],
+    ]);
+  });
+
   it("pages with limit and next_cursor", async () => {
     for (let i = 0; i < 5; i++)
       await tasks.taskCreate(HUMAN, { title: `t${i}`, body: "", assignee: AGENT });

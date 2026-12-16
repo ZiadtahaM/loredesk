@@ -405,20 +405,21 @@ export class ChangeService {
         if (!exists)
           throw new LoredeskError("NOT_FOUND", `Change ${target} does not exist`, { target });
         reverts = changeId;
-        const touched = await tx.all<{ concept_id: string; version: number }>(
-          "SELECT concept_id, version FROM concept_revisions WHERE change_id = ? ORDER BY concept_id",
+        const touched = await tx.all<{ concept_id: string; min_v: number; max_v: number }>(
+          `SELECT concept_id, MIN(version) AS min_v, MAX(version) AS max_v
+           FROM concept_revisions WHERE change_id = ? GROUP BY concept_id ORDER BY concept_id`,
           [changeId],
         );
         for (const t of touched) {
           const before =
-            t.version > 1 ? await loadRevisionState(tx, t.concept_id, t.version - 1) : undefined;
+            t.min_v > 1 ? await loadRevisionState(tx, t.concept_id, t.min_v - 1) : undefined;
           wanted.push({ id: t.concept_id, state: before ?? null });
           const latest = await tx.get<{ v: number }>(
             "SELECT MAX(version) AS v FROM concept_revisions WHERE concept_id = ?",
             [t.concept_id],
           );
           // ASSUMPTION: later edits are overwritten (and reported); they stay in history.
-          if ((latest?.v ?? 0) > t.version) overwritten.push(t.concept_id);
+          if ((latest?.v ?? 0) > t.max_v) overwritten.push(t.concept_id);
         }
       } else if (at?.[1] && at[2]) {
         const id = at[1];

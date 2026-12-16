@@ -202,14 +202,26 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       }
 
       const url = new URL(c.req.url);
+      const hasReadParams = url.searchParams.has("as_of") || url.searchParams.has("with_backlinks");
+      const hasDiffParams = url.searchParams.has("from") || url.searchParams.has("to");
+      const hasHistorySuffix = rawTail.endsWith("/history") && rawTail.length > "/history".length;
+      const hasDiffSuffix = rawTail.endsWith("/diff") && rawTail.length > "/diff".length;
 
-      if (rawTail.endsWith("/history") && rawTail.length > "/history".length) {
-        const id = decodePathParam(rawTail.slice(0, -"/history".length));
-        const revisions = await desk.changes.history(id);
-        return c.json({ id, revisions });
-      }
+      const tryReadConcept = async (id: string) => {
+        const withBacklinks = parseBoolParam(url.searchParams.get("with_backlinks") ?? undefined);
+        const asOf = url.searchParams.get("as_of") ?? undefined;
+        const result = await desk.changes.read(
+          stripUndefined({
+            ids: [id],
+            with_backlinks: withBacklinks,
+            as_of: asOf,
+          }),
+        );
+        return result.concepts[0];
+      };
 
-      if (rawTail.endsWith("/diff") && rawTail.length > "/diff".length) {
+      // Explicit diff query params (`from` / `to`) unambiguously select the diff sub-route.
+      if (hasDiffSuffix && hasDiffParams) {
         const id = decodePathParam(rawTail.slice(0, -"/diff".length));
         const from = parseIntParam("from", url.searchParams.get("from") ?? undefined);
         const to = parseIntParam("to", url.searchParams.get("to") ?? undefined);
@@ -219,19 +231,26 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         return c.json(await desk.changes.diff(id, from, to));
       }
 
-      const id = decodePathParam(rawTail);
-      const withBacklinks = parseBoolParam(url.searchParams.get("with_backlinks") ?? undefined);
-      const asOf = url.searchParams.get("as_of") ?? undefined;
-      const result = await desk.changes.read(
-        stripUndefined({
-          ids: [id],
-          with_backlinks: withBacklinks,
-          as_of: asOf,
-        }),
-      );
-      const concept = result.concepts[0];
+      const fullId = decodePathParam(rawTail);
+
+      // Treat trailing /history or /diff as sub-routes only when the full path is not an existing concept.
+      if ((hasHistorySuffix || hasDiffSuffix) && !hasReadParams) {
+        const existing = await tryReadConcept(fullId);
+        if (existing) {
+          c.header("ETag", `"${existing.version}"`);
+          return c.json(existing);
+        }
+        if (hasHistorySuffix) {
+          const id = decodePathParam(rawTail.slice(0, -"/history".length));
+          const revisions = await desk.changes.history(id);
+          return c.json({ id, revisions });
+        }
+        throw new TypeError("Query parameters 'from' and 'to' must be positive integers");
+      }
+
+      const concept = await tryReadConcept(fullId);
       if (!concept) {
-        throw new LoredeskError("NOT_FOUND", `${id} does not exist`, { id });
+        throw new LoredeskError("NOT_FOUND", `${fullId} does not exist`, { id: fullId });
       }
       c.header("ETag", `"${concept.version}"`);
       return c.json(concept);
