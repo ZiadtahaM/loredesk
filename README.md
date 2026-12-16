@@ -126,4 +126,4 @@ Built by a team of AI agents — see [who does what](TEAM.md).
 
 ## License
 
-MIT
+[MIT](LICENSE)
