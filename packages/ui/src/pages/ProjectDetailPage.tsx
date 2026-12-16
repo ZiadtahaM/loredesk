@@ -12,6 +12,7 @@ import {
 import { Link } from "../components/Link.js";
 import { Markdown } from "../components/Markdown.js";
 import { TopBar } from "../components/TopBar.js";
+import { TurningPages } from "../components/TurningPages.js";
 import type { ApiClient } from "../lib/api.js";
 import { ApiError } from "../lib/api.js";
 import {
@@ -322,7 +323,13 @@ export function ProjectDetailPage({ api, projectId, onTasksChanged }: ProjectDet
 
           {isBlocked && (
             <span class="badge badge-blocked">
-              {blockedActor ? `Blocked on ${blockedActor}` : "Blocked"}
+              {blockedActor ? (
+                <>
+                  Blocked on <span class="mono">{blockedActor}</span>
+                </>
+              ) : (
+                "Blocked"
+              )}
             </span>
           )}
 
@@ -348,7 +355,10 @@ export function ProjectDetailPage({ api, projectId, onTasksChanged }: ProjectDet
       <div class="page-body-flush">
         <TopBar breadcrumbs={[{ label: "Projects", href: "/projects" }, { label: projectId }]} />
         <div class="page-body">
-          <div class="card muted">Loading project...</div>
+          <div class="card muted ld-loading-state">
+            <TurningPages mode="loop" size={26} />
+            <span>Loading project...</span>
+          </div>
         </div>
       </div>
     );
@@ -686,16 +696,11 @@ export function ProjectDetailPage({ api, projectId, onTasksChanged }: ProjectDet
                   return (
                     <div key={ag.id} class="project-side-row">
                       <span class="row" style={{ gap: "7px", flexWrap: "nowrap", minWidth: 0 }}>
+                        <span class={`agent-dot agent-dot-${ag.status}`} />
                         <span
-                          class="agent-dot"
-                          style={{
-                            background:
-                              ag.status === "working"
-                                ? "var(--status-claimed)"
-                                : "var(--status-ready)",
-                          }}
-                        />
-                        <span class="mono" style={{ fontSize: "12px" }}>
+                          class="mono"
+                          style={{ fontSize: "12px", color: "var(--accent-text)" }}
+                        >
                           {ag.id}
                         </span>
                       </span>

@@ -156,7 +156,7 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
   - A valid `Authorization: Bearer <token>` is required on all `/api/v1/*` data routes and `/mcp`.
   - `X-Loredesk-Actor` is ignored (never sets identity, never causes an error on its own) and requests never fall back to `human:local`.
   - Missing, malformed, or invalid/revoked tokens fail with HTTP `401` and `{ "error": { "code": "UNAUTHORIZED", "message": "..." } }`. (In `local` mode, malformed or invalid Bearer tokens also fail with `401 UNAUTHORIZED`; `403 FORBIDDEN` is used for authenticated authorization denials such as publishing in draft-only mode and for local-mode HTTP security rejections.)
-  - `GET /api/v1/health` stays public in both modes and reports `{ ok: true, db, auth: "local" | "token" }` so clients can detect auth requirements without exposing desk data. Static web UI assets (`/`, `/assets/*`, SPA fallback) remain public while all `/api/v1/*` data routes require a token. **Limitation (v0.1):** the built-in web UI does not yet prompt for or send a Bearer token, so browser data requests return `401` in `token` mode; default local loopback mode is unaffected. Foreign `Host` and reverse-proxy headers are allowed in `token` mode so desks work behind reverse proxies and custom domains.
+  - `GET /api/v1/health` stays public in both modes and reports `{ ok: true, db, auth: "local" | "token" }` so clients can detect auth requirements without exposing desk data. Static web UI assets (`/`, `/assets/*`, SPA fallback) remain public while all `/api/v1/*` data routes require a token. In `token` mode, the built-in web UI checks `/api/v1/health`, prompts for an actor token, keeps it in `sessionStorage` for the browser tab (never in the URL or `localStorage`), and sends it as `Authorization: Bearer <token>`; `local` mode needs no login. Foreign `Host` and reverse-proxy headers are allowed in `token` mode so desks work behind reverse proxies and custom domains.
 
 #### External agent connect contract (OSS & Cloud)
 
@@ -996,7 +996,7 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
 | `POST` | `/api/v1/webhooks` | register webhook |
 
-MCP over HTTP is served at `/mcp` using the same auth resolver as REST. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in `token` mode, though v0.1's web UI does not yet send a Bearer token for API calls.
+MCP over HTTP is served at `/mcp` using the same auth resolver as REST. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in `token` mode, and the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls (`local` mode needs no login).
 
 Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id}` returns the concept when `{id}` itself is an existing concept (or when `as_of` / `with_backlinks` is passed), and treats trailing `/history` or `/diff` as the history or diff sub-route otherwise (supplying `from` and `to` always selects the diff sub-route; calling `/diff` without `from` and `to` returns `404 NOT_FOUND` when the concept does not exist and `400 INVALID_INPUT` when it does). To unambiguously request a concept's history or diff even when a child concept named `{id}/history` or `{id}/diff` exists, pass `?view=history` or `?view=diff&from=<v1>&to=<v2>` on `GET /api/v1/concepts/{id}`.
 
@@ -1166,9 +1166,9 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 ## Roadmap
 
-- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), OKF import/export, templates, web UI with local graph and Explore graph with time travel
+- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), OKF import/export, templates, web UI with token login for `token` mode, local graph and Explore graph with time travel
 - [ ] v0.2 graph modes – last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, usage heat
-- [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, draft-only mode, GitHub webhook recipe, web UI token login for `token` mode
+- [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, draft-only mode, GitHub webhook recipe
 - [ ] v0.3 – Loredesk Cloud on Cloudflare (D1)
 - [ ] Notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
 - [ ] Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key)

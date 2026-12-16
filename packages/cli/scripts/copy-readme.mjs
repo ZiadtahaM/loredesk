@@ -8,10 +8,22 @@ const dstPath = join(cliDir, "README.md");
 
 const replacements = [
   [
-    'src="docs/logo.png"',
-    'src="https://raw.githubusercontent.com/loredesk/loredesk/main/docs/logo.png"',
+    'src="docs/loredesk-icon-animated.svg"',
+    'src="https://raw.githubusercontent.com/loredesk/loredesk/main/docs/loredesk-icon-animated.svg"',
+  ],
+  [
+    'srcset="docs/loredesk-icon-indigo.svg"',
+    'srcset="https://raw.githubusercontent.com/loredesk/loredesk/main/docs/loredesk-icon-indigo.svg"',
   ],
   ["](docs/demo.gif)", "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/demo.gif)"],
+  [
+    "](docs/ui-my-tasks.png)",
+    "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/ui-my-tasks.png)",
+  ],
+  [
+    "](docs/ui-graph.png)",
+    "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/ui-graph.png)",
+  ],
   ["](docs/spec.md)", "](https://github.com/loredesk/loredesk/blob/main/docs/spec.md)"],
 ];
 

@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="docs/logo.png" width="64" height="64" alt="Loredesk">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/loredesk-icon-indigo.svg">
+  <img src="docs/loredesk-icon-animated.svg" width="64" height="64" alt="Loredesk">
+</picture>
 
 # Loredesk
 
@@ -90,6 +93,12 @@ An agent can ask a person and continue after the answer:
 Tasks can be assigned to `agent:*` or `human:*`. Claiming is leased, so two agents do not work the same task. Every write is a change with history, diff, and revert.
 
 Loredesk does not run agents and does not call an LLM. There are no API keys. Agents connect over MCP (stdio and HTTP) or the REST API.
+
+The web UI is optional. The same loop is available from the agent, over MCP or the REST API.
+
+![My tasks: an agent is waiting for a human decision on the ACME discount.](docs/ui-my-tasks.png)
+
+![Knowledge graph of concepts and the tasks linked to them.](docs/ui-graph.png)
 
 ## Specification
 

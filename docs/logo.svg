@@ -1,8 +1,2 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Loredesk">
-  <title>Loredesk — znak L</title>
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#4338ca"/>
-  <!-- L as the desk and the returning answer -->
-  <path d="M22 16 V42 Q22 48 28 48 H40" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- the question coming back: dot of the loop -->
-  <circle cx="43" cy="19" r="6" fill="#f2b36b"/>
-</svg>
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Loredesk"><rect width="48" height="48" rx="12" fill="#16161D"/><path d="M19.0 35.0 Q30 34 38 24" fill="none" stroke="#A9A8FF" stroke-opacity="0.45" stroke-width="2.4" stroke-linecap="round" transform="rotate(0.0 19.0 35.0)"/><path d="M19.0 35.0 Q29.5 31.5 38 20" fill="none" stroke="#A9A8FF" stroke-opacity="0.65" stroke-width="2.4" stroke-linecap="round" transform="rotate(0.0 19.0 35.0)"/><path d="M19.0 35.0 Q29 29 37.5 16" fill="none" stroke="#A9A8FF" stroke-opacity="0.85" stroke-width="2.5" stroke-linecap="round" transform="rotate(0.0 19.0 35.0)"/><path d="M19.0 35.0 Q14.5 29.5 11.5 23.5" fill="none" stroke="#A9A8FF" stroke-opacity="0.7" stroke-width="2.4" stroke-linecap="round" transform="rotate(0.0 19.0 35.0)"/><path d="M19.0 35.0 Q12.5 31 10 25.5" fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round"/><path d="M19.0 35.0 Q28 26.5 36.5 12.5" fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round"/></svg>

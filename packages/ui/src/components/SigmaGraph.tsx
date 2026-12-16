@@ -89,7 +89,7 @@ export interface SigmaGraphProps {
 const MONO_FONT_FAMILY =
   '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
 const SANS_FONT_FAMILY =
-  'Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  '"Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
 function computeFittedCameraState(
   instance: LoredeskSigma,
@@ -256,11 +256,11 @@ export function SigmaGraph({
 
     const g = instance.getGraph();
     const dark = isDarkRef.current;
-    const pageBg = dark ? "#111110" : "#ffffff";
+    const pageBg = dark ? "#0e0e12" : "#ffffff";
     const selId = selectedNodeIdRef.current;
     const hovId = hoveredNodeRef.current;
 
-    // 1. Draw crisp concentric selection / hover ring matching mockup style
+    // 1. Draw crisp concentric selection / hover ring matching design system
     const drawNodeRing = (nodeId: string, strong: boolean) => {
       if (!g.hasNode(nodeId)) return;
       const attrs = g.getNodeAttributes(nodeId);
@@ -278,15 +278,11 @@ export function SigmaGraph({
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, r + (isCompact ? 3.8 : 4.8), 0, Math.PI * 2);
       ctx.strokeStyle = strong
-        ? dark
-          ? "#818cf8"
-          : isCompact
-            ? "#4f46e5"
-            : attrs.color || "#4f46e5"
+        ? "#5b5bd6"
         : dark
-          ? "rgba(237, 237, 234, 0.55)"
-          : "rgba(27, 26, 23, 0.35)";
-      ctx.lineWidth = strong ? (isCompact ? 1.75 : 2) : 1.5;
+          ? "rgba(237, 237, 242, 0.55)"
+          : "rgba(22, 22, 29, 0.35)";
+      ctx.lineWidth = strong ? (isCompact ? 2 : 2.5) : 1.5;
       ctx.stroke();
       ctx.restore();
     };
@@ -468,11 +464,11 @@ export function SigmaGraph({
         ownNodeMargin: 2,
       });
 
-      const haloFill = dark ? "rgba(17, 17, 16, 0.88)" : "rgba(255, 255, 255, 0.92)";
-      const haloStroke = dark ? "rgba(17, 17, 16, 0.96)" : "rgba(255, 255, 255, 0.96)";
-      const hoverBg = dark ? "#1f1f1d" : "#ffffff";
-      const hoverBorder = dark ? "#4a4a46" : "#c7cbfe";
-      const textInk = dark ? "#ededea" : "#1b1a17";
+      const haloFill = dark ? "rgba(14, 14, 18, 0.88)" : "rgba(255, 255, 255, 0.92)";
+      const haloStroke = dark ? "rgba(14, 14, 18, 0.96)" : "rgba(255, 255, 255, 0.96)";
+      const hoverBg = dark ? "#16161c" : "#ffffff";
+      const hoverBorder = dark ? "#36347a" : "#dcdbf8";
+      const textInk = dark ? "#ededf2" : "#16161d";
 
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -496,16 +492,9 @@ export function SigmaGraph({
         const bh = Math.min(height - 6 - by, item.box.bottom - item.box.top + extraPadY * 2);
 
         if (isHoveredItem) {
-          ctx.save();
-          ctx.shadowColor = dark ? "rgba(0, 0, 0, 0.55)" : "rgba(20, 20, 18, 0.16)";
-          ctx.shadowBlur = 8;
-          ctx.shadowOffsetY = 2;
           drawRoundedRect(ctx, bx, by, bw, bh, 5);
           ctx.fillStyle = hoverBg;
           ctx.fill();
-          ctx.restore();
-
-          drawRoundedRect(ctx, bx, by, bw, bh, 5);
           ctx.strokeStyle = hoverBorder;
           ctx.lineWidth = 1;
           ctx.stroke();
@@ -651,12 +640,12 @@ export function SigmaGraph({
     });
 
     // Draw lower-priority labels first so emphasized/hovered labels always sit cleanly on top
-    const haloFill = dark ? "rgba(17, 17, 16, 0.88)" : "rgba(255, 255, 255, 0.90)";
-    const haloStroke = dark ? "rgba(17, 17, 16, 0.96)" : "rgba(255, 255, 255, 0.96)";
-    const hoverBorder = dark ? "#3a3a36" : "#d5d4ce";
-    const textInk = dark ? "#ededea" : "#1b1a17";
+    const haloFill = dark ? "rgba(14, 14, 18, 0.88)" : "rgba(255, 255, 255, 0.90)";
+    const haloStroke = dark ? "rgba(14, 14, 18, 0.96)" : "rgba(255, 255, 255, 0.96)";
+    const hoverBorder = dark ? "#2e2e37" : "#e2e2e8";
+    const textInk = dark ? "#ededf2" : "#16161d";
     // Non-neighbor labels stay clearly readable (~75% contrast of normal text) instead of fading out
-    const mutedTextInk = dark ? "#b8b8b2" : "#4b4a45";
+    const mutedTextInk = dark ? "#b4b4be" : "#4a4a55";
 
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -741,11 +730,9 @@ export function SigmaGraph({
               cursor: "pointer",
               shape: { attribute: "shape", defaultValue: "circle" },
               labelColor: (_attrs, _state, graphState) =>
-                graphState.isDark ? "#EDEDEA" : "#1B1A17",
+                graphState.isDark ? "#ededf2" : "#16161d",
               labelFont: (_attrs, _state, graphState) =>
-                graphState.monoLabels
-                  ? MONO_FONT_FAMILY
-                  : 'Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                graphState.monoLabels ? MONO_FONT_FAMILY : SANS_FONT_FAMILY,
               labelSize: (_attrs, _state, graphState) => (graphState.monoLabels ? 11.5 : 12),
               labelPosition: (_attrs, _state, graphState) =>
                 graphState.monoLabels ? "below" : "right",
@@ -764,9 +751,9 @@ export function SigmaGraph({
                   ? "visible"
                   : "hidden",
               backdropColor: (_attrs, _state, graphState) =>
-                graphState.isDark ? "#1A1A19" : "#FFFFFF",
+                graphState.isDark ? "#16161c" : "#ffffff",
               backdropBorderColor: (_attrs, _state, graphState) =>
-                graphState.isDark ? "#2A2A28" : "#E6E5E1",
+                graphState.isDark ? "#26262e" : "#e6e6eb",
               depth: (_attrs, state) =>
                 state.isHovered || state.isHighlighted ? "topNodes" : "nodes",
               opacity: (_attrs, state, graphState) =>
@@ -774,9 +761,7 @@ export function SigmaGraph({
                 graphState.hasHighlighted &&
                 !state.isHighlighted &&
                 !state.isHovered
-                  ? graphState.isDark
-                    ? 0.82
-                    : 0.8
+                  ? 0.6
                   : 1,
             },
             edges: {
@@ -784,15 +769,11 @@ export function SigmaGraph({
               size: (attrs, state) =>
                 state.isHighlighted ? Math.max(1.75, attrs.size * 1.6) : attrs.size,
               color: (attrs, state, graphState) => {
-                if (state.isHighlighted) return graphState.isDark ? "#818cf8" : "#4f46e5";
+                if (state.isHighlighted) return "#5b5bd6";
                 if (graphState.isDark) {
-                  return attrs.crossFolder
-                    ? "#282826"
-                    : attrs.weight >= 0.75
-                      ? "#4a4a46"
-                      : "#3a3a36";
+                  return attrs.crossFolder ? "#26262e" : "#33333d";
                 }
-                if (attrs.crossFolder) return "#e2e5eb";
+                if (attrs.crossFolder) return "#e6e6eb";
                 return attrs.color;
               },
               opacity: (attrs, state, graphState) =>
