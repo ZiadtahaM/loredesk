@@ -1,6 +1,8 @@
 <div align="center">
 
-# 📚 Loredesk
+<img src="docs/logo.png" width="64" height="64" alt="Loredesk">
+
+# Loredesk
 
 **The shared brain and task desk for your AI agents and your team.**
 

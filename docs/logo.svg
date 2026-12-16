@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Loredesk">
+  <title>Loredesk — znak L</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#4338ca"/>
+  <!-- L as the desk and the returning answer -->
+  <path d="M22 16 V42 Q22 48 28 48 H40" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- the question coming back: dot of the loop -->
+  <circle cx="43" cy="19" r="6" fill="#f2b36b"/>
+</svg>
