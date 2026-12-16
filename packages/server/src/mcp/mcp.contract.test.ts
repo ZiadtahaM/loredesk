@@ -439,7 +439,7 @@ describe("MCP contract tests", () => {
       error: { code: "INVALID_ID" },
     });
 
-    // Invalid Bearer token returns 403 FORBIDDEN
+    // Invalid Bearer token returns 401 UNAUTHORIZED
     const badTokenRes = await fetch(`${running.url}/mcp`, {
       method: "POST",
       headers: {
@@ -448,10 +448,134 @@ describe("MCP contract tests", () => {
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
-    expect(badTokenRes.status).toBe(403);
+    expect(badTokenRes.status).toBe(401);
     expect((await badTokenRes.json()) as { error: { code: string } }).toMatchObject({
-      error: { code: "FORBIDDEN" },
+      error: { code: "UNAUTHORIZED" },
     });
+
+    // Bearer token beats x-loredesk-actor even in local mode
+    const spoofTransport = new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${registered.token}`,
+          [ACTOR_HEADER]: "human:spoof",
+        },
+      },
+    });
+    const spoofClient = new Client({ name: "spoof-test", version: "0.1.0" });
+    await spoofClient.connect(spoofTransport);
+    cleanups.push(() => spoofClient.close());
+    expect((await callOk(spoofClient, "orient", {})).actor).toBe("agent:token-bot");
+  });
+
+  it("enforces token mode on /mcp for --require-token and non-loopback binds and requires tokens in stdio proxy", async () => {
+    // 1. Loopback server with requireToken: true
+    const tokenServer = await startNodeServer({
+      dbPath: ":memory:",
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => tokenServer.close());
+    expect(tokenServer.authMode).toBe("token");
+
+    // 2. Non-loopback bind automatically enters token mode
+    const netServer = await startNodeServer({
+      dbPath: ":memory:",
+      host: "0.0.0.0",
+      port: 0,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => netServer.close());
+    expect(netServer.authMode).toBe("token");
+
+    const netBaseUrl = `http://127.0.0.1:${netServer.port}`;
+    const netHealth = await fetch(`${netBaseUrl}/api/v1/health`);
+    expect(netHealth.status).toBe(200);
+    expect(await netHealth.json()).toMatchObject({ ok: true, auth: "token" });
+
+    // Both servers reject missing token and header-only identity on /mcp with 401 UNAUTHORIZED
+    for (const baseUrl of [tokenServer.url, netBaseUrl]) {
+      const noAuth = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(noAuth.status).toBe(401);
+      expect(ErrorEnvelopeSchema.parse(await noAuth.json()).error.code).toBe("UNAUTHORIZED");
+
+      const headerOnly = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [ACTOR_HEADER]: "agent:spoof",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(headerOnly.status).toBe(401);
+      expect(ErrorEnvelopeSchema.parse(await headerOnly.json()).error.code).toBe("UNAUTHORIZED");
+    }
+
+    // Valid Bearer token maps to token's actor even when x-loredesk-actor names someone else
+    const issued = await tokenServer.desk.actors.issueToken("agent:remote");
+    const token = issued.token ?? "";
+
+    const httpTransport = new StreamableHTTPClientTransport(new URL(`${tokenServer.url}/mcp`), {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${token}`,
+          [ACTOR_HEADER]: "human:spoof",
+        },
+      },
+    });
+    const httpClient = new Client({ name: "remote-http", version: "0.1.0" });
+    await httpClient.connect(httpTransport);
+    cleanups.push(() => httpClient.close());
+    expect((await callOk(httpClient, "orient", {})).actor).toBe("agent:remote");
+
+    // Stdio proxy without token fails clearly with an actionable message
+    const [, sFailTransport] = InMemoryTransport.createLinkedPair();
+    await expect(
+      startStdioMcp({
+        url: tokenServer.url,
+        actor: "agent:remote",
+        transport: sFailTransport,
+      }),
+    ).rejects.toThrow(/requires an actor token.*loredesk connect agent:remote --url/i);
+
+    // Stdio proxy with invalid token fails clearly without leaking the token
+    const [, sBadTransport] = InMemoryTransport.createLinkedPair();
+    const badToken = "ld_secret_wrong_token_12345";
+    let badErr: Error | undefined;
+    try {
+      await startStdioMcp({
+        url: tokenServer.url,
+        token: badToken,
+        transport: sBadTransport,
+      });
+    } catch (error) {
+      badErr = error as Error;
+    }
+    expect(badErr).toBeInstanceOf(Error);
+    expect(badErr?.message).toMatch(/401|Unauthorized/i);
+    expect(badErr?.message).not.toContain(badToken);
+
+    // Stdio proxy with valid token works (even without --as!)
+    const [cOkTransport, sOkTransport] = InMemoryTransport.createLinkedPair();
+    const handle = await startStdioMcp({
+      url: tokenServer.url,
+      token,
+      transport: sOkTransport,
+    });
+    cleanups.push(() => handle.close());
+    expect(handle.mode).toBe("proxy");
+
+    const proxyClient = new Client({ name: "proxy-token-client", version: "0.1.0" });
+    await proxyClient.connect(cOkTransport);
+    cleanups.push(() => proxyClient.close());
+    const orient = await callOk(proxyClient, "orient", {});
+    expect(orient.actor).toBe("agent:remote");
   });
 
   it("single-writer stdio proxies to an existing server and only starts embedded when none exists", async () => {

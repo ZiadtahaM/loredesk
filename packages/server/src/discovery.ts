@@ -1,10 +1,23 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import type { AuthMode } from "./actor.js";
 
 export interface ServerDiscoveryInfo {
   url: string;
   pid: number;
   db: string;
+  auth?: AuthMode;
+}
+
+export interface ServerHealthInfo {
+  ok: true;
+  db?: string;
+  auth?: AuthMode;
+}
+
+export interface RunningServerInfo {
+  url: string;
+  auth?: AuthMode;
 }
 
 export interface FindRunningServerOptions {
@@ -15,6 +28,10 @@ export interface FindRunningServerOptions {
 }
 
 const DEFAULT_PROBE_TIMEOUT_MS = 500;
+
+function parseAuthMode(value: unknown): AuthMode | undefined {
+  return value === "local" || value === "token" ? value : undefined;
+}
 
 /** Sidecar discovery file written next to a file-backed SQLite database while a server runs. */
 export function discoveryFilePath(dbPath: string): string | undefined {
@@ -45,12 +62,15 @@ export async function removeServerDiscovery(dbPath: string, expectedUrl?: string
   }
 }
 
-/** Checks `/api/v1/health` and optionally verifies the server owns the expected database file. */
-export async function probeServerHealth(
+/**
+ * Checks `/api/v1/health`, returning non-sensitive server info (`db`, `auth`)
+ * and optionally verifying the server owns the expected database file.
+ */
+export async function probeServerInfo(
   url: string,
   expectedDb?: string,
   timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
-): Promise<boolean> {
+): Promise<ServerHealthInfo | undefined> {
   const base = url.replace(/\/+$/, "");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -60,33 +80,54 @@ export async function probeServerHealth(
       method: "GET",
       signal: controller.signal,
     });
-    if (!res.ok) return false;
-    const data = (await res.json()) as { ok?: unknown; db?: unknown };
-    if (data.ok !== true) return false;
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as { ok?: unknown; db?: unknown; auth?: unknown };
+    if (data.ok !== true) return undefined;
     if (expectedDb !== undefined && expectedDb !== ":memory:") {
-      return typeof data.db === "string" && resolve(data.db) === resolve(expectedDb);
+      if (typeof data.db !== "string" || resolve(data.db) !== resolve(expectedDb)) {
+        return undefined;
+      }
     }
-    return true;
+    const auth = parseAuthMode(data.auth);
+    return {
+      ok: true,
+      ...(typeof data.db === "string" ? { db: data.db } : {}),
+      ...(auth !== undefined ? { auth } : {}),
+    };
   } catch {
-    return false;
+    return undefined;
   } finally {
     clearTimeout(timer);
   }
 }
 
+/** Checks `/api/v1/health` and optionally verifies the server owns the expected database file. */
+export async function probeServerHealth(
+  url: string,
+  expectedDb?: string,
+  timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+  return (await probeServerInfo(url, expectedDb, timeoutMs)) !== undefined;
+}
+
 /**
- * Finds a live Loredesk HTTP server serving the target database, checking:
+ * Finds a live Loredesk HTTP server serving the target database (including its reported auth mode), checking:
  * 1. Explicit `url` (if provided)
  * 2. `<dbPath>.server.json` sidecar written by a running server
  * 3. `http://127.0.0.1:<port>` (when `port` is given)
  */
-export async function findRunningServer(
+export async function findRunningServerInfo(
   options: FindRunningServerOptions,
-): Promise<string | undefined> {
+): Promise<RunningServerInfo | undefined> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   if (options.url !== undefined) {
     const normalized = options.url.replace(/\/+$/, "");
-    return (await probeServerHealth(normalized, undefined, timeoutMs)) ? normalized : undefined;
+    const info = await probeServerInfo(normalized, undefined, timeoutMs);
+    if (!info) return undefined;
+    return {
+      url: normalized,
+      ...(info.auth !== undefined ? { auth: info.auth } : {}),
+    };
   }
 
   const dbPath = options.dbPath;
@@ -97,8 +138,13 @@ export async function findRunningServer(
         const parsed = JSON.parse(await readFile(sidecar, "utf8")) as Partial<ServerDiscoveryInfo>;
         if (typeof parsed.url === "string") {
           const normalized = parsed.url.replace(/\/+$/, "");
-          if (await probeServerHealth(normalized, dbPath, timeoutMs)) {
-            return normalized;
+          const info = await probeServerInfo(normalized, dbPath, timeoutMs);
+          if (info) {
+            const auth = info.auth ?? parseAuthMode(parsed.auth);
+            return {
+              url: normalized,
+              ...(auth !== undefined ? { auth } : {}),
+            };
           }
         }
       } catch {
@@ -109,10 +155,24 @@ export async function findRunningServer(
 
   if (options.port !== undefined) {
     const candidate = `http://127.0.0.1:${options.port}`;
-    if (await probeServerHealth(candidate, dbPath, timeoutMs)) {
-      return candidate;
+    const info = await probeServerInfo(candidate, dbPath, timeoutMs);
+    if (info) {
+      return {
+        url: candidate,
+        ...(info.auth !== undefined ? { auth: info.auth } : {}),
+      };
     }
   }
 
   return undefined;
+}
+
+/**
+ * Finds the URL of a live Loredesk HTTP server serving the target database.
+ */
+export async function findRunningServer(
+  options: FindRunningServerOptions,
+): Promise<string | undefined> {
+  const found = await findRunningServerInfo(options);
+  return found?.url;
 }

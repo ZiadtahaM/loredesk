@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { serve } from "@hono/node-server";
 import { type AgentWriteMode, type Clock, type Desk, openDesk } from "@loredesk/core";
 import type { Hono } from "hono";
+import { type AuthMode, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
 import { removeServerDiscovery, writeServerDiscovery } from "./discovery.js";
 
@@ -16,6 +17,10 @@ export interface StartNodeServerOptions {
   clock?: Clock;
   agentWrites?: AgentWriteMode;
   defaultActor?: string;
+  /** Require Bearer token auth even on loopback hosts (e.g. behind a reverse proxy or tunnel). */
+  requireToken?: boolean;
+  /** Explicit auth mode (non-loopback hosts and `requireToken: true` still force `"token"`). */
+  authMode?: AuthMode;
   /** Directory containing built static web UI (`index.html`), or `false` to disable. */
   uiDir?: string | false;
   /** Write `<dbPath>.server.json` for single-writer stdio MCP discovery (default true for file DBs). */
@@ -27,9 +32,28 @@ export interface RunningNodeServer {
   readonly host: string;
   readonly port: number;
   readonly dbPath: string;
+  readonly authMode: AuthMode;
   readonly desk: Desk;
   readonly app: Hono;
   close(): Promise<void>;
+}
+
+function formatHostForUrl(host: string): string {
+  const trimmed = host.trim();
+  if (trimmed.includes(":") && !trimmed.startsWith("[")) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
+function discoveryHostFor(host: string): string {
+  const normalized = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (normalized === "0.0.0.0") return "127.0.0.1";
+  if (normalized === "::") return "[::1]";
+  return formatHostForUrl(host);
 }
 
 /**
@@ -43,6 +67,11 @@ export async function startNodeServer(
   const requestedPort = options.port ?? 4747;
   const rawDbPath = options.dbPath ?? (options.desk ? ":memory:" : "./lore.db");
   const dbPath = rawDbPath === ":memory:" ? ":memory:" : resolve(rawDbPath);
+  const authMode = resolveAuthMode({
+    host,
+    ...(options.requireToken !== undefined ? { requireToken: options.requireToken } : {}),
+    ...(options.authMode !== undefined ? { authMode: options.authMode } : {}),
+  });
 
   const ownsDesk = options.desk === undefined;
   const desk =
@@ -56,6 +85,7 @@ export async function startNodeServer(
   const app = createApp({
     desk,
     dbPath,
+    authMode,
     ...(options.defaultActor !== undefined ? { defaultActor: options.defaultActor } : {}),
     ...(options.uiDir !== undefined ? { uiDir: options.uiDir } : {}),
   });
@@ -84,10 +114,16 @@ export async function startNodeServer(
     throw error;
   }
 
-  const url = `http://${host}:${actualPort}`;
+  const url = `http://${formatHostForUrl(host)}:${actualPort}`;
+  const discoveryUrl = `http://${discoveryHostFor(host)}:${actualPort}`;
   const useDiscovery = (options.writeDiscovery ?? true) && dbPath !== ":memory:";
   if (useDiscovery) {
-    await writeServerDiscovery(dbPath, { url, pid: process.pid, db: dbPath });
+    await writeServerDiscovery(dbPath, {
+      url: discoveryUrl,
+      pid: process.pid,
+      db: dbPath,
+      auth: authMode,
+    });
   }
 
   let closed = false;
@@ -96,7 +132,7 @@ export async function startNodeServer(
     closed = true;
     stopSweep();
     if (useDiscovery) {
-      await removeServerDiscovery(dbPath, url);
+      await removeServerDiscovery(dbPath, discoveryUrl);
     }
     await new Promise<void>((resolveClose) => {
       server.close(() => resolveClose());
@@ -109,5 +145,5 @@ export async function startNodeServer(
     }
   };
 
-  return { url, host, port: actualPort, dbPath, desk, app, close };
+  return { url, host, port: actualPort, dbPath, authMode, desk, app, close };
 }

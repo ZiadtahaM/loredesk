@@ -26,7 +26,7 @@ describe("@loredesk/client", () => {
     const sales = createClient({ baseUrl: server.url, actor: "agent:sales" });
     const patryk = sales.as("human:patryk");
 
-    expect(await sales.health()).toEqual({ ok: true, db: ":memory:" });
+    expect(await sales.health()).toEqual({ ok: true, db: ":memory:", auth: "local" });
 
     // Write + update (If-Match) + conflict
     const w1 = await sales.write({
@@ -148,9 +148,23 @@ describe("@loredesk/client", () => {
     expect(tar).toContain("without approval");
   });
 
-  it("authenticates with bearer token", async () => {
-    const server = await startNodeServer({ dbPath: ":memory:", port: 0, writeDiscovery: false });
+  it("authenticates with bearer token and rejects unauthenticated requests in token mode", async () => {
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      requireToken: true,
+      writeDiscovery: false,
+    });
     cleanups.push(() => server.close());
+
+    expect(server.authMode).toBe("token");
+    const anon = createClient({ baseUrl: server.url, actor: "agent:spoof" });
+    expect(await anon.health()).toEqual({ ok: true, db: ":memory:", auth: "token" });
+    await expect(anon.orient()).rejects.toMatchObject({
+      name: "LoredeskClientError",
+      status: 401,
+      code: "UNAUTHORIZED",
+    } satisfies Partial<LoredeskClientError>);
 
     const actor = await server.desk.actors.addActor("agent:sleeper", { withToken: true });
     const client = createClient({ baseUrl: server.url, token: actor.token ?? "" });

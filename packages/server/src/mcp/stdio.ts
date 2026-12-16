@@ -6,13 +6,13 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ACTOR_HEADER } from "../actor.js";
-import { findRunningServer } from "../discovery.js";
+import { findRunningServerInfo } from "../discovery.js";
 import { startNodeServer } from "../node-server.js";
 import { createMcpServer, MCP_SERVER_NAME, MCP_SERVER_VERSION } from "./server.js";
 
 export interface McpProxyOptions {
   serverUrl: string;
-  actor: string;
+  actor?: string;
   token?: string;
   version?: string;
 }
@@ -22,20 +22,54 @@ export interface McpProxyHandle {
   close(): Promise<void>;
 }
 
+function tokenRequiredError(serverUrl: string, actor?: string): Error {
+  const actorArg = actor ?? "<actor>";
+  const baseUrl = serverUrl.replace(/\/+$/, "");
+  return new Error(
+    `This desk requires an actor token. Run 'loredesk connect ${actorArg} --url ${baseUrl}' on the desk host and pass --token or set LOREDESK_TOKEN.`,
+  );
+}
+
+function invalidTokenError(serverUrl: string, actor?: string): Error {
+  const actorArg = actor ?? "<actor>";
+  const baseUrl = serverUrl.replace(/\/+$/, "");
+  return new Error(
+    `Authentication failed (401 Unauthorized): invalid or revoked actor token. Run 'loredesk connect ${actorArg} --url ${baseUrl} --rotate' on the desk host to issue a new token.`,
+  );
+}
+
+function isUnauthorizedError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (code === 401 || code === "UNAUTHORIZED") return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b401\b|\bUNAUTHORIZED\b|Unauthorized/i.test(message);
+}
+
 /**
  * Creates a local MCP Server that forwards all tool calls to a running Loredesk
  * HTTP server over Streamable HTTP (`/mcp`), so stdio agents never open SQLite directly.
  */
 export async function createMcpProxyServer(options: McpProxyOptions): Promise<McpProxyHandle> {
-  const actor = parseActorId(options.actor).id;
-  const mcpUrl = new URL(
-    "/mcp",
-    options.serverUrl.endsWith("/") ? options.serverUrl : `${options.serverUrl}/`,
-  );
+  const token = options.token?.trim() || undefined;
+  const actor =
+    options.actor !== undefined && options.actor.trim() !== ""
+      ? parseActorId(options.actor).id
+      : undefined;
 
-  const headers: Record<string, string> = { [ACTOR_HEADER]: actor };
-  if (options.token !== undefined && options.token.trim() !== "") {
-    headers.authorization = `Bearer ${options.token.trim()}`;
+  if (token === undefined && actor === undefined) {
+    throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
+  }
+
+  const baseUrl = options.serverUrl.replace(/\/+$/, "");
+  const mcpUrl = new URL(`${baseUrl}/mcp`);
+
+  const headers: Record<string, string> = {};
+  if (token !== undefined) {
+    headers.authorization = `Bearer ${token}`;
+  } else if (actor !== undefined) {
+    headers[ACTOR_HEADER] = actor;
   }
 
   const clientTransport = new StreamableHTTPClientTransport(mcpUrl, {
@@ -45,7 +79,16 @@ export async function createMcpProxyServer(options: McpProxyOptions): Promise<Mc
     name: `${MCP_SERVER_NAME}-stdio-proxy`,
     version: options.version ?? MCP_SERVER_VERSION,
   });
-  await client.connect(clientTransport);
+  try {
+    await client.connect(clientTransport);
+  } catch (error) {
+    if (isUnauthorizedError(error)) {
+      throw token === undefined
+        ? tokenRequiredError(options.serverUrl, actor)
+        : invalidTokenError(options.serverUrl, actor);
+    }
+    throw error;
+  }
 
   const server = new Server(
     { name: MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION },
@@ -82,7 +125,8 @@ export async function createMcpProxyServer(options: McpProxyOptions): Promise<Mc
 }
 
 export interface StartStdioMcpOptions {
-  actor: string;
+  /** Actor id (required in local mode without a bearer token; optional when proxying with `--token`). */
+  actor?: string;
   dbPath?: string;
   /** Explicit server URL; when set, always proxies and never opens SQLite. */
   url?: string;
@@ -105,35 +149,51 @@ export interface StdioMcpHandle {
  * Starts Loredesk MCP over stdio using single-writer discovery:
  * - If a server is already running for this database (or `--url` is given),
  *   proxies to it over HTTP without opening SQLite.
- * - Otherwise starts an embedded HTTP server on 127.0.0.1:0 so subsequent
+ * - If the target server requires token auth and no token was given, fails immediately
+ *   with an actionable message instead of relying on `X-Loredesk-Actor`.
+ * - Otherwise starts an embedded local HTTP server on 127.0.0.1:0 so subsequent
  *   `loredesk mcp` processes proxy to it instead of contending on the SQLite lock.
  */
 export async function startStdioMcp(options: StartStdioMcpOptions): Promise<StdioMcpHandle> {
-  const actor = parseActorId(options.actor).id;
+  const token = options.token?.trim() || undefined;
+  const actor =
+    options.actor !== undefined && options.actor.trim() !== ""
+      ? parseActorId(options.actor).id
+      : undefined;
   const dbPath = options.dbPath ?? "./lore.db";
   const transport = options.transport ?? new StdioServerTransport();
 
-  const runningUrl = await findRunningServer({
+  const running = await findRunningServerInfo({
     ...(options.url !== undefined ? { url: options.url } : { dbPath }),
     ...(options.port !== undefined ? { port: options.port } : {}),
   });
 
-  if (options.url !== undefined && runningUrl === undefined) {
+  if (options.url !== undefined && running === undefined) {
     throw new Error(`No Loredesk server reachable at ${options.url}`);
   }
 
-  if (runningUrl !== undefined) {
+  if (running !== undefined) {
+    if (running.auth === "token" && token === undefined) {
+      throw tokenRequiredError(running.url, actor);
+    }
+    if (token === undefined && actor === undefined) {
+      throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
+    }
     const proxy = await createMcpProxyServer({
-      serverUrl: runningUrl,
-      actor,
-      ...(options.token !== undefined ? { token: options.token } : {}),
+      serverUrl: running.url,
+      ...(actor !== undefined ? { actor } : {}),
+      ...(token !== undefined ? { token } : {}),
     });
     await proxy.server.connect(transport);
     return {
       mode: "proxy",
-      serverUrl: runningUrl,
+      serverUrl: running.url,
       close: () => proxy.close(),
     };
+  }
+
+  if (actor === undefined) {
+    throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
   }
 
   const embedded = await startNodeServer({

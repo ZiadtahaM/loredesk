@@ -6,3 +6,12 @@ export {
   formatStartupBanner,
   runCli,
 } from "./cli.js";
+export {
+  buildLocalConnectOutput,
+  buildRemoteConnectOutput,
+  type ConnectOutput,
+  type ConnectSnippets,
+  formatConnectText,
+  normalizeBaseUrl,
+  resolveCustomDbPath,
+} from "./connect.js";

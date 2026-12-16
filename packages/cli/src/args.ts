@@ -9,6 +9,7 @@ export interface CliConfig {
   agentWrites: AgentWriteMode;
   url: string | undefined;
   token: string | undefined;
+  requireToken: boolean;
 }
 
 export interface ParsedCli {
@@ -20,8 +21,10 @@ export interface ParsedCli {
     version: boolean;
     json: boolean;
     printToken: boolean;
+    rotate: boolean;
     mine: boolean;
     includeDrafts: boolean;
+    explicitDb: string | undefined;
     asOf: string | undefined;
     defaultType: string | undefined;
     onExisting: string | undefined;
@@ -49,6 +52,14 @@ function parseAgentWrites(raw: string | undefined): AgentWriteMode {
   throw new Error(`Invalid --agent-writes value: '${raw}' (expected 'draft' or 'published')`);
 }
 
+function parseBooleanEnv(name: string, raw: string | undefined): boolean {
+  if (raw === undefined || raw.trim() === "") return false;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes") return true;
+  if (normalized === "0" || normalized === "false" || normalized === "no") return false;
+  throw new Error(`Invalid ${name} value: '${raw}' (expected 1/true or 0/false)`);
+}
+
 /**
  * Parses CLI argv with `LOREDESK_*` environment variable fallbacks.
  * Flags always override environment variables.
@@ -71,6 +82,8 @@ export function parseCliArgs(
       "agent-writes": { type: "string" },
       url: { type: "string" },
       token: { type: "string" },
+      "require-token": { type: "boolean", default: false },
+      rotate: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       "print-token": { type: "boolean", default: false },
       mine: { type: "boolean", default: false },
@@ -85,15 +98,19 @@ export function parseCliArgs(
 
   const command = positionals[0] ?? "serve";
   const restPositionals = positionals.length > 0 ? positionals.slice(1) : [];
+  const explicitDb = values.db ?? env.LOREDESK_DB;
 
   const config: CliConfig = {
-    dbPath: values.db ?? env.LOREDESK_DB ?? "./lore.db",
+    dbPath: explicitDb ?? "./lore.db",
     port: parsePort(values.port ?? env.LOREDESK_PORT, 4747),
     host: values.host ?? env.LOREDESK_HOST ?? "127.0.0.1",
     actor: values.as ?? env.LOREDESK_AS,
     agentWrites: parseAgentWrites(values["agent-writes"] ?? env.LOREDESK_AGENT_WRITES),
     url: values.url ?? env.LOREDESK_URL,
     token: values.token ?? env.LOREDESK_TOKEN,
+    requireToken:
+      values["require-token"] ||
+      parseBooleanEnv("LOREDESK_REQUIRE_TOKEN", env.LOREDESK_REQUIRE_TOKEN),
   };
 
   return {
@@ -105,8 +122,10 @@ export function parseCliArgs(
       version: values.version,
       json: values.json,
       printToken: values["print-token"],
+      rotate: values.rotate,
       mine: values.mine,
       includeDrafts: values["include-drafts"],
+      explicitDb,
       asOf: values["as-of"],
       defaultType: values["default-type"],
       onExisting: values["on-existing"],

@@ -820,4 +820,103 @@ describe("REST API contract tests", () => {
       ["task.commented", created.id],
     ]);
   });
+
+  it("enforces Bearer token auth in token mode and ignores x-loredesk-actor when Bearer is present", async () => {
+    const clock = createFakeClock("2026-12-16T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const uiDir = await mkdtemp(join(tmpdir(), "loredesk-ui-token-"));
+    cleanups.push(() => rm(uiDir, { recursive: true, force: true }));
+    await mkdir(join(uiDir, "assets"), { recursive: true });
+    await writeFile(join(uiDir, "index.html"), '<!doctype html><div id="app">ok</div>');
+    await writeFile(join(uiDir, "assets", "app.js"), "console.log('ui');");
+
+    const issued = await desk.actors.issueToken("agent:real");
+    expect(issued.token).toBeDefined();
+    const token = issued.token ?? "";
+
+    // Token mode app
+    const tokenApp = createApp({ desk, authMode: "token", uiDir });
+
+    // Health and static UI stay public
+    const healthRes = await tokenApp.request("/api/v1/health");
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toEqual({ ok: true, db: ":memory:", auth: "token" });
+    expect((await tokenApp.request("/")).status).toBe(200);
+    expect((await tokenApp.request("/assets/app.js")).status).toBe(200);
+
+    // Missing token -> 401 UNAUTHORIZED (never falls back to human:local)
+    const missingRes = await req(tokenApp, "GET", "/api/v1/orient");
+    expect(missingRes.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await missingRes.json()).error.code).toBe("UNAUTHORIZED");
+
+    // Header-only identity -> 401 UNAUTHORIZED (x-loredesk-actor ignored)
+    const headerOnlyRes = await req(tokenApp, "GET", "/api/v1/orient", {
+      actor: "human:patryk",
+    });
+    expect(headerOnlyRes.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await headerOnlyRes.json()).error.code).toBe("UNAUTHORIZED");
+
+    // Even an invalid x-loredesk-actor header still gets 401 (ignored, not 400 INVALID_ID)
+    const badHeaderRes = await req(tokenApp, "GET", "/api/v1/orient", {
+      actor: "not-a-valid-actor",
+    });
+    expect(badHeaderRes.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await badHeaderRes.json()).error.code).toBe("UNAUTHORIZED");
+
+    // Unknown /api/v1/* route without token -> 401 UNAUTHORIZED
+    const unknownRes = await req(tokenApp, "GET", "/api/v1/does-not-exist");
+    expect(unknownRes.status).toBe(401);
+
+    // Invalid and malformed Authorization headers -> 401 UNAUTHORIZED
+    const wrongTokenRes = await req(tokenApp, "GET", "/api/v1/orient", { token: "ld_wrong" });
+    expect(wrongTokenRes.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await wrongTokenRes.json()).error.code).toBe("UNAUTHORIZED");
+
+    const nonBearerRes = await req(tokenApp, "GET", "/api/v1/orient", {
+      headers: { authorization: "Basic dXNlcjpwYXNz" },
+    });
+    expect(nonBearerRes.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await nonBearerRes.json()).error.code).toBe("UNAUTHORIZED");
+
+    // Valid Bearer token works and ignores conflicting x-loredesk-actor header
+    const validRes = await req(tokenApp, "GET", "/api/v1/orient", {
+      token,
+      actor: "human:spoof",
+    });
+    expect(validRes.status).toBe(200);
+    expect(OrientOutputSchema.parse(await validRes.json()).actor).toBe("agent:real");
+
+    const writeRes = await req(tokenApp, "PUT", "/api/v1/concepts/notes/auth", {
+      token,
+      actor: "human:spoof",
+      body: { type: "Note", body: "Written via token" },
+    });
+    expect(writeRes.status).toBe(201);
+    const concept = ConceptSchema.parse(
+      await (await req(tokenApp, "GET", "/api/v1/concepts/notes/auth", { token })).json(),
+    );
+    expect(concept.author).toBe("agent:real");
+
+    // Local mode still honours x-loredesk-actor and default human:local,
+    // AND Bearer token still beats x-loredesk-actor in local mode
+    const localApp = createApp({ desk, authMode: "local" });
+    expect(
+      OrientOutputSchema.parse(await (await req(localApp, "GET", "/api/v1/orient")).json()).actor,
+    ).toBe("human:local");
+    expect(
+      OrientOutputSchema.parse(
+        await (await req(localApp, "GET", "/api/v1/orient", { actor: "agent:header" })).json(),
+      ).actor,
+    ).toBe("agent:header");
+    expect(
+      OrientOutputSchema.parse(
+        await (
+          await req(localApp, "GET", "/api/v1/orient", { token, actor: "agent:spoof" })
+        ).json(),
+      ).actor,
+    ).toBe("agent:real");
+  });
 });

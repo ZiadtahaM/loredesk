@@ -46,6 +46,13 @@ command = "npx"
 args = ["-y", "loredesk", "mcp", "--as", "agent:assistant"]
 ```
 
+Or generate copy-paste snippets (Claude Code, Codex, Cursor, custom runtime) and actor tokens with `connect`:
+
+```bash
+npx loredesk connect agent:assistant                              # local stdio
+npx loredesk connect agent:assistant --url https://desk.example.com  # network / token auth
+```
+
 Then just talk to your agent:
 
 > "Read what we know about our pricing, draft a quote for ACME, and ask Patryk to approve the discount."

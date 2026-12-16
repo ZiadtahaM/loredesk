@@ -1,12 +1,24 @@
-export { ACTOR_HEADER, DEFAULT_LOCAL_ACTOR, resolveHttpActor } from "./actor.js";
+export {
+  ACTOR_HEADER,
+  type AuthMode,
+  DEFAULT_LOCAL_ACTOR,
+  isLoopbackHost,
+  type ResolveHttpActorOptions,
+  resolveAuthMode,
+  resolveHttpActor,
+} from "./actor.js";
 export { type CreateAppOptions, createApp } from "./app.js";
 export {
   discoveryFilePath,
   type FindRunningServerOptions,
   findRunningServer,
+  findRunningServerInfo,
   probeServerHealth,
+  probeServerInfo,
+  type RunningServerInfo,
   removeServerDiscovery,
   type ServerDiscoveryInfo,
+  type ServerHealthInfo,
   writeServerDiscovery,
 } from "./discovery.js";
 export { callTool } from "./mcp/dispatch.js";

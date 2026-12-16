@@ -2,8 +2,15 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openDesk } from "@loredesk/core";
+import { startNodeServer } from "@loredesk/server";
 import { afterEach, describe, expect, it } from "vitest";
-import { formatStartupBanner, parseCliArgs, runCli } from "./index.js";
+import {
+  type ConnectOutput,
+  formatHelp,
+  formatStartupBanner,
+  parseCliArgs,
+  runCli,
+} from "./index.js";
 
 function captureCli(
   argv: string[],
@@ -42,6 +49,7 @@ describe("loredesk CLI", () => {
       LOREDESK_AGENT_WRITES: "draft",
       LOREDESK_URL: "http://127.0.0.1:5555",
       LOREDESK_TOKEN: "ld_abc",
+      LOREDESK_REQUIRE_TOKEN: "1",
     });
     expect(fromEnv.config).toEqual({
       dbPath: "/tmp/env.db",
@@ -51,6 +59,7 @@ describe("loredesk CLI", () => {
       agentWrites: "draft",
       url: "http://127.0.0.1:5555",
       token: "ld_abc",
+      requireToken: true,
     });
 
     const overridden = parseCliArgs(
@@ -79,15 +88,34 @@ describe("loredesk CLI", () => {
     expect(overridden.config.agentWrites).toBe("published");
   });
 
-  it("formats a friendly first-run banner with the claude mcp add command", () => {
-    const banner = formatStartupBanner({
+  it("formats startup banner with auth mode and non-loopback warning", () => {
+    const localBanner = formatStartupBanner({
       url: "http://127.0.0.1:4747",
+      host: "127.0.0.1",
       dbPath: "/tmp/lore.db",
       firstRun: true,
       agentWrites: "published",
+      authMode: "local",
     });
-    expect(banner).toContain("/tmp/lore.db (created)");
-    expect(banner).toContain("claude mcp add loredesk -- npx -y loredesk mcp --as agent:assistant");
+    expect(localBanner).toContain("/tmp/lore.db (created)");
+    expect(localBanner).toContain("Auth:     local");
+    expect(localBanner).toContain(
+      "claude mcp add loredesk -- npx -y loredesk mcp --as agent:assistant",
+    );
+    expect(localBanner).not.toContain("Warning:");
+
+    const remoteBanner = formatStartupBanner({
+      url: "http://0.0.0.0:4747",
+      host: "0.0.0.0",
+      dbPath: "/tmp/lore.db",
+      firstRun: false,
+      agentWrites: "published",
+      authMode: "token",
+    });
+    expect(remoteBanner).toContain("Auth:     token");
+    expect(remoteBanner).toContain("Warning:");
+    expect(remoteBanner).toContain("non-loopback");
+    expect(remoteBanner).toContain("loredesk connect agent:assistant --url http://0.0.0.0:4747");
   });
 
   it("runs import, actor add, tasks --mine, history, diff, tag, revert, and export", async () => {
@@ -239,5 +267,230 @@ describe("loredesk CLI", () => {
     const res = await captureCli(["mcp"], { env: {} });
     expect(res.code).toBe(1);
     expect(res.stderr).toContain("--as");
+  });
+
+  it("includes connect and --require-token in CLI help", () => {
+    const help = formatHelp();
+    expect(help).toContain("loredesk connect <actor>");
+    expect(help).toContain("--require-token");
+    expect(help).toContain("LOREDESK_REQUIRE_TOKEN");
+    expect(help).toContain("--rotate");
+  });
+
+  it("loredesk connect prints local stdio snippets without issuing a token and includes custom --db", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-connect-local-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "custom.db");
+
+    // Local connect with custom --db
+    const res = await captureCli(["connect", "agent:sales", "--db", dbPath], { env: {} });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    const absDb = resolve(dbPath);
+    expect(res.stdout).toContain(
+      `claude mcp add loredesk -- npx -y loredesk mcp --as agent:sales --db ${absDb}`,
+    );
+    expect(res.stdout).toContain(
+      `codex mcp add loredesk -- npx -y loredesk mcp --as agent:sales --db ${absDb}`,
+    );
+    expect(res.stdout).toContain(
+      JSON.stringify({
+        mcpServers: {
+          loredesk: {
+            command: "npx",
+            args: ["-y", "loredesk", "mcp", "--as", "agent:sales", "--db", absDb],
+          },
+        },
+      }),
+    );
+    expect(res.stdout).toContain("loredesk connect agent:sales --url");
+
+    // Actor was created without issuing a token
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const actor = await desk.actors.getActor("agent:sales");
+      expect(actor?.id).toBe("agent:sales");
+      expect(actor?.has_token).toBe(false);
+    } finally {
+      await desk.close();
+    }
+
+    // --json shape for local mode
+    const jsonRes = await captureCli(["connect", "agent:sales", "--db", dbPath, "--json"], {
+      env: {},
+    });
+    expect(jsonRes.code).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout) as ConnectOutput;
+    expect(parsed).toEqual({
+      actor: "agent:sales",
+      mode: "local",
+      url: null,
+      mcpUrl: null,
+      token: null,
+      tokenIssued: false,
+      snippets: {
+        claudeCode: `claude mcp add loredesk -- npx -y loredesk mcp --as agent:sales --db ${absDb}`,
+        codex: `codex mcp add loredesk -- npx -y loredesk mcp --as agent:sales --db ${absDb}`,
+        cursor: JSON.stringify({
+          mcpServers: {
+            loredesk: {
+              command: "npx",
+              args: ["-y", "loredesk", "mcp", "--as", "agent:sales", "--db", absDb],
+            },
+          },
+        }),
+        custom: `npx -y loredesk mcp --as agent:sales --db ${absDb}`,
+      },
+    });
+
+    // Default ./lore.db omits --db from snippets
+    const prevCwd = process.cwd();
+    process.chdir(dir);
+    try {
+      const defaultRes = await captureCli(["connect", "agent:default", "--json"], { env: {} });
+      expect(defaultRes.code).toBe(0);
+      const defaultParsed = JSON.parse(defaultRes.stdout) as ConnectOutput;
+      expect(defaultParsed.snippets.claudeCode).toBe(
+        "claude mcp add loredesk -- npx -y loredesk mcp --as agent:default",
+      );
+      expect(defaultParsed.snippets.codex).toBe(
+        "codex mcp add loredesk -- npx -y loredesk mcp --as agent:default",
+      );
+      expect(defaultParsed.snippets.cursor).toBe(
+        '{"mcpServers":{"loredesk":{"command":"npx","args":["-y","loredesk","mcp","--as","agent:default"]}}}',
+      );
+      expect(defaultParsed.snippets.custom).toBe("npx -y loredesk mcp --as agent:default");
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // --rotate without --url fails clearly
+    const badRotate = await captureCli(["connect", "agent:sales", "--rotate", "--db", dbPath], {
+      env: {},
+    });
+    expect(badRotate.code).toBe(1);
+    expect(badRotate.stderr).toContain("--rotate requires --url");
+  });
+
+  it("loredesk connect --url issues token once, avoids silent rotation, rotates with --rotate, and works end-to-end", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-connect-remote-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    // 1. First connect --url issues a token and normalizes trailing slashes
+    const first = await captureCli(
+      ["connect", "agent:sales", "--url", "https://desk.example.com///", "--db", dbPath],
+      { env: {} },
+    );
+    expect(first.code).toBe(0);
+    expect(first.stderr).toBe("");
+    const tokenMatch = /Token: (ld_[A-Za-z0-9_-]+)/.exec(first.stdout);
+    expect(tokenMatch?.[1]).toBeDefined();
+    const firstToken = tokenMatch?.[1] ?? "";
+
+    expect(first.stdout).toContain(`export LOREDESK_TOKEN=${firstToken}`);
+    expect(first.stdout).toContain(
+      `claude mcp add --transport http loredesk https://desk.example.com/mcp --header "Authorization: Bearer ${firstToken}"`,
+    );
+    expect(first.stdout).toContain(
+      '[mcp_servers.loredesk]\n  url = "https://desk.example.com/mcp"\n  bearer_token_env_var = "LOREDESK_TOKEN"',
+    );
+    expect(first.stdout).toContain(
+      `{"mcpServers":{"loredesk":{"url":"https://desk.example.com/mcp","headers":{"Authorization":"Bearer \${env:LOREDESK_TOKEN}"}}}}`,
+    );
+    expect(first.stdout).toContain("export LOREDESK_URL=https://desk.example.com");
+    expect(first.stdout).toContain(
+      'curl -H "Authorization: Bearer $LOREDESK_TOKEN" https://desk.example.com/api/v1/orient',
+    );
+    expect(first.stdout).toContain(
+      "npx -y loredesk mcp --url https://desk.example.com --token $LOREDESK_TOKEN",
+    );
+
+    // 2. Second connect --url WITHOUT --rotate does NOT rotate; old token stays valid
+    const second = await captureCli(
+      ["connect", "agent:sales", "--url", "https://desk.example.com", "--db", dbPath],
+      { env: {} },
+    );
+    expect(second.code).toBe(0);
+    expect(second.stdout).toContain("already has a token");
+    expect(second.stdout).toContain("--rotate");
+    expect(second.stdout).toContain(
+      'claude mcp add --transport http loredesk https://desk.example.com/mcp --header "Authorization: Bearer <token>"',
+    );
+    expect(second.stdout).not.toContain(firstToken);
+
+    const secondJson = await captureCli(
+      ["connect", "agent:sales", "--url", "https://desk.example.com/", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(secondJson.code).toBe(0);
+    const secondParsed = JSON.parse(secondJson.stdout) as ConnectOutput;
+    expect(secondParsed).toMatchObject({
+      actor: "agent:sales",
+      mode: "remote",
+      url: "https://desk.example.com",
+      mcpUrl: "https://desk.example.com/mcp",
+      token: null,
+      tokenIssued: false,
+    });
+    expect(secondParsed.snippets.claudeCode).toBe(
+      'claude mcp add --transport http loredesk https://desk.example.com/mcp --header "Authorization: Bearer <token>"',
+    );
+    expect(secondParsed.snippets.codex).toBe(
+      '[mcp_servers.loredesk]\nurl = "https://desk.example.com/mcp"\nbearer_token_env_var = "LOREDESK_TOKEN"',
+    );
+    expect(secondParsed.snippets.cursor).toBe(
+      `{"mcpServers":{"loredesk":{"url":"https://desk.example.com/mcp","headers":{"Authorization":"Bearer \${env:LOREDESK_TOKEN}"}}}}`,
+    );
+
+    // Verify firstToken is still valid in DB
+    const deskCheck = await openDesk({ path: dbPath });
+    try {
+      expect(await deskCheck.actors.resolveToken(firstToken)).toBe("agent:sales");
+    } finally {
+      await deskCheck.close();
+    }
+
+    // 3. Connect WITH --rotate invalidates old token and returns new token in --json
+    const rotated = await captureCli(
+      [
+        "connect",
+        "agent:sales",
+        "--url",
+        "https://desk.example.com",
+        "--rotate",
+        "--db",
+        dbPath,
+        "--json",
+      ],
+      { env: {} },
+    );
+    expect(rotated.code).toBe(0);
+    const rotatedParsed = JSON.parse(rotated.stdout) as ConnectOutput;
+    expect(rotatedParsed.tokenIssued).toBe(true);
+    expect(rotatedParsed.token).toMatch(/^ld_/);
+    expect(rotatedParsed.token).not.toBe(firstToken);
+    const secondToken = rotatedParsed.token ?? "";
+
+    // Verify against a real token-mode server: old token rejected (401), new token accepted (200)
+    const server = await startNodeServer({
+      dbPath,
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const oldRes = await fetch(`${server.url}/api/v1/orient`, {
+      headers: { authorization: `Bearer ${firstToken}` },
+    });
+    expect(oldRes.status).toBe(401);
+
+    const newRes = await fetch(`${server.url}/api/v1/orient`, {
+      headers: { authorization: `Bearer ${secondToken}` },
+    });
+    expect(newRes.status).toBe(200);
+    expect((await newRes.json()) as { actor: string }).toMatchObject({ actor: "agent:sales" });
   });
 });

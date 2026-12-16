@@ -329,6 +329,32 @@ describe("loredesk packed CLI e2e", () => {
     );
     expect(actorOut).toMatch(/Token: ld_/);
 
+    const connectOut = runNpx(
+      tarball,
+      [
+        "connect",
+        "agent:e2e-remote",
+        "--url",
+        "https://desk.example.com/",
+        "--db",
+        dbPath,
+        "--json",
+      ],
+      { cwd: workDir, env: npxEnv },
+    );
+    const connectJson = JSON.parse(connectOut) as {
+      actor: string;
+      mode: string;
+      mcpUrl: string;
+      token: string | null;
+      tokenIssued: boolean;
+    };
+    expect(connectJson.actor).toBe("agent:e2e-remote");
+    expect(connectJson.mode).toBe("remote");
+    expect(connectJson.mcpUrl).toBe("https://desk.example.com/mcp");
+    expect(connectJson.tokenIssued).toBe(true);
+    expect(connectJson.token).toMatch(/^ld_/);
+
     const exportDir = join(workDir, "exported");
     const exportOut = runNpx(tarball, ["export", exportDir, "--db", dbPath], {
       cwd: workDir,

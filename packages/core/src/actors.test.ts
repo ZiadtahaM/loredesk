@@ -34,6 +34,71 @@ describe("ActorService and ChangeService draft-only mode", () => {
     }
   });
 
+  it("supports ensureActor, getActor, hasToken, issueToken without silent rotation, and rotateToken", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    try {
+      expect(await desk.actors.getActor("agent:ops")).toBeUndefined();
+      expect(await desk.actors.hasToken("agent:ops")).toBe(false);
+
+      // ensureActor creates without issuing a token
+      const ensured = await desk.actors.ensureActor("agent:ops");
+      expect(ensured).toMatchObject({
+        id: "agent:ops",
+        kind: "agent",
+        name: "ops",
+        has_token: false,
+      });
+      expect(await desk.actors.hasToken("agent:ops")).toBe(false);
+
+      // issueToken generates a token when none exists
+      const issued = await desk.actors.issueToken("agent:ops");
+      expect(issued.tokenIssued).toBe(true);
+      expect(issued.rotated).toBe(false);
+      expect(issued.has_token).toBe(true);
+      expect(issued.token).toMatch(/^ld_/);
+      const firstToken = issued.token ?? "";
+      expect(await desk.actors.hasToken("agent:ops")).toBe(true);
+      expect(await desk.actors.resolveToken(firstToken)).toBe("agent:ops");
+
+      // ensureActor preserves existing token
+      const ensuredAgain = await desk.actors.ensureActor("agent:ops");
+      expect(ensuredAgain.has_token).toBe(true);
+      expect(await desk.actors.resolveToken(firstToken)).toBe("agent:ops");
+
+      // issueToken without rotate does NOT silently rotate
+      const noRotate = await desk.actors.issueToken("agent:ops");
+      expect(noRotate.tokenIssued).toBe(false);
+      expect(noRotate.rotated).toBe(false);
+      expect(noRotate.has_token).toBe(true);
+      expect(noRotate.token).toBeUndefined();
+      expect(await desk.actors.resolveToken(firstToken)).toBe("agent:ops");
+
+      // rotateToken invalidates old token and issues a new one
+      const rotated = await desk.actors.rotateToken("agent:ops");
+      expect(rotated.tokenIssued).toBe(true);
+      expect(rotated.rotated).toBe(true);
+      expect(rotated.token).toMatch(/^ld_/);
+      expect(rotated.token).not.toBe(firstToken);
+      expect(await desk.actors.resolveToken(firstToken)).toBeUndefined();
+      expect(await desk.actors.resolveToken(rotated.token ?? "")).toBe("agent:ops");
+
+      // issueToken also creates a missing actor directly with a token
+      const brandNew = await desk.actors.issueToken("agent:fresh");
+      expect(brandNew.tokenIssued).toBe(true);
+      expect(brandNew.rotated).toBe(false);
+      expect(await desk.actors.resolveToken(brandNew.token ?? "")).toBe("agent:fresh");
+
+      // Rejects invalid actor ids
+      await expect(desk.actors.issueToken("not-valid")).rejects.toMatchObject({
+        code: "INVALID_ID",
+      } satisfies Partial<LoredeskError>);
+    } finally {
+      await desk.close();
+    }
+  });
+
   it("enforces agentWrites='draft' for agents while still letting humans publish", async () => {
     const clock = createFakeClock("2026-12-16T10:00:00.000Z");
     const storage = await openDatabase({ path: ":memory:", clock });

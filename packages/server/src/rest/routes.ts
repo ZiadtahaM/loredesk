@@ -22,12 +22,13 @@ import {
 } from "@loredesk/core";
 import type { Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { DEFAULT_LOCAL_ACTOR, resolveHttpActor } from "../actor.js";
+import { type AuthMode, DEFAULT_LOCAL_ACTOR, resolveHttpActor } from "../actor.js";
 import { createTarGz } from "./tar.js";
 
 export interface RegisterRestOptions {
   desk: Desk;
   defaultActor?: string;
+  authMode?: AuthMode;
 }
 
 function errorResponse(c: Context, error: unknown): Response {
@@ -133,8 +134,9 @@ function normalizeTaskIdParam(raw: string): string {
 export function registerRestRoutes(app: Hono, options: RegisterRestOptions): void {
   const { desk } = options;
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
+  const authMode: AuthMode = options.authMode ?? "local";
 
-  const actorOf = (c: Context) => resolveHttpActor(c.req.raw, desk, defaultActor);
+  const actorOf = (c: Context) => resolveHttpActor(c.req.raw, desk, { authMode, defaultActor });
 
   // GET /api/v1/orient
   app.get("/api/v1/orient", async (c) => {
@@ -436,11 +438,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // POST /api/v1/changes/{id}/revert (supports both c-<n> and <concept-id>@<version>)
   app.post("/api/v1/changes/*", async (c) => {
     try {
+      const actor = await actorOf(c);
       const rawTail = extractRawTail(c.req.url, "/api/v1/changes/");
       if (!rawTail.endsWith("/revert") || rawTail.length <= "/revert".length) {
         throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
       }
-      const actor = await actorOf(c);
       const target = decodePathParam(rawTail.slice(0, -"/revert".length));
       const body = RevertInputSchema.parse(await parseJsonBody(c.req.raw, true));
       const result = await desk.changes.revert(actor, target, stripUndefined(body));
@@ -538,11 +540,16 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // JSON 404 for unknown /api/v1 routes
-  app.all("/api/v1/*", (c) =>
-    errorResponse(
-      c,
-      new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`),
-    ),
-  );
+  // JSON 404 for unknown /api/v1 routes (requires auth in token mode so unauthenticated probes get 401)
+  app.all("/api/v1/*", async (c) => {
+    try {
+      await actorOf(c);
+      return errorResponse(
+        c,
+        new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`),
+      );
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
 }

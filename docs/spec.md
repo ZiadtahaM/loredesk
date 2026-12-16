@@ -125,14 +125,42 @@ Each template is just an OKF bundle plus a small config, so you can write your o
 
 ## Core ideas
 
-### Actors
+### Actors & authentication
 
 Every call is made *as* someone:
 
 - `agent:<slug>`, e.g. `agent:sales`, `agent:invoice-bot`
 - `human:<slug>`, e.g. `human:patryk`
 
-Locally, `--as` sets the actor. In shared or cloud mode each actor has its own token (`loredesk actor add agent:sales --print-token`). Every write records its author, so you always know whether a fact came from a person or a model.
+Every write records its author, so you always know whether a fact came from a person or a model.
+
+#### HTTP auth modes (REST and `/mcp`)
+
+REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver with two modes:
+
+- **`local` (default on loopback):** active **only** when the server binds to a loopback host (`127.0.0.1`, `::1`, `localhost`) and `--require-token` / `LOREDESK_REQUIRE_TOKEN` is not set. Resolution order:
+  1. `Authorization: Bearer <token>` — always wins (even if `X-Loredesk-Actor` is also sent).
+  2. `X-Loredesk-Actor: <actor>` — sets the actor for local scripts and stdio proxying.
+  3. Default `human:local` — keeps `curl` and the local web UI working without headers.
+- **`token` (shared / network):** active **automatically** whenever the server binds to a non-loopback host (e.g. `0.0.0.0`, LAN IP) or explicitly on loopback via `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` (for example behind a reverse proxy or tunnel).
+  - A valid `Authorization: Bearer <token>` is required on all `/api/v1/*` data routes and `/mcp`.
+  - `X-Loredesk-Actor` is ignored (never sets identity, never causes an error on its own) and requests never fall back to `human:local`.
+  - Missing, malformed, or invalid/revoked tokens fail with HTTP `401` and `{ "error": { "code": "UNAUTHORIZED", "message": "..." } }`. (In `local` mode, malformed or invalid Bearer tokens also fail with `401 UNAUTHORIZED`; `403 FORBIDDEN` is reserved for authenticated authorization denials such as publishing in draft-only mode.)
+  - `GET /api/v1/health` stays public in both modes and reports `{ ok: true, db, auth: "local" | "token" }` so clients can detect auth requirements without exposing desk data. Static web UI assets (`/`, `/assets/*`, SPA fallback) remain public while all `/api/v1/*` data routes require a token. **Limitation (v0.1):** the built-in web UI does not yet prompt for or send a Bearer token, so browser data requests return `401` in `token` mode; default local loopback mode is unaffected.
+
+#### External agent connect contract (OSS & Cloud)
+
+`loredesk connect <actor>` prints ready-to-paste client snippets for Claude Code, Codex, Cursor, and custom runtimes:
+
+- **Local stdio** (`loredesk connect <actor>`): ensures the actor exists without issuing a token and prints local stdio snippets (`npx -y loredesk mcp --as <actor>`, appending `--db <absolute path>` when a non-default database is selected).
+- **Network / Cloud** (`loredesk connect <actor> --url <base>`): ensures the actor exists, issues an opaque `ld_*` Bearer token (stored only as a SHA-256 hash) if the actor does not already have one, and prints snippets targeting `<base>/mcp` and `<base>/api/v1/*` with `Authorization: Bearer <token>` (or `LOREDESK_TOKEN`):
+  - Claude Code: `claude mcp add --transport http loredesk <base>/mcp --header "Authorization: Bearer <token>"`
+  - Codex (`~/.codex/config.toml`): `[mcp_servers.loredesk]` with `url = "<base>/mcp"` and `bearer_token_env_var = "LOREDESK_TOKEN"`
+  - Cursor (`mcp.json`): `mcpServers.loredesk` with `url` and `headers.Authorization: "Bearer ${env:LOREDESK_TOKEN}"`
+  - Custom runtime: `LOREDESK_URL`, `LOREDESK_TOKEN`, REST `curl` against `/api/v1/orient`, Streamable HTTP at `<base>/mcp`, and stdio proxy `npx -y loredesk mcp --url <base> --token $LOREDESK_TOKEN`.
+- Tokens are shown only once at creation. Re-running `loredesk connect <actor> --url <base>` for an actor that already has a token does **not** rotate it; pass `--rotate` to invalidate the old token and issue a new one. Pass `--json` for machine-readable output (`actor`, `mode`, `url`, `mcpUrl`, `token`, `tokenIssued`, `snippets`).
+- **Stdio proxy (`loredesk mcp --url <base>`):** sends `Authorization: Bearer` from `--token` / `LOREDESK_TOKEN` (`--as` is optional when a token is provided). When targeting a `token`-mode server without a token, it fails immediately with an actionable error instead of falling back to `X-Loredesk-Actor`. Local stdio (`loredesk mcp --as <actor>`, no `--url`) works directly against the local desk unchanged.
+- **OSS and Cloud share this exact contract:** Loredesk Cloud (v0.3) will issue and rotate actor tokens from its dashboard and API, while clients connect with the identical `<base>/mcp` + `Authorization: Bearer <token>` shape.
 
 ### Concept status
 
@@ -746,10 +774,14 @@ Webhooks receive `POST { seq, at, kind, actor, concept_id, payload }` with heade
 
 ## REST API
 
-The same operations over HTTP for your own runtime or scripts. Auth: `Authorization: Bearer <actor token>`.
+The same operations over HTTP for your own runtime or scripts.
+
+- **Auth:** `Authorization: Bearer <actor token>` is always honoured and required in `token` mode (non-loopback binds or `--require-token` / `LOREDESK_REQUIRE_TOKEN=1`). In default loopback `local` mode, `X-Loredesk-Actor` (or default `human:local`) is accepted when no `Authorization` header is sent. Missing, malformed, or invalid tokens return HTTP `401` (`UNAUTHORIZED`).
+- **Public health endpoint:** `GET /api/v1/health` requires no token and returns `{ ok: true, db, auth: "local" | "token" }`.
 
 | Method | Path | Maps to |
 |---|---|---|
+| `GET` | `/api/v1/health` | health & auth mode discovery (public) |
 | `GET` | `/api/v1/orient` | `orient` |
 | `GET` | `/api/v1/search?q=` | `search` |
 | `GET` | `/api/v1/concepts?under=&type=&status=&include_archived=&limit=` | list concepts (UI / REST read-only) |
@@ -775,7 +807,7 @@ The same operations over HTTP for your own runtime or scripts. Auth: `Authorizat
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
 | `POST` | `/api/v1/webhooks` | register webhook |
 
-MCP over HTTP is served at `/mcp`. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`).
+MCP over HTTP is served at `/mcp` using the same auth resolver as REST. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in `token` mode, though v0.1's web UI does not yet send a Bearer token for API calls.
 
 Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id}` returns the concept when `{id}` itself is an existing concept (or when `as_of` / `with_backlinks` is passed), and treats trailing `/history` or `/diff` as the history or diff sub-route otherwise (supplying `from` and `to` always selects the diff sub-route).
 
@@ -820,20 +852,39 @@ Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id
 
 ```bash
 loredesk init --template personal|dev|business   # new desk with starter structure
-loredesk                      # serve UI + API + MCP/HTTP (default port 4747, ./lore.db)
-loredesk mcp --as agent:x     # MCP over stdio
+loredesk                      # serve UI + API + MCP/HTTP (default 127.0.0.1:4747, ./lore.db)
+loredesk connect <actor>      # print local stdio snippets (add --url <base> [--rotate] for token auth)
+loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
 loredesk import <dir>         # OKF bundle or plain Markdown folder
 loredesk export <dir>         # clean OKF bundle with index.md and log.md
-loredesk actor add <id>       # --print-token
+loredesk actor add <id>       # register actor (--print-token to generate a token)
+loredesk actor list           # list registered actors
 loredesk tasks --mine         # quick look from the terminal
 loredesk history <id>         # revisions of a concept
 loredesk diff <id> <v1> <v2>  # what changed
 loredesk revert <c-id|id@v>   # undo a change or restore a concept version
 loredesk tag <name>           # name the current state
-loredesk sleep --status       # last sleeps, next due, link to dream journal
+loredesk sleep --status       # last sleeps, next due, link to dream journal (v0.2)
 ```
 
-Config via flags or `LOREDESK_*` env vars: `--db`, `--port`, `--agent-writes draft|published`, `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`.
+### Flags and environment variables
+
+CLI flags always override `LOREDESK_*` environment variables:
+
+| Flag | Env var | Default | Meaning |
+|---|---|---|---|
+| `--db <path>` | `LOREDESK_DB` | `./lore.db` | SQLite database path |
+| `--port <port>` | `LOREDESK_PORT` | `4747` | HTTP port |
+| `--host <host>` | `LOREDESK_HOST` | `127.0.0.1` | HTTP bind host (non-loopback enables `token` auth automatically) |
+| `--require-token` | `LOREDESK_REQUIRE_TOKEN` | `0` | Require Bearer token auth even on loopback (e.g. behind a reverse proxy or tunnel) |
+| `--as <actor>` | `LOREDESK_AS` | – | Actor id (`agent:*` or `human:*`) for local stdio and CLI commands |
+| `--agent-writes <mode>` | `LOREDESK_AGENT_WRITES` | `published` | `draft` or `published` |
+| `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` or `mcp` stdio proxy |
+| `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` stdio proxy (and Codex/Cursor/script snippets) |
+| `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
+| `--json` | – | `false` | Machine-readable JSON output |
+
+Planned v0.2 sleep flags: `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`.
 
 ---
 
@@ -917,7 +968,7 @@ Design rules for the reference implementation:
 
 ## Loredesk Cloud
 
-Hosted Loredesk with the same API, the same MCP tools and the same OKF export. Your data is never locked in.
+Hosted Loredesk with the same API, the same MCP tools, the same external agent connect contract (`<base>/mcp` and `<base>/api/v1/*` with `Authorization: Bearer <token>`), and the same OKF export. Cloud (v0.3) issues and rotates actor tokens from its dashboard and API, so agents switch between self-hosted and Cloud by changing only the URL and token. Your data is never locked in.
 
 Free while in beta. Paid plans later for teams, multiple desks and higher limits.
 
@@ -925,9 +976,9 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 ## Roadmap
 
-- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 10 MCP tools, REST, OKF import/export, templates, web UI with local graph and Explore graph with time travel
+- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 10 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), OKF import/export, templates, web UI with local graph and Explore graph with time travel
 - [ ] v0.2 graph modes – last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, usage heat
-- [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, actor tokens, draft-only mode, GitHub webhook recipe
+- [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, draft-only mode, GitHub webhook recipe, web UI token login for `token` mode
 - [ ] v0.3 – Loredesk Cloud on Cloudflare (D1)
 - [ ] Notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
 - [ ] Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key)

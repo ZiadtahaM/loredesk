@@ -7,8 +7,21 @@ import {
   isLoredeskError,
   openDesk,
 } from "@loredesk/core";
-import { DEFAULT_LOCAL_ACTOR, startNodeServer, startStdioMcp } from "@loredesk/server";
+import {
+  type AuthMode,
+  DEFAULT_LOCAL_ACTOR,
+  isLoopbackHost,
+  startNodeServer,
+  startStdioMcp,
+} from "@loredesk/server";
 import { type CliConfig, parseCliArgs } from "./args.js";
+import {
+  buildLocalConnectOutput,
+  buildRemoteConnectOutput,
+  formatConnectText,
+  normalizeBaseUrl,
+  resolveCustomDbPath,
+} from "./connect.js";
 
 export const CLI_VERSION = "0.1.0";
 
@@ -32,6 +45,7 @@ export function formatHelp(): string {
     "",
     "Usage:",
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
+    "  loredesk connect <actor>      Print client setup snippets (pass --url for network/token auth)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
     "  loredesk import <dir>         Import an OKF bundle or Markdown folder",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
@@ -46,10 +60,12 @@ export function formatHelp(): string {
     "  --db <path>                   SQLite database path (LOREDESK_DB, default ./lore.db)",
     "  --port <port>                 HTTP port (LOREDESK_PORT, default 4747)",
     "  --host <host>                 HTTP host (LOREDESK_HOST, default 127.0.0.1)",
+    "  --require-token               Require Bearer token auth even on loopback (LOREDESK_REQUIRE_TOKEN=1)",
     "  --as <actor>                  Actor id, e.g. agent:assistant or human:patryk (LOREDESK_AS)",
     "  --agent-writes <mode>         draft | published (LOREDESK_AGENT_WRITES, default published)",
-    "  --url <url>                   Server URL for `mcp` proxy (LOREDESK_URL)",
+    "  --url <url>                   Base server URL for `connect` or `mcp` proxy (LOREDESK_URL)",
     "  --token <token>               Bearer token for `mcp` proxy (LOREDESK_TOKEN)",
+    "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
     "  --json                        Output machine-readable JSON",
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
@@ -59,29 +75,53 @@ export function formatHelp(): string {
 
 export function formatStartupBanner(options: {
   url: string;
+  host?: string;
   dbPath: string;
   firstRun: boolean;
   agentWrites: string;
+  authMode?: AuthMode;
 }): string {
   const dbStatus = options.firstRun ? "created" : "opened";
+  const authMode: AuthMode = options.authMode ?? "local";
+  const authLine =
+    authMode === "token"
+      ? "  Auth:     token (Bearer token required)"
+      : "  Auth:     local (loopback; X-Loredesk-Actor or default human:local)";
   const lines = [
     `Loredesk v${CLI_VERSION} listening on ${options.url}`,
     `  Web UI:   ${options.url}`,
     `  Database: ${options.dbPath} (${dbStatus})`,
     `  REST API: ${options.url}/api/v1`,
     `  MCP HTTP: ${options.url}/mcp`,
+    authLine,
   ];
   if (options.agentWrites === "draft") {
     lines.push("  Policy:   agents write drafts only (--agent-writes draft)");
   }
-  lines.push(
-    "",
-    "Connect Claude Code:",
-    "  claude mcp add loredesk -- npx -y loredesk mcp --as agent:assistant",
-    "",
-    "Press Ctrl+C to stop.",
-    "",
-  );
+  if (options.host !== undefined && !isLoopbackHost(options.host)) {
+    lines.push(
+      `  Warning:  binding to non-loopback host (${options.host}); token auth is enforced. Put TLS in front before exposing to untrusted networks.`,
+    );
+  }
+  if (authMode === "token") {
+    lines.push(
+      "",
+      "Connect an agent:",
+      `  loredesk connect agent:assistant --url ${options.url}`,
+      "",
+      "Press Ctrl+C to stop.",
+      "",
+    );
+  } else {
+    lines.push(
+      "",
+      "Connect Claude Code:",
+      "  claude mcp add loredesk -- npx -y loredesk mcp --as agent:assistant",
+      "",
+      "Press Ctrl+C to stop.",
+      "",
+    );
+  }
   return lines.join("\n");
 }
 
@@ -139,15 +179,18 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     host: config.host,
     port: config.port,
     agentWrites: config.agentWrites,
+    requireToken: config.requireToken,
     ...(config.actor !== undefined ? { defaultActor: config.actor } : {}),
   });
 
   io.stdout(
     formatStartupBanner({
       url: running.url,
+      host: running.host,
       dbPath: running.dbPath,
       firstRun,
       agentWrites: config.agentWrites,
+      authMode: running.authMode,
     }),
   );
 
@@ -160,11 +203,11 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
 }
 
 async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
-  if (!config.actor) {
+  if (!config.actor && config.url === undefined) {
     throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
   }
   const handle = await startStdioMcp({
-    actor: config.actor,
+    ...(config.actor !== undefined ? { actor: config.actor } : {}),
     dbPath: config.dbPath,
     port: config.port,
     agentWrites: config.agentWrites,
@@ -221,6 +264,58 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
 
       case "mcp":
         return await runMcp(config, io);
+
+      case "connect": {
+        const actorId = positionals[0];
+        if (!actorId) {
+          throw new Error(
+            "Usage: loredesk connect <actor> [--url <base url>] [--rotate] [--db <path>] [--json]",
+          );
+        }
+        if (config.url === undefined) {
+          if (flags.rotate) {
+            throw new Error(
+              "--rotate requires --url <base url> (local stdio mode does not use actor tokens)",
+            );
+          }
+          const customDbPath = resolveCustomDbPath(flags.explicitDb);
+          await runWithDesk(config, async (desk) => {
+            const actor = await desk.actors.ensureActor(actorId, {
+              ...(flags.name !== undefined ? { name: flags.name } : {}),
+            });
+            const output = buildLocalConnectOutput({
+              actor: actor.id,
+              ...(customDbPath !== undefined ? { customDbPath } : {}),
+            });
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(output, null, 2)}\n`);
+              return;
+            }
+            io.stdout(formatConnectText(output));
+          });
+          return 0;
+        }
+
+        const baseUrl = normalizeBaseUrl(config.url);
+        await runWithDesk(config, async (desk) => {
+          const issued = await desk.actors.issueToken(actorId, {
+            rotate: flags.rotate,
+            ...(flags.name !== undefined ? { name: flags.name } : {}),
+          });
+          const output = buildRemoteConnectOutput({
+            actor: issued.id,
+            url: baseUrl,
+            token: issued.token ?? null,
+            tokenIssued: issued.tokenIssued,
+          });
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(output, null, 2)}\n`);
+            return;
+          }
+          io.stdout(formatConnectText(output, { rotated: issued.rotated }));
+        });
+        return 0;
+      }
 
       case "import": {
         const dir = positionals[0];

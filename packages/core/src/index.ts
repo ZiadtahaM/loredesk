@@ -5,6 +5,8 @@ export {
   type AddActorResult,
   generateActorToken,
   hashActorToken,
+  type IssueTokenOptions,
+  type IssueTokenResult,
 } from "./actors.js";
 export { type Clock, createFakeClock, type FakeClock, systemClock } from "./clock.js";
 export {

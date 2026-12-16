@@ -1,11 +1,12 @@
 import { type Desk, mapError } from "@loredesk/core";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { DEFAULT_LOCAL_ACTOR, resolveHttpActor } from "../actor.js";
+import { type AuthMode, DEFAULT_LOCAL_ACTOR, resolveHttpActor } from "../actor.js";
 import { createMcpServer } from "./server.js";
 
 export interface McpHttpOptions {
   desk: Desk;
   defaultActor?: string;
+  authMode?: AuthMode;
   version?: string;
 }
 
@@ -19,11 +20,10 @@ export async function handleMcpHttpRequest(
 ): Promise<Response> {
   let actor: string;
   try {
-    actor = await resolveHttpActor(
-      request,
-      options.desk,
-      options.defaultActor ?? DEFAULT_LOCAL_ACTOR,
-    );
+    actor = await resolveHttpActor(request, options.desk, {
+      authMode: options.authMode ?? "local",
+      defaultActor: options.defaultActor ?? DEFAULT_LOCAL_ACTOR,
+    });
   } catch (error) {
     const mapped = mapError(error);
     return Response.json(mapped.body, { status: mapped.status });

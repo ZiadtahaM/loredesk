@@ -22,6 +22,22 @@ export interface AddActorResult extends ActorRecord {
   token?: string;
 }
 
+export interface IssueTokenOptions {
+  /** Replace an existing token if the actor already has one (default false). */
+  rotate?: boolean;
+  /** Display name used when creating a missing actor. */
+  name?: string;
+}
+
+export interface IssueTokenResult extends ActorRecord {
+  /** Plaintext bearer token when newly issued or rotated; undefined if an existing token was preserved. */
+  token?: string;
+  /** True when a new token was generated and stored during this call. */
+  tokenIssued: boolean;
+  /** True when an existing token was replaced (implies tokenIssued is true). */
+  rotated: boolean;
+}
+
 /** Hashes a bearer token using SHA-256 hex (never store plaintext tokens). */
 export function hashActorToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
@@ -96,6 +112,126 @@ export class ActorService {
       if (token !== undefined) result.token = token;
       return result;
     });
+  }
+
+  /** Returns a registered actor by id, or undefined if not registered. */
+  async getActor(id: string): Promise<ActorRecord | undefined> {
+    const ref = parseActorId(id);
+    const row = await this.#storage.get<{
+      id: string;
+      kind: ActorKind;
+      name: string;
+      token_hash: string | null;
+      created_at: string;
+    }>("SELECT id, kind, name, token_hash, created_at FROM actors WHERE id = ?", [ref.id]);
+    if (!row) return undefined;
+    return {
+      id: row.id,
+      kind: row.kind,
+      name: row.name,
+      has_token: row.token_hash !== null,
+      created_at: row.created_at,
+    };
+  }
+
+  /** Returns true when the actor exists and has an active bearer token hash stored. */
+  async hasToken(id: string): Promise<boolean> {
+    const actor = await this.getActor(id);
+    return actor?.has_token ?? false;
+  }
+
+  /**
+   * Ensures an actor exists without modifying any existing token.
+   * Creates the actor if missing; preserves existing name unless `options.name` is given.
+   */
+  async ensureActor(id: string, options: { name?: string } = {}): Promise<ActorRecord> {
+    const result = await this.addActor(id, {
+      withToken: false,
+      ...(options.name !== undefined ? { name: options.name } : {}),
+    });
+    return {
+      id: result.id,
+      kind: result.kind,
+      name: result.name,
+      has_token: result.has_token,
+      created_at: result.created_at,
+    };
+  }
+
+  /**
+   * Ensures an actor exists and issues a bearer token if none exists.
+   * When the actor already has a token, preserves it and returns `tokenIssued: false`
+   * unless `options.rotate` is true, in which case the old token is invalidated.
+   */
+  async issueToken(id: string, options: IssueTokenOptions = {}): Promise<IssueTokenResult> {
+    const ref = parseActorId(id);
+    const now = this.#clock.now();
+
+    return this.#storage.transaction(async (tx) => {
+      const existing = await tx.get<{
+        id: string;
+        kind: ActorKind;
+        name: string;
+        token_hash: string | null;
+        created_at: string;
+      }>("SELECT id, kind, name, token_hash, created_at FROM actors WHERE id = ?", [ref.id]);
+
+      if (!existing) {
+        const name = options.name ?? ref.slug;
+        const token = generateActorToken();
+        const tokenHash = hashActorToken(token);
+        await tx.run(
+          "INSERT INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+          [ref.id, ref.kind, name, tokenHash, now],
+        );
+        return {
+          id: ref.id,
+          kind: ref.kind,
+          name,
+          has_token: true,
+          created_at: now,
+          token,
+          tokenIssued: true,
+          rotated: false,
+        };
+      }
+
+      if (existing.token_hash !== null && !options.rotate) {
+        return {
+          id: existing.id,
+          kind: existing.kind,
+          name: existing.name,
+          has_token: true,
+          created_at: existing.created_at,
+          tokenIssued: false,
+          rotated: false,
+        };
+      }
+
+      const token = generateActorToken();
+      const tokenHash = hashActorToken(token);
+      const nextName = options.name ?? existing.name;
+      await tx.run("UPDATE actors SET name = ?, token_hash = ? WHERE id = ?", [
+        nextName,
+        tokenHash,
+        ref.id,
+      ]);
+      return {
+        id: existing.id,
+        kind: existing.kind,
+        name: nextName,
+        has_token: true,
+        created_at: existing.created_at,
+        token,
+        tokenIssued: true,
+        rotated: existing.token_hash !== null,
+      };
+    });
+  }
+
+  /** Convenience helper that ensures the actor exists and rotates (or issues) its bearer token. */
+  async rotateToken(id: string, options: { name?: string } = {}): Promise<IssueTokenResult> {
+    return this.issueToken(id, { ...options, rotate: true });
   }
 
   /** Resolves a plaintext bearer token to its actor id, or undefined if unknown. */
