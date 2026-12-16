@@ -20,6 +20,8 @@ import {
 
 export const DEFAULT_LEASE_SECONDS = 900;
 export const MAX_LEASE_SECONDS = 7200;
+/** task_claim returns at most this many linked concepts as context. */
+export const MAX_CLAIM_CONTEXT = 10;
 
 export interface TaskClaimResult {
   task: Concept & { task: TaskFields };
@@ -234,9 +236,12 @@ export class TaskService {
       });
       const [concept] = (await scope.read({ ids: [id] })).concepts;
       if (!concept?.task) throw new Error(`Task ${id} vanished during claim`);
+      // Linked concepts in link order; broken links and the task itself are skipped.
+      const linked = concept.links.filter((dst) => dst !== id);
+      const context = (await scope.read({ ids: linked })).concepts.slice(0, MAX_CLAIM_CONTEXT);
       return {
         task: concept as Concept & { task: TaskFields },
-        context: [],
+        context,
         scratch: {},
       };
     });
@@ -319,7 +324,8 @@ export class TaskService {
             : scope.now;
         const wanted = addSeconds(base, clampLease(input.extend_lease_seconds));
         const cap = addSeconds(scope.now, MAX_LEASE_SECONDS);
-        extendedUntil = wanted < cap ? wanted : cap;
+        // ISO strings of one format compare in time order.
+        extendedUntil = [wanted, cap].sort()[0];
       }
 
       if (!sameTask(loaded.task, next)) {
@@ -357,7 +363,8 @@ export class TaskService {
   /** Returns a blocked task to open once every task blocking it is finished. */
   async #unblock(scope: ChangeScope, waitingId: string, byId: string): Promise<string | undefined> {
     const waiting = await scope.load(waitingId);
-    if (!waiting?.state.task || waiting.state.task.state !== "blocked") return undefined;
+    const waitingTask = waiting?.state.task;
+    if (!waiting || waitingTask?.state !== "blocked") return undefined;
     const blockers = await scope.tx.all<{ state: TaskStateName }>(
       "SELECT state FROM tasks WHERE blocks = ?",
       [waitingId],
@@ -367,7 +374,7 @@ export class TaskService {
     await this.#putTask(
       scope,
       waiting,
-      { ...waiting.state.task, state: transition("blocked", "unblock") },
+      { ...waitingTask, state: transition("blocked", "unblock") },
       null,
     );
     await scope.event("task.unblocked", waitingId, { title: waiting.row.title, by: byId });

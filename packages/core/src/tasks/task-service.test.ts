@@ -174,6 +174,63 @@ describe("task_claim", () => {
   });
 });
 
+describe("task_claim context", () => {
+  it("returns linked concepts in link order, skipping broken links", async () => {
+    await desk.changes.write(HUMAN, {
+      id: "company/pricing",
+      type: "Policy",
+      body: "Prices",
+      title: "Pricing",
+    });
+    await desk.changes.write(HUMAN, {
+      id: "customers/acme",
+      type: "Customer",
+      body: "ACME",
+      title: "ACME",
+    });
+    await desk.changes.write(HUMAN, { id: "company/discounts", type: "Policy", body: "Max 10%" });
+    const { id } = await tasks.taskCreate(HUMAN, {
+      title: "Quote",
+      body: [
+        "For [ACME](../customers/acme.md), see [discounts](../company/discounts.md)",
+        "and the [old sheet](../company/sheet.md) plus [pricing](../company/pricing.md).",
+        "Again: [ACME](../customers/acme.md). External: [x](https://example.com).",
+      ].join("\n"),
+    });
+    const claim = await tasks.taskClaim(AGENT, { id });
+    expect(claim.task.links).toEqual([
+      "customers/acme",
+      "company/discounts",
+      "company/sheet",
+      "company/pricing",
+    ]);
+    expect(claim.context.map((c) => c.id)).toEqual([
+      "customers/acme",
+      "company/discounts",
+      "company/pricing",
+    ]);
+    expect(claim.context[0]).toMatchObject({
+      type: "Customer",
+      body: "ACME",
+      title: "ACME",
+      version: 1,
+    });
+  });
+
+  it("caps context at 10 concepts", async () => {
+    const links: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      await desk.changes.write(HUMAN, { id: `notes/n${i}`, type: "Note", body: "" });
+      links.push(`[n${i}](../notes/n${i}.md)`);
+    }
+    const { id } = await tasks.taskCreate(HUMAN, { title: "Many", body: links.join(" ") });
+    const claim = await tasks.taskClaim(AGENT, { id });
+    expect(claim.context.map((c) => c.id)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `notes/n${i}`),
+    );
+  });
+});
+
 describe("leases", () => {
   it("expire after 15 minutes and are checked on every read path", async () => {
     const { id } = await tasks.taskCreate(HUMAN, { title: "x", body: "" });

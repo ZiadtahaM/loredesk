@@ -110,6 +110,7 @@ export {
 } from "./tasks/state.js";
 export {
   DEFAULT_LEASE_SECONDS,
+  MAX_CLAIM_CONTEXT,
   MAX_LEASE_SECONDS,
   type TaskClaimResult,
   TaskService,
