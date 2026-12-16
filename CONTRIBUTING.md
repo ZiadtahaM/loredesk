@@ -8,6 +8,7 @@ By contributing, you agree that your contributions are licensed under the [MIT L
 
 - **Report a bug**: open a [bug report](https://github.com/loredesk/loredesk/issues/new?template=bug_report.yml).
 - **Propose a change**: open a [feature request](https://github.com/loredesk/loredesk/issues/new?template=feature_request.yml).
+- **See what is planned**: read the [roadmap](ROADMAP.md), which also lists good first issues.
 - **Pick up a task**: look for issues labelled [`good first issue`](https://github.com/loredesk/loredesk/labels/good%20first%20issue) or [`help wanted`](https://github.com/loredesk/loredesk/labels/help%20wanted).
 - **Improve the docs**: fixes to `README.md`, `docs/spec.md` or this file are welcome.
 

@@ -25,6 +25,7 @@ const replacements = [
     "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/ui-graph.png)",
   ],
   ["](docs/spec.md)", "](https://github.com/loredesk/loredesk/blob/main/docs/spec.md)"],
+  ["](ROADMAP.md)", "](https://github.com/loredesk/loredesk/blob/main/ROADMAP.md)"],
 ];
 
 let content = await readFile(srcPath, "utf8");
