@@ -1,0 +1,20 @@
+{
+  "name": "business",
+  "title": "Small Business Desk",
+  "description": "Company knowledge base with offer, pricing policy, clients, processes, decisions, and a live ask-a-human approval flow.",
+  "project_kinds": ["project", "task"],
+  "sample_tasks": [
+    { "id": "tasks/t-b00001", "title": "Close ACME Q1 Retainer" },
+    { "id": "tasks/t-b00002", "title": "Send finalized Q1 quote to ACME" },
+    { "id": "tasks/t-b00003", "title": "Approve 12% discount for ACME Q1 quote" },
+    { "id": "tasks/t-b00004", "title": "Prepare ACME onboarding workspace and kickoff invite" }
+  ],
+  "suggested_actors": [
+    { "id": "human:owner", "name": "Owner" },
+    { "id": "agent:sales", "name": "Sales Agent" },
+    { "id": "agent:ops", "name": "Operations Agent" }
+  ],
+  "recommended_flags": {
+    "agent_writes": "draft"
+  }
+}

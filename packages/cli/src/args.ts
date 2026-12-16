@@ -30,6 +30,7 @@ export interface ParsedCli {
     onExisting: string | undefined;
     log: string | undefined;
     name: string | undefined;
+    template: string | undefined;
   };
 }
 
@@ -93,6 +94,7 @@ export function parseCliArgs(
       "on-existing": { type: "string" },
       log: { type: "string" },
       name: { type: "string" },
+      template: { type: "string" },
     },
   });
 
@@ -131,6 +133,7 @@ export function parseCliArgs(
       onExisting: values["on-existing"],
       log: values.log,
       name: values.name,
+      template: values.template,
     },
   };
 }

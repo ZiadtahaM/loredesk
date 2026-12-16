@@ -1,0 +1,21 @@
+{
+  "name": "personal",
+  "title": "Personal Life OS",
+  "description": "Personal knowledge base and household desk with areas, goals, todos, recurring bill reminders, and privacy notes for agents.",
+  "project_kinds": ["area", "goal", "todo"],
+  "sample_tasks": [
+    { "id": "tasks/t-p00001", "title": "Home & Utilities" },
+    { "id": "tasks/t-p00002", "title": "Keep household bills and services current" },
+    { "id": "tasks/t-p00003", "title": "Pay monthly electricity and internet bills" },
+    { "id": "tasks/t-p00004", "title": "Compare home insurance renewal quotes" },
+    { "id": "tasks/t-p00005", "title": "Book annual dental checkup and boiler service" }
+  ],
+  "suggested_actors": [
+    { "id": "human:owner", "name": "Owner" },
+    { "id": "agent:assistant", "name": "Personal Assistant" },
+    { "id": "agent:shopping", "name": "Shopping Agent" }
+  ],
+  "recommended_flags": {
+    "agent_writes": "draft"
+  }
+}

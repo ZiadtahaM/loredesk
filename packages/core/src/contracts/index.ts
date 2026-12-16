@@ -90,6 +90,18 @@ export {
   TaskListItemSchema,
 } from "./rest.js";
 export {
+  parseTemplateManifest,
+  TEMPLATE_MANIFEST_FILE,
+  type TemplateActor,
+  TemplateActorSchema,
+  type TemplateManifest,
+  TemplateManifestSchema,
+  type TemplateRecommendedFlags,
+  TemplateRecommendedFlagsSchema,
+  type TemplateSampleTask,
+  TemplateSampleTaskSchema,
+} from "./template.js";
+export {
   ActorsInputSchema,
   ActorsOutputSchema,
   ChangesInputSchema,

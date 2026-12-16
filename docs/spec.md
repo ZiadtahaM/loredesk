@@ -93,11 +93,11 @@ npx loredesk init --template business    # small company: offer, clients, proces
 
 | Template | Knowledge sections | Task kinds | Extras |
 |---|---|---|---|
-| `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | recurring bills and services, reminders, ACL examples that hide `finance/` and `health/` from shopping agents |
-| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe that closes tasks on merge |
-| `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approvals, sales and back-office examples |
+| `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | sample recurring bills, services and reminders as plain tasks (real recurrence/reminders arrive in v0.2), access-boundary note for hiding `finance/` and `health/` from shopping agents (enforced path-prefix ACL arrives in v0.2) |
+| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (first-party webhook recipe arrives in v0.2) |
+| `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approval flow example, sales and back-office examples |
 
-Each template is just an OKF bundle plus a small config, so you can write your own and share it.
+Each template is an OKF bundle plus `loredesk.template.json` (project kinds, sample tasks, suggested actors, and recommended flags), so you can write your own and share it. `loredesk init` refuses to overwrite an existing database file (pick another `--db` or delete it first), rejects unknown template names without creating a DB file (listing available templates), creates an empty desk when `--template` is omitted, registers the template's suggested actors without tokens, and prints the recommended startup flags and `loredesk connect <actor>` next steps (pass `--json` for machine-readable output).
 
 ---
 
@@ -1040,7 +1040,7 @@ Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id
 ## CLI
 
 ```bash
-loredesk init --template personal|dev|business   # new desk with starter structure
+loredesk init [--template personal|dev|business] # new desk (empty or from starter template)
 loredesk                      # serve UI + API + MCP/HTTP (default 127.0.0.1:4747, ./lore.db)
 loredesk connect <actor>      # print local stdio snippets (add --url <base> [--rotate] for token auth)
 loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
@@ -1071,6 +1071,7 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` or `mcp` stdio proxy |
 | `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` (embedded or proxy) and Codex/Cursor/script snippets |
 | `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
+| `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `personal`) |
 | `--json` | – | `false` | Machine-readable JSON output |
 
 Planned v0.2 sleep flags: `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`.

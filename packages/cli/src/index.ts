@@ -15,3 +15,13 @@ export {
   normalizeBaseUrl,
   resolveCustomDbPath,
 } from "./connect.js";
+export {
+  buildInitNextCommands,
+  formatInitText,
+  formatRecommendedFlagArgs,
+  type InitOutput,
+  type LoadedTemplate,
+  listAvailableTemplates,
+  loadTemplate,
+  resolveTemplatesDir,
+} from "./templates.js";

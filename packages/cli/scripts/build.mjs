@@ -11,6 +11,8 @@ const migrationsSrc = resolve(cliDir, "../core/src/storage/migrations");
 const migrationsDst = join(distDir, "migrations");
 const uiDistSrc = resolve(cliDir, "../ui/dist");
 const uiDistDst = join(distDir, "ui");
+const templatesSrc = resolve(repoRoot, "templates");
+const templatesDst = join(distDir, "templates");
 
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
@@ -49,5 +51,8 @@ await build({
 await chmod(join(distDir, "bin.js"), 0o755);
 await cp(migrationsSrc, migrationsDst, { recursive: true });
 await cp(uiDistSrc, uiDistDst, { recursive: true });
+await cp(templatesSrc, templatesDst, { recursive: true });
 
-console.log(`Built ${join(distDir, "bin.js")} + cli.js, copied SQL migrations and built Web UI.`);
+console.log(
+  `Built ${join(distDir, "bin.js")} + cli.js, copied SQL migrations, built Web UI, and templates.`,
+);

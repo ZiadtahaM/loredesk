@@ -1,0 +1,20 @@
+{
+  "name": "dev",
+  "title": "Software Engineering Desk",
+  "description": "Engineering knowledge base with coding conventions, environments, project ADRs, epic/story/task hierarchy, dependency DAG, and branch/PR refs.",
+  "project_kinds": ["epic", "story", "task"],
+  "sample_tasks": [
+    { "id": "tasks/t-d00001", "title": "Idempotent Checkout Payments" },
+    { "id": "tasks/t-d00002", "title": "Implement idempotency middleware and storage" },
+    { "id": "tasks/t-d00003", "title": "Add idempotency_keys table migration" },
+    { "id": "tasks/t-d00004", "title": "Wire idempotency middleware into POST /charges" },
+    { "id": "tasks/t-d00005", "title": "Write concurrent replay integration tests" },
+    { "id": "tasks/t-d00006", "title": "Verify staging rollout and review PR #42" }
+  ],
+  "suggested_actors": [
+    { "id": "human:lead", "name": "Tech Lead" },
+    { "id": "agent:coder", "name": "Coding Agent" },
+    { "id": "agent:reviewer", "name": "Review Agent" }
+  ],
+  "recommended_flags": {}
+}

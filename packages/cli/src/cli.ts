@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   exportBundle,
   type ImportExistingStrategy,
@@ -24,6 +25,12 @@ import {
   normalizeBaseUrl,
   resolveCustomDbPath,
 } from "./connect.js";
+import {
+  buildInitNextCommands,
+  formatInitText,
+  type InitOutput,
+  loadTemplate,
+} from "./templates.js";
 
 export const CLI_VERSION = "0.1.0";
 
@@ -46,6 +53,7 @@ export function formatHelp(): string {
     "Loredesk — shared brain and task desk for AI agents and humans.",
     "",
     "Usage:",
+    "  loredesk init [--template <name>]  Create a new desk (templates: business, dev, personal)",
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
     "  loredesk connect <actor>      Print client setup snippets (pass --url for network/token auth)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
@@ -68,6 +76,7 @@ export function formatHelp(): string {
     "  --url <url>                   Base server URL for `connect` or `mcp` proxy (LOREDESK_URL)",
     "  --token <token>               Bearer token for `mcp` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
+    "  --template <name>             Starter template for `init` (business | dev | personal)",
     "  --json                        Output machine-readable JSON",
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
@@ -310,6 +319,89 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
     const defaultActor = config.actor ?? DEFAULT_LOCAL_ACTOR;
 
     switch (command) {
+      case "init": {
+        if (positionals.length > 0) {
+          throw new Error(
+            "Usage: loredesk init [--template <name>] [--db <path>] [--as <actor>] [--json]",
+          );
+        }
+        if (config.dbPath === ":memory:") {
+          throw new Error(
+            "Cannot initialize an in-memory database (':memory:'). Pass a file path with --db <path> or omit --db to use ./lore.db.",
+          );
+        }
+        const loaded =
+          flags.template !== undefined ? await loadTemplate(flags.template) : undefined;
+        const dbPath = resolve(config.dbPath);
+        if (existsSync(dbPath)) {
+          throw new Error(
+            `Database already exists at ${dbPath}. Pick another path with --db <path> or delete the existing file first.`,
+          );
+        }
+        await mkdir(dirname(dbPath), { recursive: true });
+        const customDbPath = resolveCustomDbPath(flags.explicitDb);
+        const desk = await openDesk({
+          path: dbPath,
+          agentWrites: config.agentWrites,
+        });
+        let output: InitOutput;
+        try {
+          let conceptsImported = 0;
+          const warnings = [];
+          const actorsAdded: { id: string; name: string }[] = [];
+
+          if (loaded !== undefined) {
+            const imported = await importBundle(desk.changes, defaultActor, {
+              dir: loaded.dir,
+              log: `init template ${loaded.name}`,
+            });
+            conceptsImported = imported.concepts.length;
+            warnings.push(...imported.warnings);
+
+            for (const actor of loaded.manifest.suggested_actors) {
+              const added = await desk.actors.addActor(actor.id, {
+                name: actor.name,
+                withToken: false,
+              });
+              actorsAdded.push({ id: added.id, name: added.name });
+            }
+          }
+
+          const recommendedFlags = loaded?.manifest.recommended_flags ?? {};
+          output = {
+            dbPath,
+            template: loaded?.name ?? null,
+            conceptsImported,
+            actorsAdded,
+            recommendedFlags,
+            nextCommands: buildInitNextCommands({
+              ...(customDbPath !== undefined ? { customDbPath } : {}),
+              recommendedFlags,
+              suggestedActors: actorsAdded,
+            }),
+            warnings,
+          };
+        } catch (error) {
+          // Init created this file; do not leave a half-initialized desk behind.
+          await desk.close();
+          await Promise.all(
+            ["", "-wal", "-shm", "-journal"].map((suffix) => rm(dbPath + suffix, { force: true })),
+          );
+          throw error;
+        }
+        await desk.close();
+
+        if (flags.json) {
+          io.stdout(`${JSON.stringify(output, null, 2)}\n`);
+          return 0;
+        }
+        io.stdout(formatInitText(output));
+        for (const w of output.warnings) {
+          io.stderr(`warning [${w.code}] ${w.path}: ${w.message}\n`);
+        }
+        return 0;
+      }
+
       case "serve":
         return await runServe(config, io);
 

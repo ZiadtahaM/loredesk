@@ -170,6 +170,23 @@ describe("loredesk packed CLI e2e", () => {
     const versionOut = runNpx(tarball, ["--version"], { cwd: workDir, env: npxEnv });
     expect(versionOut.trim()).toBe("0.1.0");
 
+    // 2b. Verify bundled templates ship in the npm tarball via `loredesk init --template dev`
+    const initDbPath = join(workDir, "dev-template.db");
+    const initOut = runNpx(tarball, ["init", "--template", "dev", "--db", initDbPath, "--json"], {
+      cwd: workDir,
+      env: npxEnv,
+    });
+    const initJson = JSON.parse(initOut) as {
+      template: string;
+      conceptsImported: number;
+      actorsAdded: { id: string; name: string }[];
+      warnings: unknown[];
+    };
+    expect(initJson.template).toBe("dev");
+    expect(initJson.conceptsImported).toBeGreaterThanOrEqual(10);
+    expect(initJson.warnings).toEqual([]);
+    expect(initJson.actorsAdded.map((a) => a.id)).toContain("agent:coder");
+
     // 3. Start packed HTTP server (first run) and verify friendly banner prints claude mcp add
     const server = await startPackedServer(tarball, dbPath, { cwd: workDir, env: npxEnv });
     cleanups.push(() => server.stop());
