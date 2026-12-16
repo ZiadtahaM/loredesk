@@ -1,0 +1,61 @@
+import type { ConceptStatus } from "../frontmatter.js";
+
+export const DEFAULT_CONCEPT_TYPE = "Concept";
+
+/** One file to import, with a bundle-relative POSIX path (e.g. "company/pricing.md"). */
+export interface BundleFile {
+  path: string;
+  content: string;
+}
+
+export type ImportWarningCode =
+  | "BROKEN_LINK"
+  | "INVALID_FRONTMATTER"
+  | "INVALID_ID"
+  | "MISSING_TYPE"
+  | "INVALID_NAMESPACE"
+  | "SKIPPED_EXISTING";
+
+export interface ImportWarning {
+  code: ImportWarningCode;
+  /** Bundle-relative POSIX path (or concept id) where the warning occurred. */
+  path: string;
+  message: string;
+  /** Unresolved target concept id for BROKEN_LINK warnings. */
+  target?: string;
+}
+
+export type ImportExistingStrategy = "update" | "skip" | "error";
+
+export interface ImportFilesOptions {
+  /** Type assigned to files without frontmatter or without `type`. Default: "Concept". */
+  defaultType?: string;
+  /** Status assigned when `loredesk.status` is absent. Default: "published". */
+  defaultStatus?: ConceptStatus;
+  /** Behaviour when a concept id already exists in the desk. Default: "update". */
+  onExisting?: ImportExistingStrategy;
+  /** Change message recorded on the import change row. */
+  log?: string;
+}
+
+export interface ImportBundleOptions extends ImportFilesOptions {
+  /** Directory containing the OKF bundle or plain Markdown files. */
+  dir: string;
+}
+
+export interface ImportResult {
+  /** Single import change id (e.g. "c-1"), undefined when nothing changed. */
+  change?: string;
+  /** Concept ids imported (created + updated + unchanged). */
+  concepts: string[];
+  /** Number of newly created concepts. */
+  created: number;
+  /** Number of existing concepts updated with new revisions. */
+  updated: number;
+  /** Number of existing concepts whose content was already identical. */
+  unchanged: number;
+  /** Bundle-relative paths skipped (index.md, log.md, non-concept or existing-skipped files). */
+  skipped: string[];
+  /** Non-fatal issues collected during import, including broken links. */
+  warnings: ImportWarning[];
+}

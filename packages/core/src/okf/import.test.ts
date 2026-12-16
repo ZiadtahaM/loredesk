@@ -1,0 +1,384 @@
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { SearchService } from "../search/search-service.js";
+import { createTestDesk, errorCode } from "../testing.js";
+import { importBundle, importFiles } from "./import.js";
+
+const FIXTURES_DIR = resolve(import.meta.dirname, "../../../../fixtures/okf");
+const ACTOR = "human:patryk";
+
+describe("importBundle (fixtures)", () => {
+  it("imports minimal bundle in one change and skips index.md and log.md", async () => {
+    const desk = await createTestDesk();
+    const res = await importBundle(desk.changes, ACTOR, {
+      dir: resolve(FIXTURES_DIR, "minimal"),
+    });
+
+    expect(res.change).toBe("c-1");
+    expect(res.created).toBe(2);
+    expect(res.updated).toBe(0);
+    expect(res.unchanged).toBe(0);
+    expect(res.concepts).toEqual(["company/pricing", "overview"]);
+    expect(res.skipped).toEqual(["index.md", "log.md"]);
+    expect(res.warnings).toEqual([]);
+
+    const changes = await desk.storage.all<{ id: number; kind: string; actor: string }>(
+      "SELECT id, kind, actor FROM changes",
+    );
+    expect(changes).toEqual([{ id: 1, kind: "import", actor: ACTOR }]);
+
+    const read = await desk.changes.read({
+      ids: ["overview", "company/pricing", "index", "log"],
+      with_backlinks: true,
+    });
+    expect(read.missing).toEqual(["index", "log"]);
+    expect(read.concepts).toHaveLength(2);
+    const [overview, pricing] = read.concepts;
+    expect(overview?.type).toBe("Concept");
+    expect(overview?.links).toEqual(["company/pricing"]);
+    expect(overview?.backlinks).toEqual(["company/pricing"]);
+    expect(pricing?.type).toBe("Policy");
+    expect(pricing?.title).toBe("Pricing Policy");
+    expect(pricing?.timestamp).toBe("2026-12-01T10:00:00Z");
+    expect(pricing?.tags).toEqual(["pricing", "sales"]);
+
+    // One import change means one revert undoes the entire import.
+    const reverted = await desk.changes.revert(ACTOR, "c-1");
+    expect(reverted.reverted.map((r) => r.id).sort()).toEqual(["company/pricing", "overview"]);
+    const afterRevert = await desk.changes.read({ ids: ["overview", "company/pricing"] });
+    expect(afterRevert.concepts).toEqual([]);
+  });
+
+  it("imports Google-style bundle with references/ and type: Reference", async () => {
+    const desk = await createTestDesk();
+    const res = await importBundle(desk.changes, ACTOR, {
+      dir: resolve(FIXTURES_DIR, "google-style"),
+    });
+
+    expect(res.change).toBe("c-1");
+    expect(res.created).toBe(4);
+    expect(res.skipped).toEqual(["index.md", "log.md"]);
+    expect(res.warnings).toEqual([]);
+    expect(res.concepts).toEqual([
+      "concepts/knowledge-graph",
+      "guides/authoring",
+      "references/bigquery-docs",
+      "references/okf-spec",
+    ]);
+
+    const read = await desk.changes.read({
+      ids: ["references/okf-spec", "references/bigquery-docs"],
+    });
+    expect(read.concepts.map((c) => c.type)).toEqual(["Reference", "Reference"]);
+    expect(read.concepts[0]?.resource).toBe(
+      "https://github.com/GoogleCloudPlatform/knowledge-catalog",
+    );
+    expect(read.concepts[1]?.resource).toBe("https://cloud.google.com/bigquery/docs");
+  });
+
+  it("imports edge-cases bundle without errors, preserves extra/non-ASCII, and reports broken links", async () => {
+    const desk = await createTestDesk();
+    const res = await importBundle(desk.changes, ACTOR, {
+      dir: resolve(FIXTURES_DIR, "edge-cases"),
+    });
+
+    expect(res.change).toBe("c-1");
+    expect(res.created).toBe(5);
+    expect(res.skipped).toEqual([]);
+    expect(res.concepts).toEqual([
+      "notes/empty-body",
+      "notes/multilingual",
+      "notes/unusual-fields",
+      "ops/incidents/2026/outage-db",
+      "runbooks/db-failover",
+    ]);
+
+    // Warnings list every broken link and ignore links inside code blocks / external URLs.
+    const broken = res.warnings.filter((w) => w.code === "BROKEN_LINK");
+    expect(broken.map((w) => ({ path: w.path, target: w.target }))).toEqual([
+      { path: "notes/multilingual.md", target: "notes/missing-note" },
+      { path: "runbooks/db-failover.md", target: "runbooks/does-not-exist" },
+      { path: "runbooks/db-failover.md", target: "decisions/2026/adr-999" },
+    ]);
+
+    const read = await desk.changes.read({
+      ids: [
+        "runbooks/db-failover",
+        "ops/incidents/2026/outage-db",
+        "notes/multilingual",
+        "notes/empty-body",
+        "notes/unusual-fields",
+      ],
+    });
+    const byId = new Map(read.concepts.map((c) => [c.id, c]));
+
+    const runbook = byId.get("runbooks/db-failover");
+    expect(runbook?.type).toBe("Runbook");
+    expect(runbook?.extra).toEqual({
+      severity: 1,
+      automated: false,
+      flag_text: "true",
+      version_text: "1.0",
+      owner_meta: { team: "platform-sre", oncall: ["alice", "bob"] },
+      deprecated_at: null,
+    });
+
+    const postmortem = byId.get("ops/incidents/2026/outage-db");
+    expect(postmortem?.type).toBe("Postmortem");
+    expect(postmortem?.body).toContain("Zażółć gęślą jaźń");
+    expect(postmortem?.links).toEqual(["runbooks/db-failover"]);
+
+    const multilingual = byId.get("notes/multilingual");
+    expect(multilingual?.body).toContain("知識ベース");
+    expect(multilingual?.body).toContain("📚 🔗 ✅");
+
+    const stub = byId.get("notes/empty-body");
+    expect(stub?.type).toBe("Stub");
+    expect(stub?.body).toBe("");
+    expect(stub?.extra).toEqual({ placeholder: true });
+
+    const unusual = byId.get("notes/unusual-fields");
+    expect(unusual?.title).toBeUndefined();
+    expect(unusual?.tags).toEqual([]);
+    expect(unusual?.extra).toEqual({
+      title: 42,
+      tags: "solo",
+      custom_list: ["alpha", "beta"],
+    });
+
+    // FTS index is populated during import (Polish inflection works).
+    const search = new SearchService({ storage: desk.storage });
+    const hits = await search.search({ query: "rabat" });
+    expect(hits.hits.some((h) => h.id === "ops/incidents/2026/outage-db")).toBe(true);
+  });
+
+  it("imports plain-markdown folder with default and configurable type", async () => {
+    const desk = await createTestDesk();
+    const res = await importBundle(desk.changes, ACTOR, {
+      dir: resolve(FIXTURES_DIR, "plain-markdown"),
+    });
+
+    expect(res.change).toBe("c-1");
+    expect(res.created).toBe(3);
+    expect(res.warnings).toEqual([]);
+    expect(res.concepts).toEqual([
+      "getting-started",
+      "notes/ideas/roadmap",
+      "notes/meeting-2026-12-10",
+    ]);
+
+    const read = await desk.changes.read({ ids: res.concepts });
+    expect(read.concepts.every((c) => c.type === "Concept")).toBe(true);
+    expect(read.concepts[0]?.body).toContain("# Getting Started");
+
+    // Configurable defaultType
+    const desk2 = await createTestDesk();
+    const res2 = await importBundle(desk2.changes, ACTOR, {
+      dir: resolve(FIXTURES_DIR, "plain-markdown"),
+      defaultType: "Note",
+    });
+    const read2 = await desk2.changes.read({ ids: res2.concepts });
+    expect(read2.concepts.every((c) => c.type === "Note")).toBe(true);
+  });
+
+  it("throws NOT_FOUND for missing directory", async () => {
+    const desk = await createTestDesk();
+    expect(
+      await errorCode(() =>
+        importBundle(desk.changes, ACTOR, { dir: resolve(FIXTURES_DIR, "does-not-exist") }),
+      ),
+    ).toBe("NOT_FOUND");
+  });
+});
+
+describe("importFiles edge cases", () => {
+  it("is idempotent on repeated import and supports update/skip/error strategies", async () => {
+    const desk = await createTestDesk();
+    const files = [{ path: "a.md", content: "---\ntype: Note\n---\nHello\n" }];
+
+    const first = await importFiles(desk.changes, ACTOR, files);
+    expect(first.change).toBe("c-1");
+    expect(first.created).toBe(1);
+
+    // Identical re-import creates no change.
+    const second = await importFiles(desk.changes, ACTOR, files);
+    expect(second.change).toBeUndefined();
+    expect(second.unchanged).toBe(1);
+    expect(second.updated).toBe(0);
+
+    // onExisting: "skip" keeps existing concept untouched.
+    const updatedFiles = [{ path: "a.md", content: "---\ntype: Note\n---\nUpdated\n" }];
+    const skipped = await importFiles(desk.changes, ACTOR, updatedFiles, { onExisting: "skip" });
+    expect(skipped.change).toBeUndefined();
+    expect(skipped.skipped).toEqual(["a.md"]);
+    expect(skipped.warnings.map((w) => w.code)).toEqual(["SKIPPED_EXISTING"]);
+
+    // onExisting: "error" throws VERSION_CONFLICT.
+    expect(
+      await errorCode(() =>
+        importFiles(desk.changes, ACTOR, updatedFiles, { onExisting: "error" }),
+      ),
+    ).toBe("VERSION_CONFLICT");
+
+    // Default onExisting: "update" bumps version in one import change.
+    const updated = await importFiles(desk.changes, ACTOR, updatedFiles);
+    expect(updated.change).toBe("c-2");
+    expect(updated.updated).toBe(1);
+    const { concepts } = await desk.changes.read({ ids: ["a"] });
+    expect(concepts[0]?.version).toBe(2);
+    expect(concepts[0]?.body).toBe("Updated\n");
+  });
+
+  it("handles malformed frontmatter, missing type, reserved nested files, and invalid paths", async () => {
+    const desk = await createTestDesk();
+    const res = await importFiles(desk.changes, ACTOR, [
+      { path: "index.md", content: "# Root index" },
+      { path: "folder/index.md", content: "# Nested index" },
+      { path: "folder/log.md", content: "# Nested log" },
+      { path: ".git/config.md", content: "ignored" },
+      { path: "image.png", content: "binary" },
+      { path: "Bad Name.md", content: "# Spaces" },
+      { path: "bad-yaml.md", content: "---\n: : [\n---\nBody\n" },
+      { path: "no-type.md", content: "---\ntitle: Missing Type\n---\nBody\n" },
+    ]);
+
+    expect(res.concepts).toEqual(["bad-yaml", "no-type"]);
+    expect(res.skipped).toEqual([
+      ".git/config.md",
+      "Bad Name.md",
+      "folder/index.md",
+      "folder/log.md",
+      "image.png",
+      "index.md",
+    ]);
+    expect(res.warnings.map((w) => w.code).sort()).toEqual([
+      "INVALID_FRONTMATTER",
+      "INVALID_ID",
+      "MISSING_TYPE",
+    ]);
+
+    const read = await desk.changes.read({ ids: ["bad-yaml", "no-type"] });
+    expect(read.concepts[0]?.type).toBe("Concept");
+    expect(read.concepts[0]?.body).toBe("---\n: : [\n---\nBody\n");
+    expect(read.concepts[1]?.type).toBe("Concept");
+    expect(read.concepts[1]?.title).toBe("Missing Type");
+  });
+
+  it("imports projects and tasks in dependency order and recovers from cyclic/missing refs", async () => {
+    const desk = await createTestDesk();
+    const res = await importFiles(desk.changes, ACTOR, [
+      {
+        path: "tasks/t-aaaaaa.md",
+        content: `---
+type: Task
+title: Child depending on later id
+loredesk:
+  status: published
+task:
+  kind: task
+  state: open
+  project: projects/alpha
+  parent: tasks/t-zzzzzz
+  depends_on:
+    - tasks/t-mmmmmm
+  priority: 1
+---
+
+Child task body.
+`,
+      },
+      {
+        path: "tasks/t-mmmmmm.md",
+        content: `---
+type: Task
+title: Dependency task
+task:
+  kind: task
+  state: open
+  project: projects/alpha
+  parent: tasks/t-zzzzzz
+---
+
+Dependency body.
+`,
+      },
+      {
+        path: "tasks/t-zzzzzz.md",
+        content: `---
+type: Task
+title: Parent epic
+task:
+  kind: epic
+  state: open
+  project: projects/alpha
+---
+
+Epic body.
+`,
+      },
+      {
+        path: "projects/alpha.md",
+        content: `---
+type: Project
+title: Alpha
+project:
+  state: active
+  owner: human:patryk
+  kinds:
+    - epic
+    - task
+---
+
+Goal of Alpha.
+`,
+      },
+      {
+        path: "tasks/t-cycaaa.md",
+        content: `---
+type: Task
+title: Cycle A
+task:
+  depends_on:
+    - tasks/t-cycbbb
+  project: projects/missing
+---
+
+Cycle A.
+`,
+      },
+      {
+        path: "tasks/t-cycbbb.md",
+        content: `---
+type: Task
+title: Cycle B
+task:
+  depends_on:
+    - tasks/t-cycaaa
+---
+
+Cycle B.
+`,
+      },
+    ]);
+
+    expect(res.change).toBe("c-1");
+    expect(res.created).toBe(6);
+
+    const read = await desk.changes.read({
+      ids: ["projects/alpha", "tasks/t-zzzzzz", "tasks/t-aaaaaa"],
+    });
+    expect(read.concepts[0]?.project).toEqual({
+      state: "active",
+      owner: "human:patryk",
+      kinds: ["epic", "task"],
+    });
+    expect(read.concepts[1]?.task?.children?.total).toBe(2);
+    expect(read.concepts[2]?.task?.depends_on).toEqual(["tasks/t-mmmmmm"]);
+    expect(read.concepts[2]?.task?.ready).toBe(false);
+
+    // Cycle and missing project emitted INVALID_NAMESPACE warnings without failing import.
+    expect(
+      res.warnings.filter((w) => w.code === "INVALID_NAMESPACE").length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+});

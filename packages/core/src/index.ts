@@ -64,6 +64,17 @@ export {
   validateSlug,
 } from "./ids.js";
 export { type ExtractedLink, extractLinks, resolveLinkTarget } from "./links.js";
+export { importBundle, importFiles, walkMarkdownFiles } from "./okf/import.js";
+export {
+  type BundleFile,
+  DEFAULT_CONCEPT_TYPE,
+  type ImportBundleOptions,
+  type ImportExistingStrategy,
+  type ImportFilesOptions,
+  type ImportResult,
+  type ImportWarning,
+  type ImportWarningCode,
+} from "./okf/types.js";
 export {
   DEFAULT_SCRATCH_MAX_BYTES,
   DEFAULT_SCRATCH_MAX_KEYS,
