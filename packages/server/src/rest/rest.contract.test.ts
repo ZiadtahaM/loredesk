@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -33,6 +34,8 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import { ACTOR_HEADER } from "../actor.js";
 import { createApp } from "../app.js";
+import { startNodeServer } from "../node-server.js";
+import { PROXY_HEADERS } from "../security.js";
 
 function req(
   app: ReturnType<typeof createApp>,
@@ -46,6 +49,8 @@ function req(
   } = {},
 ) {
   const headers: Record<string, string> = { ...options.headers };
+  const hasHost = Object.keys(headers).some((key) => key.toLowerCase() === "host");
+  if (!hasHost) headers.host = "127.0.0.1";
   if (options.actor !== undefined) headers[ACTOR_HEADER] = options.actor;
   if (options.token !== undefined) headers.authorization = `Bearer ${options.token}`;
   const init: RequestInit = { method, headers };
@@ -54,6 +59,37 @@ function req(
     init.body = JSON.stringify(options.body);
   }
   return app.request(path, init);
+}
+
+async function sendRawHttpRequest(
+  host: string,
+  port: number,
+  rawRequest: string,
+): Promise<{ status: number; headers: string; body: string }> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ host, port });
+    const chunks: Buffer[] = [];
+    socket.on("connect", () => {
+      socket.write(rawRequest);
+    });
+    socket.on("data", (chunk) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    socket.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      const sep = text.indexOf("\r\n\r\n");
+      const head = sep === -1 ? text : text.slice(0, sep);
+      const body = sep === -1 ? "" : text.slice(sep + 4);
+      const statusLine = head.split("\r\n", 1)[0] ?? "";
+      const match = /^HTTP\/\d+\.\d+\s+(\d{3})\b/.exec(statusLine);
+      if (!match) {
+        reject(new Error(`Unexpected HTTP status line: ${statusLine}`));
+        return;
+      }
+      resolve({ status: Number(match[1]), headers: head, body });
+    });
+    socket.on("error", reject);
+  });
 }
 
 describe("REST API contract tests", () => {
@@ -635,25 +671,26 @@ describe("REST API contract tests", () => {
     expect(revVer.reverted).toEqual([{ id: "company/pricing", version: 3, deleted: false }]);
 
     // Static UI & SPA fallback
-    const rootRes = await app.request("/");
+    const localHostHeaders = { headers: { host: "127.0.0.1" } };
+    const rootRes = await app.request("/", localHostHeaders);
     expect(rootRes.status).toBe(200);
     expect(rootRes.headers.get("content-type")).toContain("text/html");
     expect(await rootRes.text()).toContain('<div id="app">ok</div>');
 
-    const spaRes = await app.request("/concepts/company/pricing");
+    const spaRes = await app.request("/concepts/company/pricing", localHostHeaders);
     expect(spaRes.status).toBe(200);
     expect(spaRes.headers.get("content-type")).toContain("text/html");
 
-    const assetRes = await app.request("/assets/app.js");
+    const assetRes = await app.request("/assets/app.js", localHostHeaders);
     expect(assetRes.status).toBe(200);
     expect(assetRes.headers.get("content-type")).toContain("application/javascript");
     expect(assetRes.headers.get("cache-control")).toContain("immutable");
 
-    const missingAsset = await app.request("/assets/nope.js");
+    const missingAsset = await app.request("/assets/nope.js", localHostHeaders);
     expect(missingAsset.status).toBe(404);
 
     // Path traversal blocked
-    const traversal = await app.request("/../package.json");
+    const traversal = await app.request("/../package.json", localHostHeaders);
     expect(traversal.status).toBe(404);
   });
 
@@ -1269,11 +1306,19 @@ describe("REST API contract tests", () => {
       expect(ErrorEnvelopeSchema.parse(await evilHost.json()).error.code).toBe("FORBIDDEN");
     }
 
+    // Missing Host header in local mode -> 403 FORBIDDEN (no URL fallback)
+    for (const path of ["/api/v1/orient", "/api/v1/health", "/"]) {
+      const missingHost = await localApp.request(path, { method: "GET" });
+      expect(missingHost.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await missingHost.json()).error.code).toBe("FORBIDDEN");
+    }
+
     const emptyHost = await localApp.request("/api/v1/orient", {
       method: "GET",
       headers: { host: "" },
     });
     expect(emptyHost.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await emptyHost.json()).error.code).toBe("FORBIDDEN");
 
     const subLocalhost = await localApp.request("/api/v1/orient", {
       method: "GET",
@@ -1291,16 +1336,10 @@ describe("REST API contract tests", () => {
 
     // --- 3. Local mode reverse-proxy headers check ---
 
-    for (const [header, value] of [
-      ["x-forwarded-for", "203.0.113.10"],
-      ["forwarded", "for=203.0.113.10"],
-      ["x-forwarded-host", "desk.example.com"],
-      ["x-real-ip", "203.0.113.10"],
-      ["cf-connecting-ip", "203.0.113.10"],
-    ] as const) {
+    for (const header of PROXY_HEADERS) {
       const proxied = await localApp.request("/api/v1/orient", {
         method: "GET",
-        headers: { host: "127.0.0.1:4747", [header]: value },
+        headers: { host: "127.0.0.1:4747", [header]: "proxy-trace" },
       });
       expect(proxied.status).toBe(403);
       const err = ErrorEnvelopeSchema.parse(await proxied.json());
@@ -1325,5 +1364,94 @@ describe("REST API contract tests", () => {
     });
     expect(tokenHostRes.status).toBe(200);
     expect(OrientOutputSchema.parse(await tokenHostRes.json()).actor).toBe("agent:proxied");
+
+    for (const [header, value] of [
+      ["x-forwarded-proto", "https"],
+      ["via", "1.1 proxy.example.com"],
+    ] as const) {
+      const withToken = await tokenApp.request("/api/v1/orient", {
+        method: "GET",
+        headers: {
+          host: "desk.example.com",
+          [header]: value,
+          authorization: `Bearer ${token}`,
+        },
+      });
+      expect(withToken.status).toBe(200);
+      expect(OrientOutputSchema.parse(await withToken.json()).actor).toBe("agent:proxied");
+
+      const withoutToken = await tokenApp.request("/api/v1/orient", {
+        method: "GET",
+        headers: {
+          host: "desk.example.com",
+          [header]: value,
+        },
+      });
+      expect(withoutToken.status).toBe(401);
+      expect(ErrorEnvelopeSchema.parse(await withoutToken.json()).error.code).toBe("UNAUTHORIZED");
+    }
+  });
+
+  it("rejects HTTP/1.0 requests without Host on a real loopback server while allowing Host-bearing HTTP/1.0, HTTP/1.1, static UI, and MCP", async () => {
+    const uiDir = await mkdtemp(join(tmpdir(), "loredesk-ui-socket-"));
+    cleanups.push(() => rm(uiDir, { recursive: true, force: true }));
+    await writeFile(join(uiDir, "index.html"), '<!doctype html><div id="app">loopback</div>');
+
+    const running = await startNodeServer({
+      dbPath: ":memory:",
+      host: "127.0.0.1",
+      port: 0,
+      uiDir,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => running.close());
+
+    // Raw HTTP/1.0 without Host -> 403 FORBIDDEN
+    const noHostRes = await sendRawHttpRequest(
+      "127.0.0.1",
+      running.port,
+      "GET /api/v1/orient HTTP/1.0\r\n\r\n",
+    );
+    expect(noHostRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(JSON.parse(noHostRes.body)).error.code).toBe("FORBIDDEN");
+
+    // Raw HTTP/1.0 with loopback Host -> 200
+    const withHostRes = await sendRawHttpRequest(
+      "127.0.0.1",
+      running.port,
+      "GET /api/v1/orient HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    expect(withHostRes.status).toBe(200);
+    expect(OrientOutputSchema.parse(JSON.parse(withHostRes.body)).actor).toBe("human:local");
+
+    // Local UI static "/" works over HTTP/1.1 with Host
+    const uiRes = await fetch(`${running.url}/`);
+    expect(uiRes.status).toBe(200);
+    expect(await uiRes.text()).toContain('<div id="app">loopback</div>');
+
+    // curl-style HTTP/1.1 (Host present, no Origin) works
+    const curlStyleRes = await fetch(`${running.url}/api/v1/orient`);
+    expect(curlStyleRes.status).toBe(200);
+    expect(OrientOutputSchema.parse(await curlStyleRes.json()).actor).toBe("human:local");
+
+    // MCP Streamable HTTP works with Host
+    const mcpRes = await fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "test-client", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(mcpRes.status).toBe(200);
   });
 });

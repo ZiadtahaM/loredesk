@@ -4,10 +4,33 @@ import { type AuthMode, isLoopbackHost } from "./actor.js";
 /** Reverse-proxy / tunnel forwarding headers rejected in local (tokenless) mode. */
 export const PROXY_HEADERS = [
   "forwarded",
+  "via",
   "x-forwarded-for",
   "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-forwarded-port",
+  "x-forwarded-scheme",
+  "x-forwarded-ssl",
+  "x-forwarded-server",
+  "x-forwarded-prefix",
+  "x-original-forwarded-for",
+  "x-original-host",
+  "x-original-url",
   "x-real-ip",
+  "x-client-ip",
+  "x-cluster-client-ip",
+  "true-client-ip",
+  "fastly-client-ip",
+  "fly-client-ip",
   "cf-connecting-ip",
+  "cf-ray",
+  "cf-visitor",
+  "cf-ipcountry",
+  "cdn-loop",
+  "x-azure-clientip",
+  "x-azure-socketip",
+  "x-appengine-user-ip",
+  "proxy-connection",
 ] as const;
 
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -96,8 +119,8 @@ async function requestCarriesBody(request: Request): Promise<boolean> {
 
 /**
  * Registers HTTP hardening middleware:
- * - In `local` mode (all routes): rejects non-loopback `Host` headers (DNS rebinding)
- *   and reverse-proxy / tunnel forwarding headers.
+ * - In `local` mode (all routes): rejects missing, empty, or non-loopback `Host` headers
+ *   (DNS rebinding) and reverse-proxy / tunnel forwarding headers.
  * - In `local` mode (`/api/v1/*`, `/mcp`): rejects cross-origin / cross-site unsafe
  *   methods (CSRF via `Origin` and `Sec-Fetch-Site`).
  * - In both modes (`/api/v1/*`): requires JSON `Content-Type` (`application/json` or
@@ -107,22 +130,12 @@ export function registerSecurityMiddleware(app: Hono, authMode: AuthMode): void 
   if (authMode === "local") {
     app.use("*", async (c, next) => {
       // 1. Host header check (DNS rebinding protection).
-      // Use explicit Host header when present; fall back to request URL host for in-process Hono tests.
       const rawHost = c.req.raw.headers.get("host");
-      let hostname: string | null;
-      if (rawHost !== null) {
-        hostname = parseHostHeaderHostname(rawHost);
-      } else {
-        try {
-          hostname = new URL(c.req.raw.url).hostname;
-        } catch {
-          hostname = null;
-        }
-      }
+      const hostname = rawHost !== null ? parseHostHeaderHostname(rawHost) : null;
       if (hostname === null || !isLoopbackHost(hostname)) {
         return forbiddenResponse(
           c,
-          "Rejected non-loopback Host header in local mode. Local mode only accepts loopback Host headers (localhost, 127.0.0.0/8, [::1]).",
+          "Rejected missing or non-loopback Host header in local mode. Local mode only accepts loopback Host headers (localhost, 127.0.0.0/8, [::1]).",
         );
       }
 

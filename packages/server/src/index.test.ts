@@ -16,7 +16,9 @@ describe("@loredesk/server", () => {
     const desk = createDesk({ storage });
     try {
       const localApp = createApp({ desk });
-      const localRes = await localApp.request("/api/v1/health");
+      const localRes = await localApp.request("/api/v1/health", {
+        headers: { host: "127.0.0.1" },
+      });
       expect(localRes.status).toBe(200);
       expect(await localRes.json()).toEqual({ ok: true, db: ":memory:", auth: "local" });
 
