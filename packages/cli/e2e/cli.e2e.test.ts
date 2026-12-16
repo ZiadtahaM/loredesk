@@ -192,9 +192,25 @@ describe("loredesk packed CLI e2e", () => {
     cleanups.push(() => liveServer.stop());
     expect(liveServer.banner).toContain("(opened)");
 
-    // 4. Exercise @loredesk/client over REST against the running packed server
+    // 4. Exercise @loredesk/client over REST and verify the bundled static Web UI is served
+    const uiRoot = await fetch(`${liveServer.url}/`);
+    expect(uiRoot.status).toBe(200);
+    expect(uiRoot.headers.get("content-type")).toContain("text/html");
+    const uiHtml = await uiRoot.text();
+    expect(uiHtml).toContain('<div id="app">');
+    const scriptMatch = /src="(\/assets\/[^"]+\.js)"/.exec(uiHtml);
+    expect(scriptMatch?.[1]).toBeDefined();
+    const assetRes = await fetch(`${liveServer.url}${scriptMatch?.[1] ?? ""}`);
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("content-type")).toContain("application/javascript");
+    const spaRes = await fetch(`${liveServer.url}/concepts/company/pricing`);
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers.get("content-type")).toContain("text/html");
+
     const restClient = createClient({ baseUrl: liveServer.url, actor: "human:e2e" });
     expect(await restClient.health()).toMatchObject({ ok: true });
+    const graphOut = await restClient.graph();
+    expect(graphOut.nodes.map((n) => n.id)).toContain("company/pricing");
     const pricing = await restClient.readConcept("company/pricing");
     expect(pricing.id).toBe("company/pricing");
 

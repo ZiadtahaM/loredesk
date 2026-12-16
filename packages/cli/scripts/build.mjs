@@ -1,17 +1,27 @@
+import { execFileSync } from "node:child_process";
 import { chmod, cp, mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const cliDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const repoRoot = resolve(cliDir, "../..");
 const distDir = join(cliDir, "dist");
 const migrationsSrc = resolve(cliDir, "../core/src/storage/migrations");
 const migrationsDst = join(distDir, "migrations");
+const uiDistSrc = resolve(cliDir, "../ui/dist");
+const uiDistDst = join(distDir, "ui");
 
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
 
-// 1. Build the thin entry point separately so process.emitWarning is patched before node:sqlite loads.
+// 1. Build the static Preact + Vite web UI so users never run a build.
+execFileSync("pnpm", ["--filter", "@loredesk/ui", "build"], {
+  cwd: repoRoot,
+  stdio: "inherit",
+});
+
+// 2. Build the thin entry point separately so process.emitWarning is patched before node:sqlite loads.
 await build({
   entryPoints: [join(cliDir, "src/bin.ts")],
   outfile: join(distDir, "bin.js"),
@@ -21,7 +31,7 @@ await build({
   target: "node22",
 });
 
-// 2. Bundle CLI + server + core into dist/cli.js (migrations sit alongside it in dist/migrations/).
+// 3. Bundle CLI + server + core into dist/cli.js (migrations + built UI sit alongside it).
 await build({
   entryPoints: [join(cliDir, "src/cli.ts")],
   outfile: join(distDir, "cli.js"),
@@ -38,5 +48,6 @@ await build({
 
 await chmod(join(distDir, "bin.js"), 0o755);
 await cp(migrationsSrc, migrationsDst, { recursive: true });
+await cp(uiDistSrc, uiDistDst, { recursive: true });
 
-console.log(`Built ${join(distDir, "bin.js")} + cli.js and copied SQL migrations.`);
+console.log(`Built ${join(distDir, "bin.js")} + cli.js, copied SQL migrations and built Web UI.`);

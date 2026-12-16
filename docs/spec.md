@@ -752,9 +752,12 @@ The same operations over HTTP for your own runtime or scripts. Auth: `Authorizat
 |---|---|---|
 | `GET` | `/api/v1/orient` | `orient` |
 | `GET` | `/api/v1/search?q=` | `search` |
+| `GET` | `/api/v1/concepts?under=&type=&status=&include_archived=&limit=` | list concepts (UI / REST read-only) |
 | `GET` | `/api/v1/concepts/{id}` | `read` |
 | `PUT` | `/api/v1/concepts/{id}` | `write` (`If-Match: <version>`) |
+| `GET` | `/api/v1/projects` | list projects with task counts by state (UI / REST read-only) |
 | `POST` | `/api/v1/projects` | `project_create` |
+| `GET` | `/api/v1/tasks?project=&assignee=&state=&kind=&parent=&blocks=&limit=` | list tasks with live lease expiry (UI / REST read-only) |
 | `POST` | `/api/v1/tasks` | `task_create` |
 | `POST` | `/api/v1/tasks/claim` | `task_claim` |
 | `PATCH` | `/api/v1/tasks/{id}` | `task_update` |
@@ -763,14 +766,51 @@ The same operations over HTTP for your own runtime or scripts. Auth: `Authorizat
 | `GET` | `/api/v1/concepts/{id}/history` | revisions of one concept |
 | `GET` | `/api/v1/concepts/{id}/diff?from=&to=` | diff between two versions |
 | `GET` | `/api/v1/changes` | change log (filter by actor, kind) |
-| `POST` | `/api/v1/changes/{id}/revert` | revert a whole change |
+| `POST` | `/api/v1/changes/{target}/revert` | revert a whole change (`c-<n>`) or concept version (`{id}@{version}`) |
+| `GET` | `/api/v1/events?concept_id=&kind=&limit=` | recorded events (e.g. task comments and activity; UI / REST read-only) |
+| `GET` | `/api/v1/actors` | list registered actors (UI / REST read-only) |
 | `POST` | `/api/v1/tags` | tag the current state |
 | `POST` | `/api/v1/sleeps` · `PATCH` `/api/v1/sleeps/{id}` | sleep begin / apply / end |
 | `GET` | `/api/v1/export?as_of=` | OKF bundle as `.tar.gz`, at any point in history |
-| `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
+| `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
 | `POST` | `/api/v1/webhooks` | register webhook |
 
-MCP over HTTP is served at `/mcp`.
+MCP over HTTP is served at `/mcp`. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`).
+
+### Graph endpoint contract
+
+`GET /api/v1/graph` backs both the Concept side-panel local graph (`center` + `depth` 1–3, default 1) and the full-desk Explore view (no `center`). It is a UI/REST endpoint only and is never exposed as an MCP tool.
+
+- Query parameters: `center` (concept id), `depth` (`1..3`, default `1`), `as_of` (change id `c-<n>`, tag, or ISO date), `folders` (comma-separated top-level folders; `(root)` for root concepts), `types` (comma-separated OKF types), `include_archived` (`boolean`, default `false`), `limit` (`1..10000`, default `2000`).
+- Response:
+
+```ts
+{
+  nodes: {
+    id: string;
+    title?: string;
+    type: string;
+    folder: string;               // top-level folder, "" for root concepts
+    status: "draft" | "published" | "archived";
+    salience: number;             // 0..1 (default 0.5 in v0.1; updated by sleep in v0.2)
+    reads: number;                // read count (0 in v0.1; tracked in v0.2)
+    degree: number;               // incident links in the desk at this point
+    orphan: boolean;              // true when degree === 0
+  }[];
+  edges: {
+    source: string;
+    target: string;
+    weight: number;               // 0..1 (default 0.5)
+    kind?: string;
+    label?: string;
+  }[];
+  truncated: boolean;             // true when total_nodes > limit
+  total_nodes: number;
+  as_of?: string;                 // resolved change id, e.g. "c-42"
+  folders: string[];              // all available folders at this point
+  types: string[];                // all available types at this point
+}
+```
 
 ---
 
