@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { LoredeskError } from "../errors.js";
 import { MAX_MAX_CANDIDATES, MIN_MAX_CANDIDATES } from "../sleep/packet.js";
 import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
@@ -265,8 +266,16 @@ export const TaskCreateInputSchema = z.object({
     .describe("Priority: 0 urgent, 1 high, 2 normal, 3 low"),
   due: z.string().optional().describe("Due date (ISO 8601 date or timestamp)"),
   tags: z.array(z.string()).optional().describe("Task tags"),
-  remind_at: z.string().optional().describe("Reminder timestamp (v0.2)"),
-  recur: z.string().optional().describe("RRULE recurrence specification (v0.2)"),
+  remind_at: z
+    .string()
+    .optional()
+    .describe("Reminder time (ISO 8601 date YYYY-MM-DD as 00:00 UTC or timestamp)"),
+  recur: z
+    .string()
+    .optional()
+    .describe(
+      "RRULE recurrence (FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY; requires valid due or remind_at)",
+    ),
 });
 
 export const TaskCreateOutputSchema = z.object({
@@ -325,6 +334,20 @@ export const TaskUpdateInputSchema = z.object({
     .max(MAX_LEASE_SECONDS)
     .optional()
     .describe("Seconds to extend the active lease (capped at 7200s from now)"),
+  remind_at: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "New reminder time (ISO 8601 date YYYY-MM-DD as 00:00 UTC or timestamp), or null to clear",
+    ),
+  recur: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "New RRULE recurrence (FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY; requires valid due or remind_at), or null to turn recurrence off",
+    ),
 });
 
 export const TaskUpdateOutputSchema = z.object({
@@ -332,6 +355,18 @@ export const TaskUpdateOutputSchema = z.object({
   state: TaskStateNameSchema,
   unblocked_parent: z.string().optional(),
 });
+
+/**
+ * Rejects a `due` key on raw `task_update` / `PATCH /api/v1/tasks/{id}` payloads before zod strips
+ * unknown keys. `due` can only be set on `task_create` (or via OKF import / revert).
+ */
+export function assertNoDueInTaskUpdate(raw: unknown): void {
+  if (raw !== null && typeof raw === "object" && !Array.isArray(raw) && Object.hasOwn(raw, "due")) {
+    throw new LoredeskError("INVALID_INPUT", "due cannot be changed via task_update", {
+      field: "due",
+    });
+  }
+}
 
 // --- 12. inbox ---
 
@@ -905,7 +940,7 @@ export const TOOL_CONTRACTS = {
   task_update: {
     name: "task_update",
     description:
-      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, or extend lease.",
+      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur (due cannot be changed via task_update).",
     input: TaskUpdateInputSchema,
     output: TaskUpdateOutputSchema,
   },

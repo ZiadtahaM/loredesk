@@ -133,6 +133,7 @@ export {
   DEFAULT_SCHEDULER_TICK_MS,
   type PersistedSleepConfig,
   parseSleepDuration,
+  processTaskRemindersInScope,
   Scheduler,
   type SchedulerOptions,
   type SchedulerStartOptions,
@@ -143,6 +144,9 @@ export {
   type SleepConfig,
   type SleepDuePendingState,
   type SleepTriggerConfig,
+  TASK_DUE_SETTING_PREFIX,
+  TASK_REMIND_SETTING_PREFIX,
+  type TaskReminderTickResult,
   validateSleepAfter,
   validateSleepMaxOps,
   validateSleepProtect,
@@ -315,6 +319,32 @@ export {
 } from "./tasks/inbox-service.js";
 export { ProjectService, validateKinds } from "./tasks/project-service.js";
 export {
+  clearTaskDueMarker,
+  clearTaskRemindMarker,
+  clearTaskTimeMarkers,
+  loadTaskTimeMarkers,
+  type PreviousTaskTimeFields,
+  pruneStaleTaskTimeMarkers,
+  syncTaskTimeMarkers,
+  type TaskTimeMarkerRow,
+  taskDueMarkerKey,
+  taskRemindMarkerKey,
+  upsertTaskTimeMarker,
+} from "./tasks/reminder-markers.js";
+export {
+  MAX_RRULE_BYDAY,
+  MAX_RRULE_BYMONTHDAY,
+  MAX_RRULE_COUNT,
+  MAX_RRULE_INTERVAL,
+  nextOccurrence,
+  parseRrule,
+  type Rrule,
+  type RruleFreq,
+  type RruleNextOccurrence,
+  tryParseRrule,
+  type WeekdayCode,
+} from "./tasks/rrule.js";
+export {
   canTransition,
   isFinished,
   TASK_TRANSITIONS,
@@ -328,6 +358,20 @@ export {
   type TaskClaimResult,
   TaskService,
 } from "./tasks/task-service.js";
+export {
+  daysInMonth,
+  formatTaskTime,
+  isDateOnlyTaskTime,
+  isLeapYear,
+  isValidCalendarDate,
+  isValidTaskTimeMs,
+  MAX_TASK_TIME_MS,
+  MIN_TASK_TIME_MS,
+  makeUtcMs,
+  parseTaskTime,
+  sameTaskTime,
+  shiftTaskTime,
+} from "./tasks/time.js";
 export {
   canonicalProject,
   canonicalTask,
