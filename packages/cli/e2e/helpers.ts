@@ -2,7 +2,14 @@ import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_pr
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { TOOL_CONTRACTS, type ToolName, type ToolOutput } from "@loredesk/core";
+import {
+  SLEEPER_TOOL_CONTRACTS,
+  type SleeperToolName,
+  type SleeperToolOutput,
+  TOOL_CONTRACTS,
+  type ToolName,
+  type ToolOutput,
+} from "@loredesk/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { expect } from "vitest";
@@ -24,6 +31,33 @@ export function parseToolOutput<T extends ToolName>(
     throw new Error(`Unexpected tool output: ${JSON.stringify(result)}`);
   }
   return TOOL_CONTRACTS[name].output.parse(JSON.parse(first.text) as unknown) as ToolOutput<T>;
+}
+
+export function parseSleeperToolOutput<T extends SleeperToolName>(
+  name: T,
+  result: ToolCallResult,
+): SleeperToolOutput<T> {
+  expect(result.isError, `Sleeper tool ${name} returned error: ${JSON.stringify(result)}`).not.toBe(
+    true,
+  );
+  const first = result.content?.[0];
+  if (first?.type !== "text" || typeof first.text !== "string") {
+    throw new Error(`Unexpected sleeper tool output: ${JSON.stringify(result)}`);
+  }
+  return SLEEPER_TOOL_CONTRACTS[name].output.parse(
+    JSON.parse(first.text) as unknown,
+  ) as SleeperToolOutput<T>;
+}
+
+export function createIsolatedNpxEnv(npmCache: string): NodeJS.ProcessEnv {
+  const npxEnv: NodeJS.ProcessEnv = { ...process.env };
+  // Remove pnpm-injected npm_config_* vars that emit warnings under npm/npx.
+  for (const key of Object.keys(npxEnv)) {
+    if (key.startsWith("npm_config_")) delete npxEnv[key];
+  }
+  npxEnv.npm_config_cache = npmCache;
+  npxEnv.npm_config_update_notifier = "false";
+  return npxEnv;
 }
 
 export interface PackedCli {
@@ -56,13 +90,7 @@ export async function packLoredeskCli(prefix = "loredesk-e2e-pack-"): Promise<Pa
     }
     const tarball = join(packDir, packedFiles[0]);
 
-    const npxEnv: NodeJS.ProcessEnv = { ...process.env };
-    // Remove pnpm-injected npm_config_* vars that emit warnings under npm/npx.
-    for (const key of Object.keys(npxEnv)) {
-      if (key.startsWith("npm_config_")) delete npxEnv[key];
-    }
-    npxEnv.npm_config_cache = npmCache;
-    npxEnv.npm_config_update_notifier = "false";
+    const npxEnv = createIsolatedNpxEnv(npmCache);
 
     return {
       tarball,
@@ -112,6 +140,25 @@ export interface StartedServer {
   stop: () => Promise<void>;
 }
 
+function isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function signalProcessGroup(pgid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pgid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+      throw error;
+    }
+  }
+}
+
 export async function startPackedServer(
   tarball: string,
   dbPath: string,
@@ -129,34 +176,35 @@ export async function startPackedServer(
     },
   );
 
-  const killGroup = async (): Promise<void> => {
-    if (child.exitCode !== null) return;
-    await new Promise<void>((resolveStop) => {
-      const timer = setTimeout(() => {
-        if (child.pid !== undefined) {
-          try {
-            process.kill(-child.pid, "SIGKILL");
-          } catch {
-            // Already exited
-          }
-        }
-        resolveStop();
-      }, 5_000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolveStop();
-      });
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGTERM");
-        } catch {
-          clearTimeout(timer);
-          resolveStop();
-        }
-      } else {
-        child.kill("SIGTERM");
+  let childExited = false;
+  child.once("exit", () => {
+    childExited = true;
+  });
+
+  const waitForGroupGone = async (pgid: number, timeoutMs: number): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (childExited && !isProcessGroupAlive(pgid)) {
+        return true;
       }
-    });
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+    }
+    return childExited && !isProcessGroupAlive(pgid);
+  };
+
+  const killGroup = async (): Promise<void> => {
+    const pgid = child.pid;
+    if (pgid === undefined) {
+      if (!childExited) child.kill("SIGTERM");
+      return;
+    }
+    if (childExited && !isProcessGroupAlive(pgid)) return;
+    signalProcessGroup(pgid, "SIGTERM");
+    const exitedCleanly = await waitForGroupGone(pgid, 10_000);
+    if (!exitedCleanly) {
+      signalProcessGroup(pgid, "SIGKILL");
+      await waitForGroupGone(pgid, 2_000);
+    }
   };
 
   let stdout = "";
