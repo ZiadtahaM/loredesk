@@ -1,3 +1,9 @@
+import {
+  type AclView,
+  canReadTask,
+  hasReadRestrictions,
+  hasWriteRestrictions,
+} from "../acl/index.js";
 import type { ChangeService } from "../concepts/change-service.js";
 import { leaseLive } from "../concepts/structured.js";
 import type { ProjectSummary, ProjectTaskCounts } from "../contracts/rest.js";
@@ -39,11 +45,25 @@ export class ProjectService {
     this.#changes = options.changes;
   }
 
-  async projectCreate(actor: string, input: ProjectCreateInput): Promise<ProjectCreateResult> {
+  async projectCreate(
+    actor: string,
+    input: ProjectCreateInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<ProjectCreateResult> {
     const id = projectId(input.slug);
     const kinds = input.kinds ?? [...DEFAULT_KINDS];
     validateKinds(kinds);
     if (input.owner !== undefined) parseActorId(input.owner);
+    const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    if (acl !== null) {
+      const access = acl.accessFor(id);
+      if (access === "none") {
+        throw new LoredeskError("NOT_FOUND", `${id} does not exist`, { id });
+      }
+      if (access === "read") {
+        throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, { id });
+      }
+    }
     return this.#changes.transact(actor, "task", `create project ${id}`, async (scope) => {
       const existing = await scope.load(id);
       if (existing) {
@@ -77,10 +97,11 @@ export class ProjectService {
   }
 
   /** Lists all projects with live task counts by state (finalising expired leases first). */
-  async listProjects(): Promise<ProjectSummary[]> {
+  async listProjects(options: { acl?: AclView | null } = {}): Promise<ProjectSummary[]> {
     await expireExpiredLeases(this.#changes);
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     return this.#changes.readOnly(async (db, now) => {
-      const rows = await db.all<{
+      const rawRows = await db.all<{
         concept_id: string;
         title: string | null;
         description: string | null;
@@ -94,14 +115,19 @@ export class ProjectService {
          JOIN concepts c ON c.id = p.concept_id
          ORDER BY CASE p.state WHEN 'active' THEN 0 WHEN 'done' THEN 1 ELSE 2 END, c.updated_at DESC, p.concept_id ASC`,
       );
+      const rows = acl ? rawRows.filter((row) => acl.canRead(row.concept_id)) : rawRows;
       const taskRows = await db.all<{
+        concept_id: string;
         project_id: string;
         state: TaskStateName;
         lease_until: string | null;
-      }>("SELECT project_id, state, lease_until FROM tasks WHERE project_id IS NOT NULL");
+      }>(
+        "SELECT concept_id, project_id, state, lease_until FROM tasks WHERE project_id IS NOT NULL",
+      );
 
       const countsByProject = new Map<string, ProjectTaskCounts>();
       for (const t of taskRows) {
+        if (acl && !canReadTask(acl, t.concept_id, t.project_id)) continue;
         let counts = countsByProject.get(t.project_id);
         if (!counts) {
           counts = { open: 0, claimed: 0, blocked: 0, done: 0, cancelled: 0, total: 0 };
